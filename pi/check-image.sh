@@ -65,6 +65,10 @@ for unit in sysinit.target.wants/bench-gadget.service multi-user.target.wants/be
    multi-user.target.wants/wpa_supplicant@wlan0.service; do
    [ -L "$root/etc/systemd/system/$unit" ] && ok "enabled: $unit" || bad "not enabled: $unit"
 done
+# Raspberry Pi Imager's first-boot script renames the user with UID 1000.
+first=$(awk -F: '$3 == 1000 { print $1 }' "$root/etc/passwd")
+[ -n "$first" ] && ok "first user (UID 1000): $first, groups: $(grep -E "^[^:]*:[^:]*:[^:]*:(.*,)?$first(,|$)" "$root/etc/group" | cut -d: -f1 | tr '\n' ' ')" ||
+   bad "no user with UID 1000"
 [ -d "$mnt/bench/drives" ] && ok "/srv/bench/drives" || bad "/srv/bench/drives missing"
 grep -q '^dtoverlay=dwc2,dr_mode=peripheral' "$boot/config.txt" && ok "config.txt: dwc2 peripheral" ||
    bad "config.txt has no dtoverlay=dwc2,dr_mode=peripheral"
@@ -84,8 +88,21 @@ echo "== secrets"
 # SSH private keys: no host keys (made on the Pi at first boot), no key file anywhere.
 hostkeys=$(find "$root/etc/ssh" -name 'ssh_host_*' | wc -l)
 [ "$hostkeys" = 0 ] && ok "no SSH host keys in /etc/ssh" || bad "$hostkeys SSH host key files in /etc/ssh"
-keys=$(grep -rlIs -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$boot" "$root" "$mnt/bench" || true)
-[ -z "$keys" ] && ok "no private key file on any partition" || bad "private key files: $keys"
+# A key file starts with the PEM or OpenSSH header. Library test vectors carry
+# such blocks inside source code (pycryptodome's SelfTest); they are listed, not
+# counted.
+keys=""
+vectors=0
+while IFS= read -r f; do
+   if head -c 4096 "$f" | grep -v '^[[:space:]]*$' | head -n 1 | grep -q -e '-----BEGIN [A-Z ]*PRIVATE KEY-----'; then
+      keys="$keys $f"
+   else
+      vectors=$((vectors + 1))
+      echo "test vector in source: ${f#"$mnt"}"
+   fi
+done < <(grep -rlIs -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$boot" "$root" "$mnt/bench" || true)
+[ -z "$keys" ] && ok "no private key file on any partition ($vectors source files with test vectors)" ||
+   bad "private key files:$keys"
 
 # User passwords: every account locked or without a password.
 hashes=$(awk -F: '$2 ~ /^\$/ { print $1 }' "$root/etc/shadow")
