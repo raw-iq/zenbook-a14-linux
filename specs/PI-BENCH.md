@@ -37,7 +37,7 @@ not appear with the supply, a data wire is cut.
   Raspberry Pi OS) and one layer of ours.
 - **Build:** `.github/workflows/pi-image.yml` on `ubuntu-24.04-arm`, running rpi-image-gen in a
   Debian trixie arm64 container. Same branch rules as the kernel workflow: it runs on a push to any
-  branch that changes `pi/` or the workflow, and by manual start. The artifact is the compressed
+  branch that changes `pi/`, `docs/` or the workflow, and by manual start. The artifact is the compressed
   image (`.img.xz`) and its SHA-256, kept 30 days, named `pi-bench-<branch>-<run number>`.
 - **Layer** (`pi/layer/`): the packages it needs (`openssh-server`, `python3`, `wpasupplicant`,
   `rfkill`, `raspi-utils-core` for `vcgencmd`, `fdisk` and `dosfstools` for the first boot), the
@@ -45,17 +45,17 @@ not appear with the supply, a data wire is cut.
   on the USB link, `wpa_supplicant@wlan0` on Wi-Fi, and mDNS on Wi-Fi so the Pi answers
   `<host name>.local`. Nothing else from Raspberry Pi OS Desktop.
 - **No secrets in the image.** Wi-Fi network and password, the SSH public key, the user and the host
-  name are set at flash time with Raspberry Pi Imager's customisation settings. The image uses
-  Imager's `systemd` customisation format (`firstrun.sh` on the boot partition): Imager 1.x offers
-  it for "Use custom" images; Imager 2 offers it only through a local manifest, which
-  `pi/imager-manifest.py <image>` writes. Password login over SSH is off; group `sudo` has
-  passwordless sudo, because `bench` needs root and login is by key only.
-- **Storage:** three partitions on the card: boot (vfat, mounted on `/boot`, where Imager's
-  `firstrun.sh` expects `cmdline.txt`), root, and `/srv/bench` (ext4). Drive images, logs and
-  anything the bench keeps live under `/srv/bench`.
-- **First boot:** the flashed card boots read-write once. Imager's `firstrun.sh` applies the
-  settings, then `bench-firstboot` makes the SSH host keys, grows `/srv/bench` to the end of the
-  card and switches the kernel command line to the read-only root, then reboots. From then on `/`
+  name are set at flash time by `flash.py` (see Flashing). No Raspberry Pi Imager and no GUI
+  application is involved. Password login over SSH is off; the user has no password; group `sudo`
+  has passwordless sudo, because `bench` needs root and login is by key only.
+- **Storage:** three partitions on the card: boot (vfat, mounted on `/boot`), root, and
+  `/srv/bench` (ext4). Drive images, logs and anything the bench keeps live under `/srv/bench`.
+- **First boot:** the flashed card boots read-write once. `bench-firstboot` reads
+  `/boot/bench-flash.json` (written by `flash.py`), sets the host name, creates the user with the
+  SSH public key, writes the Wi-Fi network to `wpa_supplicant-wlan0.conf` (mode 0600) and deletes
+  `bench-flash.json`, so the password is no longer on the boot partition. It then makes the SSH
+  host keys, grows `/srv/bench` to the end of the card and switches the kernel command line to the
+  read-only root, then reboots. From then on `/`
   is a RAM overlay over the root partition, which is mounted read-only, so a power cut cannot
   damage it.
 - **Size:** the compressed image stays under 600 MB.
@@ -80,7 +80,7 @@ again by itself when it comes back. `bench gadget down` unbinds and removes it.
 ## Programs
 
 Every program in `pi/` is Python 3, standard library only: `bench.py`, `bench-firstboot`, the
-image check run by the workflow (`check-image.py`), `imager-manifest.py` and the test script.
+image check run by the workflow (`check-image.py`), `flash.py` and the test script.
 Shell is used only where the tool running the file requires it: rpi-image-gen's hooks, and
 `bench-overlay-init`, which runs as PID 1 before `/proc` is mounted.
 
@@ -107,6 +107,28 @@ Class Definition for HID 1.11, Appendix B.1), named in the code.
 Exit code 0 on success, non-zero with one line of reason on failure (for example a key name it
 does not know, or a write to `/dev/hidg0` with no host connected).
 
+## Flashing
+
+`pi/flash.py` writes the image to a microSD card on any Linux host with a card reader, run by the
+owner in a terminal:
+
+```
+sudo python3 pi/flash.py --image pi-bench-<branch>-<run>.img.xz --device /dev/sdX \
+    --hostname a14-bench --user <name> --ssh-key ~/.ssh/id_ed25519.pub --wifi-ssid <network>
+```
+
+- It checks the image against the `.sha256` file beside it, then asks for the Wi-Fi password with
+  a hidden prompt (`getpass`). The password is never printed, logged or written anywhere except the
+  card. `--ssh-key` is read as the user who ran `sudo`.
+- It refuses a device that is not a removable USB or SD reader, is larger than 256 GB, or has a
+  mounted partition. Before writing it prints the device's model and size and asks the owner to
+  type the device name to confirm.
+- It writes the decompressed image (Python `lzma`), syncs, re-reads the partition table, mounts the
+  boot partition and writes `bench-flash.json` (host name, user, SSH public key, Wi-Fi network and
+  password, Wi-Fi country), then unmounts. It prints one line per step and ends with the next
+  step: put the card in the Pi.
+- `--wifi-country` defaults to the host's regulatory domain (`iw reg get`), else asks.
+
 ## Documentation
 
 `docs/pi-bench.md` is the owner's guide, written for someone who has not seen this spec:
@@ -117,8 +139,8 @@ does not know, or a write to `/dev/hidg0` with no host connected).
    Cable. Images: the owner's photo of the cut cable, cropped and annotated
    (`docs/images/cable-vbus-cut.jpg`), and a drawing of the USB-A plug face with the four contacts
    named (`docs/images/usb-a-pinout.svg`).
-4. Flashing: which artifact to download, the Imager steps for 1.x and 2 (with `imager-manifest.py`),
-   and the settings to fill in.
+4. Flashing: downloading the artifact with `gh run download`, finding the card's device with
+   `lsblk`, and the `flash.py` command.
 5. Wiring: a drawing of supply to **PWR IN** and the laptop's USB-A port to **USB** through the
    cable (`docs/images/wiring.svg`).
 6. The `bench` commands, with one example each.
@@ -137,15 +159,20 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
 **unattended**.
 
 1. **Unattended.** The workflow runs the unit tests of `bench.py` (the keyboard descriptor equals
-   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports), then builds
+   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports) and of
+   `flash.py` (against a faked `/sys/block`: it refuses a non-removable disk, a disk over 256 GB and
+   a disk with a mounted partition; `bench-flash.json` holds what was given), then builds
    the image on a push to the pull request branch; the run time and image size are in the PR. The
    image holds no Wi-Fi password, SSH private key or user password (checked by mounting it in the
-   workflow and searching for them).
-2. **Owner.** Follow `docs/pi-bench.md`: flash the card, put it in the Pi, connect the cable from
-   the laptop's USB-A port to **USB** with no supply on **PWR IN**, then plug in the supply when the
-   test script says so. The script checks the cable as in Cable: nothing on the laptop's `lsusb`
+   workflow and searching for them; private-key blocks inside library source files, such as test
+   vectors, are listed, not counted). The image holds no `bench-flash.json`.
+2. **Owner.** Follow `docs/pi-bench.md` from a terminal: download the image, run `flash.py` and
+   type the Wi-Fi password at its prompt, put the card in the Pi, connect the cable from the laptop's
+   USB-A port to **USB** with no supply on **PWR IN**, then plug in the supply when the test script
+   says so. The script checks the cable as in Cable: nothing on the laptop's `lsusb`
    before the supply, the Pi after it. Any step in the guide that is unclear or wrong is fixed in
-   the guide.
+   the guide. After the first boot, `/boot/bench-flash.json` is gone and no file on the boot
+   partition holds the Wi-Fi password.
 3. **Unattended.** After first boot has finished (the Pi is on the read-only root), the Pi reaches
    SSH over Wi-Fi within 90 s of `systemctl reboot` on the Pi. `/` is an overlay on RAM over the
    root partition, which is mounted read-only; `/srv/bench` is writable; a file written to `/` is
@@ -156,7 +183,8 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
    ctrl+alt+f2` arrives as one chord.
 6. **Unattended.** With no medium the laptop sees a removable disk with no medium. `bench drive
    load` of a 1 GB file with a known pattern: the laptop reads it back from the block device with
-   the same SHA-256 at 20 MB/s or more (the Zero 2 W's SD interface runs at 25 MB/s raw). `bench drive eject` then `load` of a second file: the
+   the same SHA-256 at 20 MB/s or more (the Zero 2 W's SD interface runs at 25 MB/s raw). `bench
+   drive eject` then `load` of a second file: the
    laptop sees the new content without replugging. A write from the laptop changes the backing
    file.
 7. **Unattended.** The laptop gets `10.42.0.2` by DHCP, keeps its Wi-Fi default route and DNS,
