@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Fri, 27 Nov 2026 20:47:06 +0100
+Subject: [PATCH 09/14] arm64: dts: qcom: glymur-asus-zenbook-a14: Add the RGB
+ camera
+
+The A14 has an OmniVision OV02C10 RGB sensor in the lid. The Windows
+camera resources (SCFG_*_QRD.bin, CAMF resources, decoded on the
+laptop) give the same wiring as the Zenbook A16: CCI address 0x36,
+MCLK4 at 19.2 MHz on gpio100, reset on gpio239, supplies LDO4 1.8 V
+and LDO7 2.8 V of the camera PMIC, and gpio106 driven high for that
+PMIC. The A14 shares the A16 i2c5 layout (the two PTN3222 redrivers at
+0x43 and 0x4f), so the PM8010 goes at 0x8 there with reset gpio106.
+
+Add the PM8010, CCI1 master 1, CSIPHY4 with two data lanes at
+400 MHz and the sensor, as on the A16. The CSIPHY and lane count are
+not known for the A14; CSIPHY4 with two lanes is the A16 value and the
+first candidate.
+
+Adapted from "[WIP] arm64: dts: qcom: glymur-zenbook-a16: Add PM8010"
+(25d8b0c2aa) and "arm64: dts: qcom: glymur-asus-zenbook-a16: Add RGB
+camera" (8beec22fb0), both Konrad Dybcio, linux-msm/laptops-kernel.
+---
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts | 111 +++++++++++++++++-
+ 1 file changed, 110 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index cc760d32a..7de024ade 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -9,6 +9,8 @@
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
++#include <dt-bindings/media/video-interface-devices.h>
++#include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ 
+ / {
+@@ -119,7 +121,7 @@ keyboard-mic-led {
+ 			panic-indicator;
+ 		};
+ 
+-		privacy-led {
++		privacy_led: privacy-led {
+ 			function = LED_FUNCTION_INDICATOR;
+ 			color = <LED_COLOR_ID_WHITE>;
+ 			gpios = <&tlmm 111 GPIO_ACTIVE_HIGH>;
+@@ -415,6 +417,68 @@ vreg_l8b0: ldo8 {
+ 	};
+ };
+ 
++&camss {
++	status = "okay";
++};
++
++&camss_csiphy4_inep {
++	data-lanes = <1 2>;
++};
++
++&cci1 {
++	pinctrl-0 = <&cci1_1_default>;
++	pinctrl-1 = <&cci1_1_sleep>;
++
++	status = "okay";
++};
++
++&cci1_i2c1 {
++	camera@36 {
++		compatible = "ovti,ov02c10";
++		reg = <0x36>;
++
++		reset-gpios = <&tlmm 239 GPIO_ACTIVE_LOW>;
++
++		leds = <&privacy_led>;
++		led-names = "privacy";
++
++		clocks = <&camcc CAM_CC_MCLK4_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++
++		avdd-supply = <&vreg_l7m>;
++		dovdd-supply = <&vreg_l4m>;
++		dvdd-supply = <&vreg_l4m>;
++
++		pinctrl-0 = <&cam_mclk4_default>, <&cam_reset4_default>;
++		pinctrl-names = "default";
++
++		port {
++			ov02c10_out_ep: endpoint {
++				data-lanes = <1 2>;
++				link-frequencies = /bits/ 64 <400000000>;
++				remote-endpoint = <&csiphy4_in_ep>;
++			};
++		};
++	};
++};
++
++&csiphy4 {
++	vdda-0p9-supply = <&vreg_l1f1>;
++	vdda-1p2-supply = <&vreg_l4f1>;
++
++	status = "okay";
++};
++
++&csiphy4_in_ep {
++	bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++	clock-lanes = <0>;
++	data-lanes = <1 2>;
++	remote-endpoint = <&ov02c10_out_ep>;
++};
++
+ &gpu {
+ 	status = "okay";
+ };
+@@ -450,6 +514,44 @@ &i2c5 {
+ 
+ 	status = "okay";
+ 
++	pm8010: pmic@8 {
++		compatible = "qcom,pm8010-i2c";
++		reg = <0x8>;
++
++		reset-gpios = <&tlmm 106 GPIO_ACTIVE_LOW>;
++
++		gpio-controller;
++		#gpio-cells = <2>;
++		gpio-ranges = <&pm8010 0 0 2>;
++
++		interrupt-controller;
++		#interrupt-cells = <2>;
++
++		#thermal-sensor-cells = <0>;
++
++		regulators {
++			/* L1/L2 and L5/L6 are unused */
++
++			vreg_l3m: ldo3 {
++				regulator-name = "vreg_l3m";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l4m: ldo4 {
++				regulator-name = "vreg_l4m";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++			};
++
++			vreg_l7m: ldo7 {
++				regulator-name = "vreg_l7m";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++		};
++	};
++
+ 	ptn3222_1: redriver@43 {
+ 		compatible = "nxp,ptn3222";
+ 		reg = <0x43>;
+@@ -965,6 +1067,13 @@ wake-n-pins {
+ 		};
+ 	};
+ 
++	cam_reset4_default: cam-reset4-default-state {
++		pins = "gpio239";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	wcd_default: wcd-reset-n-active-state {
+ 		pins = "gpio191";
+ 		function = "gpio";

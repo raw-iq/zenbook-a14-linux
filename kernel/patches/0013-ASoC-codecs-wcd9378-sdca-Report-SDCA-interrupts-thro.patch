@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Sat, 28 Nov 2026 16:15:08 +0100
+Subject: [PATCH 13/14] ASoC: codecs: wcd9378-sdca: Report SDCA interrupts
+ through the cascade
+
+The WCD9378 DevID class field is 0, so the SoundWire core does not look
+at DP0 SDCA_CASCADE and the GE 35 Detected Mode interrupt (SDCA_4, the
+jack) never reaches its handler. Set sdca_cascade_supported.
+
+Local A14 patch.
+---
+ sound/soc/codecs/wcd9378-sdca.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index f9b58a89f..a2fc1f01a 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -885,6 +885,8 @@ int wcd9378_sdca_read_prop(struct sdw_slave *slave)
+ 	 * not call sdw_slave_read_prop() here.
+ 	 */
+ 	prop->use_domain_irq = true;
++	/* SDCA interrupts arrive on DP0 SDCA_CASCADE; the DevID class is 0. */
++	prop->sdca_cascade_supported = true;
+ 	prop->scp_int1_mask = SDW_SCP_INT1_BUS_CLASH | SDW_SCP_INT1_PARITY |
+ 			      SDW_SCP_INT1_IMPL_DEF;
+ 	prop->simple_clk_stop_capable = true;

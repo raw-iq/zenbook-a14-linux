@@ -1,0 +1,14 @@
+0001-arm64-dts-qcom-glymur-asus-zenbook-a14-Limit-the-eDP.patch
+0002-drm-msm-dp-Recompute-eDP-bpp-once-the-link-capabilit.patch
+0003-drm-msm-mdss-Enable-INT2_GDSC-alongside-CORE_GDSC.patch
+0004-arm64-dts-qcom-Add-INT2_GDSC-to-MDSS-on-Kaanapali-an.patch
+0005-ASoC-codecs-wsa884x-Limit-PA-Volume-to-a-ceiling.patch
+0006-arm64-dts-qcom-glymur-asus-zenbook-a14-Power-the-HDM.patch
+0007-HID-asus-Hold-the-0B05-4B42-keyboard-backlight-level.patch
+0008-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-the-WCD93.patch
+0009-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-the-RGB-c.patch
+0010-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-the-IR-ca.patch
+0011-ASoC-codecs-wcd9378-sdca-Enable-jack-detection-once-.patch
+0012-soundwire-bus-Read-the-SDCA-cascade-of-devices-witho.patch
+0013-ASoC-codecs-wcd9378-sdca-Report-SDCA-interrupts-thro.patch
+0014-arm64-dts-qcom-glymur-Add-the-TX-SoundWire-wakeup-in.patch

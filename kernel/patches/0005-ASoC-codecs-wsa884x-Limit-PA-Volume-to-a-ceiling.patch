@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Fri, 27 Nov 2026 17:08:36 +0100
+Subject: [PATCH 05/14] ASoC: codecs: wsa884x: Limit PA Volume to a ceiling
+
+---
+ sound/soc/codecs/wsa884x.c | 53 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+index c8d3c353e..a9e67e503 100644
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -416,6 +416,15 @@
+ #define WSA884X_DRE_CTL_1_CSR_GAIN_SHIFT		1
+ #define WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK		0x01
+ #define WSA884X_DRE_CTL_1_CSR_GAIN_EN_SHIFT		0
++/*
++ * "PA Volume" is the inverted CSR_GAIN field: control value = 0x1f - field.
++ * There is no speaker protection, so userspace may not select a control
++ * value above the ceiling, and the field never holds a smaller code than
++ * the one the ceiling maps to.
++ */
++#define WSA884X_PA_VOLUME_MAX				0x1f
++#define WSA884X_PA_VOLUME_CEILING			6
++#define WSA884X_PA_GAIN_FIELD_MIN	(WSA884X_PA_VOLUME_MAX - WSA884X_PA_VOLUME_CEILING)
+ #define WSA884X_DRE_IDLE_DET_CTL	(WSA884X_DIG_CTRL0_BASE + 0xb2)
+ #define WSA884X_GAIN_RAMPING_CTL	(WSA884X_DIG_CTRL0_BASE + 0xb8)
+ #define WSA884X_GAIN_RAMPING_MIN	(WSA884X_DIG_CTRL0_BASE + 0xb9)
+@@ -1466,6 +1475,20 @@ static const struct reg_sequence wsa884x_reg_init[] = {
+ 	{ WSA884X_OTP_REG_40, FIELD_PREP_CONST(WSA884X_OTP_REG_40_ISENSE_RESCAL_MASK, 0x8) },
+ };
+ 
++/* Lower the PA gain field to the PA Volume ceiling if it is above it. */
++static void wsa884x_limit_pa_gain(struct regmap *regmap)
++{
++	unsigned int val;
++
++	if (!regmap_read(regmap, WSA884X_DRE_CTL_1, &val) &&
++	    FIELD_GET(WSA884X_DRE_CTL_1_CSR_GAIN_MASK, val) >= WSA884X_PA_GAIN_FIELD_MIN)
++		return;
++
++	regmap_update_bits(regmap, WSA884X_DRE_CTL_1, WSA884X_DRE_CTL_1_CSR_GAIN_MASK,
++			   FIELD_PREP(WSA884X_DRE_CTL_1_CSR_GAIN_MASK,
++				      WSA884X_PA_GAIN_FIELD_MIN));
++}
++
+ static void wsa884x_set_gain_parameters(struct wsa884x_priv *wsa884x)
+ {
+ 	struct regmap *regmap = wsa884x->regmap;
+@@ -1542,6 +1565,7 @@ static void wsa884x_init(struct wsa884x_priv *wsa884x)
+ 	regmap_write(wsa884x->regmap, WSA884X_ANA_WO_CTL_0, wo_ctl_0);
+ 
+ 	wsa884x_set_gain_parameters(wsa884x);
++	wsa884x_limit_pa_gain(wsa884x->regmap);
+ 
+ 	wsa884x->hw_init = true;
+ }
+@@ -1639,6 +1663,10 @@ static int wsa884x_set_swr_port(struct snd_kcontrol *kcontrol,
+ 	struct soc_mixer_control *mixer = (struct soc_mixer_control *)kcontrol->private_value;
+ 	int portidx = mixer->reg;
+ 
++	/* No speaker protection: the V/I sense port stays off. */
++	if (portidx == WSA884X_PORT_VISENSE && ucontrol->value.integer.value[0])
++		return -EINVAL;
++
+ 	if (ucontrol->value.integer.value[0]) {
+ 		if (wsa884x->port_enable[portidx])
+ 			return 0;
+@@ -1659,6 +1687,7 @@ static int wsa884x_codec_probe(struct snd_soc_component *comp)
+ 	struct wsa884x_priv *wsa884x = snd_soc_component_get_drvdata(comp);
+ 
+ 	snd_soc_component_init_regmap(comp, wsa884x->regmap);
++	wsa884x_limit_pa_gain(wsa884x->regmap);
+ 
+ 	return 0;
+ }
+@@ -1668,6 +1697,7 @@ static void wsa884x_spkr_post_pmu(struct snd_soc_component *component,
+ {
+ 	unsigned int curr_limit, curr_ovrd_en;
+ 
++	wsa884x_limit_pa_gain(wsa884x->regmap);
+ 	wsa884x_set_gain_parameters(wsa884x);
+ 	if (wsa884x->dev_mode == WSA884X_RECEIVER) {
+ 		snd_soc_component_write_field(component, WSA884X_DRE_CTL_0,
+@@ -1741,9 +1771,26 @@ static const struct snd_soc_dapm_widget wsa884x_dapm_widgets[] = {
+ static const DECLARE_TLV_DB_SCALE(pa_gain, -900, 150, -900);
+ 
+ static const struct snd_kcontrol_new wsa884x_snd_controls[] = {
+-	SOC_SINGLE_RANGE_TLV("PA Volume", WSA884X_DRE_CTL_1,
+-			     WSA884X_DRE_CTL_1_CSR_GAIN_SHIFT,
+-			     0x0, 0x1f, 1, pa_gain),
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "PA Volume",
++		.access = SNDRV_CTL_ELEM_ACCESS_TLV_READ |
++			  SNDRV_CTL_ELEM_ACCESS_READWRITE,
++		.tlv.p = pa_gain,
++		.info = snd_soc_info_volsw,
++		.get = snd_soc_get_volsw,
++		.put = snd_soc_put_volsw,
++		.private_value = (unsigned long)&(struct soc_mixer_control) {
++			.reg = WSA884X_DRE_CTL_1,
++			.rreg = WSA884X_DRE_CTL_1,
++			.shift = WSA884X_DRE_CTL_1_CSR_GAIN_SHIFT,
++			.rshift = WSA884X_DRE_CTL_1_CSR_GAIN_SHIFT,
++			.min = 0x0,
++			.max = WSA884X_PA_VOLUME_MAX,
++			.platform_max = WSA884X_PA_VOLUME_CEILING,
++			.invert = 1,
++		},
++	},
+ 	SOC_ENUM_EXT("WSA MODE", wsa884x_dev_mode_enum,
+ 		     wsa884x_dev_mode_get, wsa884x_dev_mode_put),
+ 	SOC_SINGLE_EXT("DAC Switch", WSA884X_PORT_DAC, 0, 1, 0,

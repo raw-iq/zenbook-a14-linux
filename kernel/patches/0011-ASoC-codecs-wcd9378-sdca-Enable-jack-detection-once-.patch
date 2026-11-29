@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Fri, 27 Nov 2026 23:36:20 +0100
+Subject: [PATCH 11/14] ASoC: codecs: wcd9378-sdca: Enable jack detection once
+ the jack is attached
+
+The init table arms the MBHC (MBHC_CTRL DEVICE_DET) and unmasks SDCA_4,
+the GE 35 Detected Mode interrupt, but leaves L_DET_EN off, because an
+SDCA_4 raised before its handler is requested blocks the card probe. So
+the Detected Mode interrupt never fires and a plug is never seen.
+
+The handler is requested in the Function component fixup_controls,
+which ASoC calls after the machine driver attached the jack in the DAI
+link init. Add an enable_jack_detect class op, called there when a jack
+is attached, and set L_DET_EN (ANA_MBHC_MECH bit 7, the WCD938x analog
+register at offset 0x14 of the 0x40180000 page, the same page layout as
+the other analog registers of the init table) from it.
+
+Not handled: clearing L_DET_EN when the component is removed, and
+setting it again if the codec loses its registers across a system
+suspend.
+---
+ include/sound/sdca_class.h           |  6 ++++++
+ sound/soc/codecs/wcd9378-sdca.c      | 32 ++++++++++++++++++++++++++--
+ sound/soc/sdca/sdca_class_function.c | 20 ++++++++++++++++-
+ 3 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/include/sound/sdca_class.h b/include/sound/sdca_class.h
+index 794a75647..af6069137 100644
+--- a/include/sound/sdca_class.h
++++ b/include/sound/sdca_class.h
+@@ -17,6 +17,7 @@
+ struct device;
+ struct regmap;
+ struct sdw_slave;
++struct sdca_class_drv;
+ struct sdca_function_data;
+ 
+ /**
+@@ -26,10 +27,15 @@ struct sdca_function_data;
+  *           DT/non-DisCo platforms.  Called once per SDCA function with
+  *           @dev pointing at that function's device.  Pure data source;
+  *           performs no bus I/O.  Return 0 on success or a negative errno.
++ * @enable_jack_detect: start the codec's jack detection.  Called from the
++ *           Function's fixup_controls once its interrupts are requested,
++ *           and only if the machine driver attached a jack.  Return 0 on
++ *           success or a negative errno.
+  */
+ struct sdca_class_ops {
+ 	int (*populate_function)(struct device *dev,
+ 				 struct sdca_function_data *function);
++	int (*enable_jack_detect)(struct sdca_class_drv *drv);
+ };
+ 
+ struct sdca_class_drv {
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index efbbeb3dc..f9b58a89f 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -833,11 +833,16 @@ static struct sdca_init_write wcd9378_sdca_init_table[] = {
+ 	{ .addr = 0x4018016a, .val = 0x00 }, /* CP_DTOP_CTRL_14 */
+ 	{ .addr = 0x40180165, .val = 0x6b }, /* CP_DTOP_CTRL_9 */
+ 	/*
+-	 * L_DET_EN is left disabled: asserting SDCA_4 before the machine
+-	 * card registers the jack blocks the deferred card probe.
++	 * L_DET_EN is left disabled here: asserting SDCA_4 before its
++	 * handler is requested blocks the deferred card probe.
++	 * wcd9378_sdca_enable_jack_detect() sets it later.
+ 	 */
+ };
+ 
++/* ANA_MBHC_MECH, at the WCD938x analog offset (0x14) in the 0x40180000 page. */
++#define WCD9378_ANA_MBHC_MECH		0x40180014
++#define WCD9378_MBHC_L_DET_EN		BIT(7)
++
+ /* Function Descriptor */
+ static struct sdca_function_desc wcd9378_sdca_desc = {
+ 	.adr  = 0x3,
+@@ -966,8 +971,31 @@ static int wcd9378_sdca_populate_function(struct device *dev,
+ 	return 0;
+ }
+ 
++static int wcd9378_sdca_enable_jack_detect(struct sdca_class_drv *core)
++{
++	int ret;
++
++	ret = pm_runtime_resume_and_get(core->dev);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(core->dev_regmap, WCD9378_ANA_MBHC_MECH,
++				 WCD9378_MBHC_L_DET_EN, WCD9378_MBHC_L_DET_EN);
++
++	pm_runtime_mark_last_busy(core->dev);
++	pm_runtime_put_autosuspend(core->dev);
++
++	if (ret)
++		return ret;
++
++	dev_info(core->dev, "jack detection enabled (L_DET_EN)\n");
++
++	return 0;
++}
++
+ static const struct sdca_class_ops wcd9378_sdca_class_ops = {
+ 	.populate_function = wcd9378_sdca_populate_function,
++	.enable_jack_detect = wcd9378_sdca_enable_jack_detect,
+ };
+ 
+ int wcd9378_sdca_probe(struct sdw_slave *slave,
+diff --git a/sound/soc/sdca/sdca_class_function.c b/sound/soc/sdca/sdca_class_function.c
+index 942445701..3463e8abf 100644
+--- a/sound/soc/sdca/sdca_class_function.c
++++ b/sound/soc/sdca/sdca_class_function.c
+@@ -35,6 +35,7 @@ struct class_function_drv {
+ 	struct sdca_class_drv *core;
+ 
+ 	struct sdca_function_data *function;
++	struct snd_soc_jack *jack;
+ 	bool suspended;
+ };
+ 
+@@ -198,8 +199,23 @@ static int class_function_component_fixup_controls(struct snd_soc_component *com
+ {
+ 	struct class_function_drv *drv = snd_soc_component_get_drvdata(component);
+ 	struct sdca_class_drv *core = drv->core;
++	int ret;
++
++	ret = sdca_irq_populate(drv->function, component, core->irq_info);
++	if (ret)
++		return ret;
+ 
+-	return sdca_irq_populate(drv->function, component, core->irq_info);
++	/*
++	 * The machine driver attaches the jack before fixup_controls, but
++	 * the jack interrupt is only requested here, so start detection now.
++	 */
++	if (drv->jack && core->ops && core->ops->enable_jack_detect) {
++		ret = core->ops->enable_jack_detect(core);
++		if (ret)
++			dev_warn(drv->dev, "jack detection not enabled: %d\n", ret);
++	}
++
++	return 0;
+ }
+ 
+ static void class_function_component_remove(struct snd_soc_component *component)
+@@ -216,6 +232,8 @@ static int class_function_set_jack(struct snd_soc_component *component,
+ 	struct class_function_drv *drv = snd_soc_component_get_drvdata(component);
+ 	struct sdca_class_drv *core = drv->core;
+ 
++	drv->jack = jack;
++
+ 	return sdca_jack_set_jack(core->irq_info, jack);
+ }
+ 

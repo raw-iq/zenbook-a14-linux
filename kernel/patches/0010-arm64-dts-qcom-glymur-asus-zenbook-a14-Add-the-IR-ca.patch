@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Fri, 27 Nov 2026 23:34:53 +0100
+Subject: [PATCH 10/14] arm64: dts: qcom: glymur-asus-zenbook-a14: Add the IR
+ camera
+
+The A14 has a Himax HM1092 monochrome NIR sensor in the lid next to the
+OV02C10. The Windows aux sensor resources (SCFG_AUX_QRD.bin and the CAMP
+resources) give the same wiring as the Zenbook A16: CCI address 0x24, ID
+word 0x1091 at register 0x0000, MCLK0 at 24 MHz on gpio96, reset on
+gpio109, supplies LDO4 1.8 V and LDO3 2.8 V of the camera PMIC. The A16
+value, CCI0 bus 0 and CSIPHY0 with one lane, is used for the bus and
+the PHY.
+
+Adapted from "arm64: dts: qcom: glymur-asus-zenbook-a16: Add IR camera"
+(304aa1d22a, Konrad Dybcio, linux-msm/laptops-kernel).
+---
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts | 65 +++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 7de024ade..0949e3c76 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -421,10 +421,54 @@ &camss {
+ 	status = "okay";
+ };
+ 
++&camss_csiphy0_inep {
++	data-lanes = <1>;
++};
++
+ &camss_csiphy4_inep {
+ 	data-lanes = <1 2>;
+ };
+ 
++&cci0 {
++	pinctrl-0 = <&cci0_0_default>;
++	pinctrl-1 = <&cci0_0_sleep>;
++
++	status = "okay";
++};
++
++&cci0_i2c0 {
++	camera@24 {
++		compatible = "himax,hm1092";
++		reg = <0x24>;
++
++		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
++
++		leds = <&privacy_led>;
++		led-names = "privacy";
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <24000000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++
++		avdd-supply = <&vreg_l3m>;
++		dovdd-supply = <&vreg_l4m>;
++		dvdd-supply = <&vreg_l4m>;
++
++		pinctrl-0 = <&cam_mclk0_default>, <&cam_reset0_default>;
++		pinctrl-names = "default";
++
++		port {
++			hm1092_out_ep: endpoint {
++				data-lanes = <1>;
++				link-frequencies = /bits/ 64 <180000000>;
++				remote-endpoint = <&csiphy0_in_ep>;
++			};
++		};
++	};
++};
++
+ &cci1 {
+ 	pinctrl-0 = <&cci1_1_default>;
+ 	pinctrl-1 = <&cci1_1_sleep>;
+@@ -465,6 +509,20 @@ ov02c10_out_ep: endpoint {
+ 	};
+ };
+ 
++&csiphy0 {
++	vdda-0p9-supply = <&vreg_l1f1>;
++	vdda-1p2-supply = <&vreg_l4f1>;
++
++	status = "okay";
++};
++
++&csiphy0_in_ep {
++	bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++	clock-lanes = <0>;
++	data-lanes = <1>;
++	remote-endpoint = <&hm1092_out_ep>;
++};
++
+ &csiphy4 {
+ 	vdda-0p9-supply = <&vreg_l1f1>;
+ 	vdda-1p2-supply = <&vreg_l4f1>;
+@@ -1067,6 +1125,13 @@ wake-n-pins {
+ 		};
+ 	};
+ 
++	cam_reset0_default: cam-reset0-default-state {
++		pins = "gpio109";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_reset4_default: cam-reset4-default-state {
+ 		pins = "gpio239";
+ 		function = "gpio";
