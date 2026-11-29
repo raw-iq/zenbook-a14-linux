@@ -1,0 +1,56 @@
+# Runs the firmware installer's unit tests (firmware/test_a14_firmware.py) with the system
+# python3 and 7-Zip. The tests use made-up data only; they run in a network namespace that has
+# only the loopback interface, so the local test server is the one host they can reach.
+name: firmware
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'firmware/**'
+      - 'docs/firmware.md'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends p7zip-full
+          /usr/bin/python3 --version
+          7z i | head -n 3
+
+      - name: Run the unit tests with no network but loopback
+        run: |
+          sudo unshare --net -- sh -c '
+            ip link set lo up
+            ip -brief address
+            exec runuser -u "$SUDO_USER" -- /usr/bin/python3 -I firmware/test_a14_firmware.py -v
+          ' 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      - name: Check the requests in the log
+        run: |
+          grep '^urlopen: ' "$RUNNER_TEMP/tests.log" | sort | uniq -c
+          if grep '^urlopen: ' "$RUNNER_TEMP/tests.log" | grep -v '^urlopen: http://127\.0\.0\.1:[0-9]*/'; then
+            echo "::error::a test made a request to a host other than the local test server"
+            exit 1
+          fi
+          grep '^network requests: ' "$RUNNER_TEMP/tests.log"
