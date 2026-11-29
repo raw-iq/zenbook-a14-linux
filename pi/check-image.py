@@ -153,6 +153,9 @@ def check(c, img, mnt):
     c.expect(masked == "/dev/null", "masked: ssh-hostkeys-generate.service", "ssh-hostkeys-generate.service not masked")
     c.expect("RuntimeWatchdogSec=15" in read(os.path.join(root, "etc/systemd/system.conf.d/10-bench-watchdog.conf")),
              "RuntimeWatchdogSec=15", "no RuntimeWatchdogSec=15")
+    avahi = read(os.path.join(root, "etc/avahi/avahi-daemon.conf"))
+    c.expect(re.search(r"^allow-interfaces=wlan0$", avahi, re.M), "avahi-daemon: mDNS on wlan0 only",
+             "avahi-daemon.conf has no allow-interfaces=wlan0")
     for d in ("etc/bench-settings", "srv/bench"):
         c.expect(os.path.isdir(os.path.join(root, d)), "mount point /" + d, "/%s missing" % d)
     for prog in ("usr/local/bin/bench", "usr/local/sbin/bench-firstboot"):

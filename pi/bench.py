@@ -784,6 +784,8 @@ def apply_hostname(name):
         hosts = [l for l in f.read().splitlines() if not l.startswith("127.0.1.1")]
     write_atomic("/etc/hosts", "\n".join(hosts + ["127.0.1.1\t" + name]) + "\n", 0o644)
     subprocess.run(["hostname", name], check=True)
+    # avahi announces the name it read at start-up.
+    subprocess.run(["systemctl", "try-restart", "--no-block", "avahi-daemon.service"], capture_output=True)
 
 
 def apply_user(name, keys):

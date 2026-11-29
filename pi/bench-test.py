@@ -82,6 +82,10 @@ class Failed(Exception):
 class Bench:
     def __init__(self, args):
         self.wifi_password = None
+        # Options for every SSH and SCP to the Pi: --host-key-alias checks the
+        # Pi's own host key when it is reached by an address.
+        self.host_key_alias = args.host_key_alias
+        self.pi_opts = ["-o", "HostKeyAlias=" + args.host_key_alias] if args.host_key_alias else []
         self.slot_note = None
         self.boot_secret_checked = None
         self.images = args.images or []
@@ -97,7 +101,8 @@ class Bench:
 
     def ssh(self, host, cmd, check=True, timeout=120):
         try:
-            r = subprocess.run(SSH + [host, cmd], capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(SSH + (self.pi_opts if host == self.pi else []) + [host, cmd], capture_output=True,
+                               text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             if check:
                 raise Failed("%s: timed out after %d s: %s" % (host, timeout, cmd))
@@ -122,7 +127,8 @@ class Bench:
 
     def reachable(self, host, timeout=4):
         r = subprocess.run(
-            SSH[:3] + ["-o", "ConnectTimeout=%d" % timeout] + SSH[5:] + [host, "true"],
+            SSH[:3] + ["-o", "ConnectTimeout=%d" % timeout] + SSH[5:] + (self.pi_opts if host == self.pi else [])
+            + [host, "true"],
             capture_output=True,
             timeout=timeout + 10,
         )
@@ -273,11 +279,11 @@ class Bench:
             secret = self.wifi_password or getpass.getpass("Wi-Fi password, to check no boot file holds it (hidden): ")
             self.wifi_password = secret
             what = "the Wi-Fi password"
-            r = subprocess.run(SSH + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"], input=secret + "\n",
+            r = subprocess.run(SSH + self.pi_opts + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"], input=secret + "\n",
                                capture_output=True, text=True, timeout=60)
         else:
             what = "a stored Wi-Fi key"
-            r = subprocess.run(SSH + [self.pi, "sudo python3 -"], input=BOOT_KEY_SEARCH, capture_output=True, text=True,
+            r = subprocess.run(SSH + self.pi_opts + [self.pi, "sudo python3 -"], input=BOOT_KEY_SEARCH, capture_output=True, text=True,
                                timeout=120)
         if r.stdout.split():
             problems.append("boot files hold %s: %s" % (what, r.stdout.split()))
@@ -492,7 +498,7 @@ class Bench:
             problems.append("the Pi cannot ping 10.42.0.2")
         r = subprocess.run(
             SSH
-            + ["-J", self.laptop, "-o", "HostKeyAlias=" + self.pi_host, "%s@10.42.0.1" % self.pi_user, "findmnt -n -o FSTYPE /"],
+            + ["-J", self.laptop, "-o", "HostKeyAlias=" + (self.host_key_alias or self.pi_host), "%s@10.42.0.1" % self.pi_user, "findmnt -n -o FSTYPE /"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -517,7 +523,7 @@ class Bench:
         to_pi, to_laptop = "bench-test laptop to pi %d" % time.time(), "bench-test pi to laptop %d" % time.time()
 
         pi_read = subprocess.Popen(
-            SSH + [self.pi, "sudo bench serial read --timeout 10"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            SSH + self.pi_opts + [self.pi, "sudo bench serial read --timeout 10"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         time.sleep(3)
         self.laptop_log("writing a line to %s for the serial test" % tty)
@@ -593,7 +599,7 @@ class Bench:
         return self.on_pi("sudo sh -c 'cd /srv/bench/drives && sha256sum * 2>/dev/null; bench drive status'").stdout
 
     def scp_image(self, image):
-        subprocess.run(["scp", "-q", "-o", "BatchMode=yes", image, image + ".sha256", "%s:/srv/bench/update/" % self.pi],
+        subprocess.run(["scp", "-q", "-o", "BatchMode=yes"] + self.pi_opts + [image, image + ".sha256", "%s:/srv/bench/update/" % self.pi],
                        check=True, timeout=1800)
         return "/srv/bench/update/" + os.path.basename(image)
 
@@ -718,14 +724,14 @@ class Bench:
                     "no root for slot %s: back in slot %s %.0f s after try; %s" % (new, start, secs, last))
 
     def ssh_key_login(self, key):
-        return subprocess.run(["ssh", "-i", key, "-o", "IdentitiesOnly=yes"] + SSH[1:] + [self.pi, "true"],
+        return subprocess.run(["ssh", "-i", key, "-o", "IdentitiesOnly=yes"] + SSH[1:] + self.pi_opts + [self.pi, "true"],
                               capture_output=True, timeout=60).returncode == 0
 
     def wifi_add_on_pty(self, ssid, password):
         """bench settings wifi add over ssh -t, answering the hidden prompt."""
         pid, fd = pty.fork()
         if pid == 0:
-            os.execvp("ssh", ["ssh", "-tt"] + SSH[1:] + [self.pi, "sudo bench settings wifi add %s" % shlex.quote(ssid)])
+            os.execvp("ssh", ["ssh", "-tt"] + SSH[1:] + self.pi_opts + [self.pi, "sudo bench settings wifi add %s" % shlex.quote(ssid)])
         out = b""
         deadline = time.monotonic() + 60
         sent = False
@@ -755,7 +761,8 @@ class Bench:
         with open(key + ".pub") as f:
             pub = f.read().strip()
         fp = subprocess.run(["ssh-keygen", "-lf", key + ".pub"], capture_output=True, text=True, check=True).stdout.split()[1]
-        subprocess.run(["scp", "-q", "-o", "BatchMode=yes", key + ".pub", "%s:bench-test-key.pub" % self.pi], check=True)
+        subprocess.run(["scp", "-q", "-o", "BatchMode=yes"] + self.pi_opts + [key + ".pub", "%s:bench-test-key.pub" % self.pi],
+                       check=True)
         self.on_pi("sudo bench settings key add bench-test-key.pub")
         if not self.ssh_key_login(key):
             problems.append("the added key does not log in")
@@ -835,6 +842,8 @@ def main():
     p.add_argument("--tests", type=parse_tests, default=set(range(3, 15)), help="e.g. 2-14, 3-8 or 16 (default 3-14)")
     p.add_argument("--images", nargs=2, metavar="IMG", help="two later builds (.img.xz with .sha256) for tests 10 to 13")
     p.add_argument("--work", default="bench-test-work", help="directory for test state and image copies")
+    p.add_argument("--host-key-alias", metavar="NAME",
+                   help="check the Pi's host key as NAME's (when --pi gives an address, e.g. a14-bench.local)")
     args = p.parse_args()
     if "@" not in args.pi:
         p.error("--pi needs USER@HOST")

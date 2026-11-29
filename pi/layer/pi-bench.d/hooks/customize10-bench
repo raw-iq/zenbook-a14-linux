@@ -13,6 +13,12 @@ chmod 0440 "$root/etc/sudoers.d/010_bench"
 # fstab) and /srv/bench, which flash.py makes on the card.
 mkdir -p "$root/etc/bench-settings" "$root/srv/bench"
 
+# mDNS: avahi publishes the host name on Wi-Fi only, without the workstation
+# record.
+sed -i -e 's/^#\?allow-interfaces=.*/allow-interfaces=wlan0/' \
+   -e 's/^#\?publish-workstation=.*/publish-workstation=no/' "$root/etc/avahi/avahi-daemon.conf"
+grep -q '^allow-interfaces=wlan0$' "$root/etc/avahi/avahi-daemon.conf"
+
 # Host keys come from the settings partition (bench settings apply), not from
 # a key generator in the overlay.
 chroot "$root" systemctl mask ssh-hostkeys-generate.service

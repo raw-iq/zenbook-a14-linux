@@ -23,6 +23,10 @@ mmdebstrap:
     # settings flash.py put on the boot partition
     - wpasupplicant
     - rfkill
+    # mDNS on Wi-Fi (<host name>.local). systemd-resolved's responder took
+    # its own announcements, echoed back on the Wi-Fi, for a conflict and
+    # renamed the host; avahi recognises its own packets.
+    - avahi-daemon
     # vcgencmd, for the undervoltage and throttling flags
     - raspi-utils-core
     # growing /srv/bench on the first boot, checking /boot
