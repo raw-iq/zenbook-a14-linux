@@ -29,6 +29,9 @@ itself.
   bridge power domain, the keyboard backlight, the WCD9378 headset codec, the RGB and IR cameras,
   and the four jack-detection patches. They are numbered 0001 to 0014 in apply order; the
   subjects stay as they are. Their sources are in `private.md`.
+- **Patch authors:** patches taken from others keep their authors. Patches written in this project
+  carry the agent identity that wrote them (`Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>`), and
+  their messages refer to nothing outside this repository.
 - **Config:** the config of `7.4.0-rc4.5-a14` (Ubuntu's 7.3 config plus the A14 changes, 8,471
   modules, debug info off, no signing keys), reduced with `make savedefconfig` on the base tree
   with the patches applied. `CONFIG_LOCALVERSION` is removed from it; the workflow
@@ -47,13 +50,15 @@ itself.
   build is native. A cross-build of the headers package fails in its host-tool step; a native
   build avoids that.
 - **Steps:**
-  1. Install the build packages (`build-essential bc bison flex libssl-dev libelf-dev dwarves
-     debhelper-compat rsync kmod cpio python3`, plus what `bindeb-pkg` asks for).
+  1. Install the build packages (`build-essential bc bison flex libssl-dev libelf-dev libdw-dev
+     dwarves debhelper-compat rsync kmod cpio python3 zstd`, plus what `bindeb-pkg` asks for).
   2. Fetch only the base commit: `git init`, `git fetch --depth 1 <url> <commit>`, checkout.
   3. `git apply` each patch from `series` in order; the run fails on the first one that does not
      apply, naming it.
   4. Copy `a14.config` to `.config`, run `make olddefconfig`, and fail if `make olddefconfig`
-     changes any symbol that `a14.config` sets explicitly (a renamed or dropped option).
+     changes any symbol that `a14.config` sets explicitly (a renamed or dropped option). A symbol
+     `a14.config` sets as not set that disappears from `.config` because a dependency is unmet
+     (such as `CONFIG_RELR`, which needs a toolchain capability) is still off and counts as kept.
   5. `make -j$(nproc) bindeb-pkg` with `LOCALVERSION=<suffix>` and
      `KDEB_PKGVERSION=<kernel version>-<run number>`.
   6. Upload the `linux-image` and `linux-headers` packages, the final `.config` and the build log
@@ -63,8 +68,13 @@ itself.
   with every character outside `a-z0-9.` replaced by `-` and cut to 24 characters, so it is valid
   in a Debian package name. Each run gets its own name, so a new build installs beside the old ones
   and GRUB lists both. The artifact also records the branch and the commit of this repository.
-- Disk on the hosted runner is about 14 GB free; a full build with debug info off fits. The
-  workflow prints `df -h` after the build.
+  Run numbers count every run of the workflow, failed ones included, so release numbers have gaps.
+- **Toolchain:** the runner's Ubuntu 24.04 gcc and binutils. Options that depend on a newer
+  toolchain drop out; the one feature option lost against the laptop's build is `ARM64_LSUI`
+  (Armv9.6 unprivileged load and store instructions, needs binutils 2.45), which the A14's CPU does
+  not implement, so nothing on this laptop depends on it.
+- Disk on the hosted runner is about 104 GB free of 145 GB; a full build with debug info off uses
+  about 8 GB. The workflow prints `df -h` after the build.
 
 ## Laptop install
 
@@ -82,22 +92,28 @@ steps do it.
    main`) is checked once after the merge, because GitHub lists a workflow for manual starts only
    when it is on the default branch.
 2. The `.config` the run produced equals the config of `7.4.0-rc4.5-a14` apart from
-   `CONFIG_LOCALVERSION` and lines the compiler version changes (`CONFIG_CC_VERSION_TEXT`,
-   `CONFIG_GCC_VERSION` and the `CONFIG_*_HAS_*`/`CONFIG_CC_*` capability symbols); any other
-   difference is listed and explained.
+   `CONFIG_LOCALVERSION` and lines the toolchain version changes: `CONFIG_CC_VERSION_TEXT`,
+   `CONFIG_GCC_VERSION`, the `CONFIG_*_HAS_*` and `CONFIG_CC_*` capability symbols, `CONFIG_AS_*`,
+   `CONFIG_LD_VERSION`, `CONFIG_TOOLS_SUPPORT_RELR`, `CONFIG_PAHOLE_VERSION`, `CONFIG_RUSTC_*`,
+   `CONFIG_OPENSSL_SUPPORTS_*`, and the options that depend on them, of which `CONFIG_ARM64_LSUI`
+   is the one feature option; any other difference is listed and explained.
 3. The image package holds `glymur-asus-zenbook-a14-ux3407na.dtb` and the modules
-   `snd-soc-wcd9378-sdca`, `hm1092`, `asus-glymur-ec` (or the names they build under) and
+   `snd-soc-wcd9378` (built by `SND_SOC_WCD9378_SDCA`), `hm1092`, `asus-glymur-ec` and
    `snd-soc-wsa884x`.
-4. A run on a second branch (`main` plus one revert patch added to its `series`) builds without
-   any change to the workflow, and its release name carries the branch name.
+4. A run on a second branch (one revert patch added to its `series`) builds without any change to
+   the workflow, and its release name carries the branch name. Before the merge the second branch
+   starts from the pull request branch, because `main` has no workflow until then.
 5. A patch that does not apply (one context line changed in a copy) fails the run at step 3 and
    names the patch. A config symbol renamed in `a14.config` fails it at step 4.
 6. On the laptop, the package installs, boots once through `grub-reboot` and reaches SSH with
    `uname -r` equal to the release name. Wi-Fi, Bluetooth, both cameras, the sound card with the
-   PA Volume ceiling of 6, the keyboard backlight and the watchdog work on it. The laptop returns to the saved default afterwards.
+   PA Volume ceiling of 6, the keyboard backlight and the watchdog work on it. The laptop returns
+   to the saved default afterwards.
 
 ## Later
 
+- **Laptop install spec:** the laptop's GRUB script lists release names ending in `-a14` and,
+  for these builds, containing `-a14-`; the install spec names that pattern.
 - A trimmed config (`make localmodconfig` from the laptop's loaded modules, plus USB storage and
   filesystem modules) for builds of about 10 to 15 minutes, with the full config kept on its own
   branch. To be specced separately.
