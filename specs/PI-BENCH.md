@@ -18,8 +18,17 @@ reboots the laptop into it, firmware handling and result reporting are later spe
 |---|---|
 | [Raspberry Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) | the bench controller |
 | [Raspberry Pi 12.5W micro USB power supply](https://www.raspberrypi.com/products/micro-usb-power-supply/) (or any 5 V, 2 A charger with a short cable) | power into the **PWR IN** socket, so the Pi stays up when the laptop powers off |
-| USB-A to micro-USB data cable with VBUS blocked (the VBUS pin of the A plug taped, or the red wire cut) | the laptop's USB-A port to the Pi's **USB** socket; the Pi's 5 V rail does not feed the laptop |
+| USB-A to micro-USB data cable with its VBUS wire cut | the laptop's USB-A port to the Pi's **USB** socket; the Pi's 5 V rail does not feed the laptop, and the laptop does not power the Pi |
 | microSD card, 32 GB, high endurance | Pi OS, plus test images and logs |
+
+## Cable
+
+The cable's jacket is opened a few centimetres from the USB-A plug and only the VBUS wire is cut.
+Wire colours are not reliable on cheap cables, so the cut is checked, not assumed: with the cable
+between a host and the Pi and no supply on **PWR IN**, the host's `lsusb` shows nothing; with the
+supply plugged in, the Pi appears (as `0a5c:2764 BCM2710 Boot` with no card, as the bench gadget
+with the bench card). If the Pi appears without the supply, VBUS is still connected; if it does
+not appear with the supply, a data wire is cut.
 
 ## Image
 
@@ -30,15 +39,25 @@ reboots the laptop into it, firmware handling and result reporting are later spe
   Debian trixie arm64 container. Same branch rules as the kernel workflow: it runs on a push to any
   branch that changes `pi/` or the workflow, and by manual start. The artifact is the compressed
   image (`.img.xz`) and its SHA-256, kept 30 days, named `pi-bench-<branch>-<run number>`.
-- **Layer** (`pi/layer/`): the packages it needs (`openssh-server`, `dnsmasq-base` or
-  systemd-networkd's DHCP server, `python3`), the `bench` command, its systemd unit, and the
-  network setup of the USB link. Nothing else from Raspberry Pi OS Desktop.
+- **Layer** (`pi/layer/`): the packages it needs (`openssh-server`, `python3`, `wpasupplicant`,
+  `rfkill`, `raspi-utils-core` for `vcgencmd`, `fdisk` and `dosfstools` for the first boot), the
+  `bench` command, its systemd units, and the network setup: systemd-networkd with its DHCP server
+  on the USB link, `wpa_supplicant@wlan0` on Wi-Fi, and mDNS on Wi-Fi so the Pi answers
+  `<host name>.local`. Nothing else from Raspberry Pi OS Desktop.
 - **No secrets in the image.** Wi-Fi network and password, the SSH public key, the user and the host
-  name are set at flash time with Raspberry Pi Imager's customisation settings. Password login over
-  SSH is off.
-- **Storage:** three partitions on the card: boot, root, and `/srv/bench` (ext4, the rest of the
-  card). Root is mounted read-only with a RAM overlay, so a power cut cannot damage it. Drive
-  images, logs and anything the bench keeps live under `/srv/bench`.
+  name are set at flash time with Raspberry Pi Imager's customisation settings. The image uses
+  Imager's `systemd` customisation format (`firstrun.sh` on the boot partition): Imager 1.x offers
+  it for "Use custom" images; Imager 2 offers it only through a local manifest, which
+  `pi/imager-manifest.py <image>` writes. Password login over SSH is off; group `sudo` has
+  passwordless sudo, because `bench` needs root and login is by key only.
+- **Storage:** three partitions on the card: boot (vfat, mounted on `/boot`, where Imager's
+  `firstrun.sh` expects `cmdline.txt`), root, and `/srv/bench` (ext4). Drive images, logs and
+  anything the bench keeps live under `/srv/bench`.
+- **First boot:** the flashed card boots read-write once. Imager's `firstrun.sh` applies the
+  settings, then `bench-firstboot` makes the SSH host keys, grows `/srv/bench` to the end of the
+  card and switches the kernel command line to the read-only root, then reboots. From then on `/`
+  is a RAM overlay over the root partition, which is mounted read-only, so a power cut cannot
+  damage it.
 - **Size:** the compressed image stays under 600 MB.
 
 ## Gadget
@@ -58,9 +77,21 @@ composite gadget, `1d6b:0104`; product string `A14 bench`, serial number from th
 The gadget stays bound when the host reboots, sleeps or is switched off; the host enumerates it
 again by itself when it comes back. `bench gadget down` unbinds and removes it.
 
+## Programs
+
+Every program in `pi/` is Python 3, standard library only: `bench.py`, `bench-firstboot`, the
+image check run by the workflow (`check-image.py`), `imager-manifest.py` and the test script.
+Shell is used only where the tool running the file requires it: rpi-image-gen's hooks, and
+`bench-overlay-init`, which runs as PID 1 before `/proc` is mounted.
+
 ## bench command
 
 One Python 3 file (`pi/bench.py`, installed as `/usr/local/bin/bench`), standard library only.
+
+The keyboard report descriptor is built from named HID items (Usage Page, Usage Minimum, Report
+Size, Input and so on), one per line with a comment for each field of the report, not written as a
+hex string. Its source is the boot-protocol keyboard descriptor of the USB HID specification (Device
+Class Definition for HID 1.11, Appendix B.1), named in the code.
 
 | Command | Action |
 |---|---|
@@ -76,6 +107,26 @@ One Python 3 file (`pi/bench.py`, installed as `/usr/local/bin/bench`), standard
 Exit code 0 on success, non-zero with one line of reason on failure (for example a key name it
 does not know, or a write to `/dev/hidg0` with no host connected).
 
+## Documentation
+
+`docs/pi-bench.md` is the owner's guide, written for someone who has not seen this spec:
+
+1. What the bench is and what it does for the laptop.
+2. Parts, with product links.
+3. Making the cable: where to open the jacket, which wire to cut, and the `lsusb` check from
+   Cable. Images: the owner's photo of the cut cable, cropped and annotated
+   (`docs/images/cable-vbus-cut.jpg`), and a drawing of the USB-A plug face with the four contacts
+   named (`docs/images/usb-a-pinout.svg`).
+4. Flashing: which artifact to download, the Imager steps for 1.x and 2 (with `imager-manifest.py`),
+   and the settings to fill in.
+5. Wiring: a drawing of supply to **PWR IN** and the laptop's USB-A port to **USB** through the
+   cable (`docs/images/wiring.svg`).
+6. The `bench` commands, with one example each.
+7. Running the tests, and what each owner step involves.
+
+Photos are the owner's own, with metadata stripped; no images are taken from product pages. The
+drawings are SVG, made for this repository.
+
 ## Tests
 
 The host is the Zenbook A14 itself, on its normal Linux, through its USB-A port, so the cable is
@@ -85,29 +136,38 @@ the laptop's session.
 Tests run in their numbered order. Each is marked **owner** (needs the owner's hands) or
 **unattended**.
 
-1. **Unattended.** The workflow builds the image on a push to the pull request branch; the run time
-   and image size are in the PR. The image holds no Wi-Fi password, SSH private key or user
-   password (checked by mounting it in the workflow and searching for them).
-2. **Owner.** Flash the card with Raspberry Pi Imager from that image, with Wi-Fi, user and SSH
-   public key set; put it in the Pi. Connect the supply to **PWR IN** and the VBUS-blocked data
-   cable from the laptop's USB-A port to **USB**; power on.
-3. **Unattended.** The Pi reaches SSH over Wi-Fi within 90 s of power-on. `/` is read-only,
-   `/srv/bench` is writable, and a file written to `/` is gone after a reboot of the Pi.
-4. **Unattended.** Within 60 s of power-on, the laptop's `lsusb -v` shows `1d6b:0104 A14 bench`
-   with HID, mass storage, CDC NCM and CDC ACM interfaces.
+1. **Unattended.** The workflow runs the unit tests of `bench.py` (the keyboard descriptor equals
+   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports), then builds
+   the image on a push to the pull request branch; the run time and image size are in the PR. The
+   image holds no Wi-Fi password, SSH private key or user password (checked by mounting it in the
+   workflow and searching for them).
+2. **Owner.** Follow `docs/pi-bench.md`: flash the card, put it in the Pi, connect the cable from
+   the laptop's USB-A port to **USB** with no supply on **PWR IN**, then plug in the supply when the
+   test script says so. The script checks the cable as in Cable: nothing on the laptop's `lsusb`
+   before the supply, the Pi after it. Any step in the guide that is unclear or wrong is fixed in
+   the guide.
+3. **Unattended.** After first boot has finished (the Pi is on the read-only root), the Pi reaches
+   SSH over Wi-Fi within 90 s of `systemctl reboot` on the Pi. `/` is an overlay on RAM over the
+   root partition, which is mounted read-only; `/srv/bench` is writable; a file written to `/` is
+   gone after a reboot of the Pi.
+4. **Unattended.** Within 60 s of `systemctl reboot` on the Pi, the laptop's `lsusb -v` shows
+   `1d6b:0104 A14 bench` with HID, mass storage, CDC NCM and CDC ACM interfaces.
 5. **Unattended.** `bench type hello` and `bench key enter` arrive as those key events; `bench key
    ctrl+alt+f2` arrives as one chord.
 6. **Unattended.** With no medium the laptop sees a removable disk with no medium. `bench drive
    load` of a 1 GB file with a known pattern: the laptop reads it back from the block device with
-   the same SHA-256 at 25 MB/s or more. `bench drive eject` then `load` of a second file: the
+   the same SHA-256 at 20 MB/s or more (the Zero 2 W's SD interface runs at 25 MB/s raw). `bench drive eject` then `load` of a second file: the
    laptop sees the new content without replugging. A write from the laptop changes the backing
    file.
 7. **Unattended.** The laptop gets `10.42.0.2` by DHCP, keeps its Wi-Fi default route and DNS,
    pings `10.42.0.1` and reaches the Pi's SSH over the USB link. The Pi pings the laptop.
 8. **Unattended.** A line written on the laptop's `/dev/ttyACM0` arrives through `bench serial
-   read`, and `bench serial send` arrives on the laptop.
+   read`, and `bench serial send` arrives on the laptop. Lines the laptop's ModemManager writes
+   while probing the new port (`AT` commands) are ignored by the test, not counted as failures.
 9. **Unattended.** The laptop reboots (`systemctl reboot` over SSH): once it is up again, tests 4
    and 7 pass without any action on the Pi.
+10. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
+    image it links exists; `exiftool` finds no camera make, model, GPS or date in any photo.
 
 ## Later
 
@@ -116,9 +176,10 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
   entry made with `efibootmgr --bootnext` on the laptop).
 - **Test system:** a minimal arm64 root filesystem with the test suite and our kernel, built on
   GitHub (`mmdebstrap`) and smoke-tested in QEMU, assembled on the Pi into the drive image.
-- **Boot helper and test cycle:** a small helper on the laptop's daily system that, when the bench asks, sets the
-  one-time boot entry and reboots; runs only in a fixed night window and only on the charger; the
-  watchdog recovers hangs; results come back over the USB network.
+- **Boot helper and test cycle:** a small helper on the laptop's daily system that, when the bench
+  asks, sets the one-time boot entry and reboots; runs only in a fixed night window and only on the
+  charger; the watchdog recovers hangs; results come back over the USB network. It also installs a
+  udev rule so ModemManager leaves the gadget's serial port alone.
 - **Firmware on the Pi:** the firmware installer runs on the Pi to download and extract the ASUS
   files into the test images; they never go to GitHub.
 - **Camera:** a Pi camera module aimed at the screen for firmware menus, GRUB and hangs.
