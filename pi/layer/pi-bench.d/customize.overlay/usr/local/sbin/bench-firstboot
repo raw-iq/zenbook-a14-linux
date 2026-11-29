@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs once, on the first normal boot after flashing, while the root file
+# system is still writable (Raspberry Pi Imager's first-boot script has run by
+# then): make the SSH host keys, grow /srv/bench to the end of the card, then
+# switch the kernel command line to the read-only root with a RAM overlay and
+# reboot into it.
+
+set -eu
+
+[ "$(findmnt -n -o FSTYPE /)" != overlay ] || exit 0
+cmdline=/boot/cmdline.txt
+init=/usr/local/sbin/bench-overlay-init
+if grep -q "init=$init" "$cmdline"; then
+   exit 0
+fi
+
+# Host keys live on the read-only root from now on.
+ssh-keygen -A
+
+part=$(findmnt -n -o SOURCE /srv/bench)
+name=${part##*/}
+disk=/dev/$(lsblk -n -o PKNAME "$part")
+num=$(cat "/sys/class/block/$name/partition")
+echo ', +' | sfdisk --no-reread --no-tell-kernel -N "$num" "$disk"
+partx -u -n "$num" "$disk"
+resize2fs "$part"
+
+sed -i -e '1s/\(^\| \)rw\( \|$\)/\1ro\2/' -e "1s|\$| init=$init|" "$cmdline"
+echo "bench-firstboot: $(cat "$cmdline")"
+sync
+systemctl --no-block reboot

@@ -1,0 +1,11 @@
+[Unit]
+Description=A14 bench first boot: grow /srv/bench, then switch to the read-only root
+After=local-fs.target ssh-hostkeys-generate.service
+ConditionPathExists=/boot/cmdline.txt
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bench-firstboot
+
+[Install]
+WantedBy=multi-user.target

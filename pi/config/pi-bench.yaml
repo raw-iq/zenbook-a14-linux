@@ -1,0 +1,24 @@
+device:
+  layer: rpizero2w
+  hostname: a14-bench
+  user1sudo: nopasswd
+
+ssh:
+  pubkey_only: y
+
+rpisec:
+  eepromupd: n
+
+image:
+  layer: pi-bench-image
+  name: pi-bench
+  idp_enable: n
+
+sbom:
+  enable: n
+
+deploy:
+  compression: none
+
+layer:
+  bench: pi-bench

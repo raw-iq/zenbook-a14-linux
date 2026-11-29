@@ -1,0 +1,3 @@
+# Raspberry Pi Imager renames the image's first user; it stays in group sudo.
+# Login is by SSH key only, and bench needs root.
+%sudo ALL=(ALL:ALL) NOPASSWD: ALL

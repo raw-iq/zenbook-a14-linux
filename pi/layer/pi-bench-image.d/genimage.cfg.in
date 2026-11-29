@@ -1,0 +1,52 @@
+image <IMAGE_NAME>.<IMAGE_SUFFIX> {
+   hdimage {
+      align = 4M
+      partition-table-type = "mbr"
+      disk-signature = <DISK_SIGNATURE>
+   }
+
+   partition boot {
+      in-partition-table = true
+      partition-type = 0xC
+      image = boot.vfat
+      bootable = true
+   }
+
+   partition root {
+      in-partition-table = true
+      partition-type = 0x83
+      image = root.ext4
+   }
+
+   partition bench {
+      in-partition-table = true
+      partition-type = 0x83
+      image = bench.ext4
+   }
+}
+
+image boot.vfat {
+   vfat {
+      label = "BOOT"
+   }
+   size = 256M
+   mountpoint = "/boot/firmware"
+}
+
+image root.ext4 {
+   ext4 {
+      label = "ROOT"
+      use-mke2fs = true
+   }
+   size = 130%
+   mountpoint = "/"
+}
+
+image bench.ext4 {
+   ext4 {
+      label = "BENCH"
+      use-mke2fs = true
+   }
+   size = 64M
+   mountpoint = "/srv/bench"
+}

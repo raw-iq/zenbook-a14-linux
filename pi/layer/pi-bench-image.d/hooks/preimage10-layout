@@ -1,0 +1,26 @@
+#!/bin/bash
+# Writes the genimage layout, the fstab and the root= argument, all keyed to
+# one MBR disk signature.
+
+set -eu
+
+fs=$1
+genimg_in=$2
+
+sig=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
+[[ $sig =~ ^[0-9a-f]{8}$ && $sig != 00000000 ]] || die "bad disk signature '$sig'"
+
+mkdir -p "$LAYER_WORKDIR/for/linux-base/cmdline.d"
+echo "-root=* root=PARTUUID=${sig}-02" > "$LAYER_WORKDIR/for/linux-base/cmdline.d/50-root"
+
+# The root is not listed: the kernel mounts it, read-write on the first boot
+# and read-only under the RAM overlay after that (see bench-firstboot).
+cat > "$fs/etc/fstab" << EOF2
+PARTUUID=${sig}-01  /boot       vfat  defaults,noatime  0  2
+PARTUUID=${sig}-03  /srv/bench  ext4  defaults,noatime  0  2
+EOF2
+
+sed -e "s|<IMAGE_NAME>|$IGconf_image_name|g" \
+    -e "s|<IMAGE_SUFFIX>|$IGconf_image_suffix|g" \
+    -e "s|<DISK_SIGNATURE>|0x$sig|g" \
+    "$LAYER_DOTD/genimage.cfg.in" > "$genimg_in/genimage.cfg"

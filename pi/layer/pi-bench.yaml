@@ -1,0 +1,31 @@
+# METABEGIN
+# X-Env-Layer-Name: pi-bench
+# X-Env-Layer-Category: app
+# X-Env-Layer-Desc: Zenbook A14 bench controller. A composite USB gadget
+#  (keyboard, drive, network, serial) driven by the bench command, Wi-Fi
+#  through wpa_supplicant, and a read-only root with a RAM overlay.
+# X-Env-Layer-Version: 1.0.0
+# X-Env-Layer-Requires: debian-trixie-arm64-multi,
+#  rpi-debian-trixie,
+#  rpi-essential-base,
+#  rpi-misc-skel,
+#  systemd-net-min,
+#  openssh-server,
+#  systemd-timesyncd,
+#  wireless-regulatory
+# METAEND
+---
+mmdebstrap:
+  packages:
+    # bench is one Python file using the standard library only
+    - python3
+    # Wi-Fi: Raspberry Pi Imager's first-boot script writes
+    # /etc/wpa_supplicant/wpa_supplicant.conf
+    - wpasupplicant
+    - rfkill
+    # vcgencmd, for the undervoltage and throttling flags
+    - raspi-utils-core
+    # growing /srv/bench on the first boot, checking /boot
+    - fdisk
+    - dosfstools
+    - kmod

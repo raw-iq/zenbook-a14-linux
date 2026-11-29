@@ -1,0 +1,23 @@
+#!/bin/sh
+# Started by the kernel as PID 1 (init= on the kernel command line, with the
+# root partition mounted read-only): mounts a RAM overlay over the root, so
+# writes to / go to RAM and are gone at the next boot, then starts systemd.
+# The read-only root partition stays visible at /media/root-ro.
+
+fallback() {
+   echo "bench-overlay-init: $1; starting without the overlay" > /dev/kmsg
+   exec /sbin/init
+}
+
+mount -t proc proc /proc || fallback "cannot mount /proc"
+modprobe overlay 2> /dev/null
+mount -t tmpfs -o mode=0755 bench-overlay /mnt || fallback "cannot mount a tmpfs on /mnt"
+mkdir -p /mnt/lower /mnt/upper /mnt/work /mnt/root
+mount --bind / /mnt/lower || fallback "cannot bind the root to /mnt/lower"
+mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/upper,workdir=/mnt/work /mnt/root ||
+   fallback "cannot mount the overlay"
+mkdir -p /mnt/root/media/root-ro
+umount /proc
+cd /mnt/root || fallback "cannot enter the overlay"
+pivot_root . media/root-ro || fallback "pivot_root failed"
+exec chroot . /sbin/init
