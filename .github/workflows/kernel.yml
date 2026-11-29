@@ -22,15 +22,16 @@ jobs:
   build:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
-    env:
-      SRC: ${{ runner.workspace }}/linux
-      OUT: ${{ runner.workspace }}/out
     steps:
       - name: Check out this repository
         uses: actions/checkout@v4
 
       - name: Start the clock and the disk sampler
         run: |
+          # The kernel tree and the output directory sit beside this checkout; bindeb-pkg
+          # writes the packages to the tree's parent directory.
+          echo "SRC=$RUNNER_WORKSPACE/linux" >> "$GITHUB_ENV"
+          echo "OUT=$RUNNER_WORKSPACE/out" >> "$GITHUB_ENV"
           date +%s > "$RUNNER_TEMP/start"
           df -B1M --output=used / | tail -n 1 | tr -d ' ' > "$RUNNER_TEMP/disk-base"
           # Samples the used space on / every 10 s for the rest of the job; the last step reads the peak.
