@@ -23,8 +23,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
     env:
-      SRC: ${{ github.workspace }}/../linux
-      OUT: ${{ github.workspace }}/../out
+      SRC: ${{ runner.workspace }}/linux
+      OUT: ${{ runner.workspace }}/out
     steps:
       - name: Check out this repository
         uses: actions/checkout@v4
