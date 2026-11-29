@@ -3,27 +3,34 @@
 # mounted the root partition read-only): mounts a RAM overlay over the root,
 # so writes to / go to RAM and are gone at the next boot, then starts systemd.
 # The read-only root partition stays visible at /media/root-ro.
+#
+# Every mount uses -n: once /run has moved, mount(8) cannot update
+# /run/mount/utab and would report a mount that worked as failed.
+
+# The kernel log stays reachable through fd 3 after /dev moves away.
+exec 3> /dev/kmsg || exec 3> /dev/console
 
 fallback() {
-   echo "bench-overlay-init: $1; starting without the overlay" > /dev/kmsg
+   echo "bench-overlay-init: $1; starting without the overlay" >&3
    exec /sbin/init
 }
 
 # Without an initramfs /proc is not mounted yet.
-[ -e /proc/mounts ] || mount -t proc proc /proc || fallback "cannot mount /proc"
+[ -e /proc/mounts ] || mount -n -t proc proc /proc || fallback "cannot mount /proc"
 modprobe overlay 2> /dev/null
-mount -t tmpfs -o mode=0755 bench-overlay /mnt || fallback "cannot mount a tmpfs on /mnt"
+mount -n -t tmpfs -o mode=0755 bench-overlay /mnt || fallback "cannot mount a tmpfs on /mnt"
 mkdir -p /mnt/lower /mnt/upper /mnt/work /mnt/root
-mount --bind / /mnt/lower || fallback "cannot bind the root to /mnt/lower"
-mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/upper,workdir=/mnt/work /mnt/root ||
+mount -n --bind / /mnt/lower || fallback "cannot bind the root to /mnt/lower"
+mount -n -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/upper,workdir=/mnt/work /mnt/root ||
    fallback "cannot mount the overlay"
 mkdir -p /mnt/root/media/root-ro
 # The API file systems the initramfs mounted move along into the new root.
 for d in /dev /run /sys /proc; do
    if mountpoint -q "$d"; then
-      mount --move "$d" "/mnt/root$d" || fallback "cannot move $d"
+      mount -n --move "$d" "/mnt/root$d" || fallback "cannot move $d"
    fi
 done
 cd /mnt/root || fallback "cannot enter the overlay"
 pivot_root . media/root-ro || fallback "pivot_root failed"
-exec chroot . /sbin/init
+echo "bench-overlay-init: / is a RAM overlay over the read-only root (/media/root-ro)" >&3
+exec chroot . /sbin/init 3>&-

@@ -1,8 +1,8 @@
 # Runs the unit tests of pi/bench.py and pi/flash.py and the check of
-# docs/pi-bench.md, then
-# builds the Raspberry Pi Zero 2 W bench image (Raspberry Pi OS Lite, 64-bit,
-# Debian trixie) with rpi-image-gen from pi/config, pi/layer and pi/bench.py,
-# checks it for secrets and uploads it as pi-bench-<branch>-<run number>.
+# docs/pi-bench.md, then builds the Raspberry Pi Zero 2 W bench image
+# (Raspberry Pi OS Lite, 64-bit, Debian trixie) with rpi-image-gen from
+# pi/config, pi/layer and pi/bench.py, checks it for secrets, boots slot A in
+# QEMU and uploads it as pi-bench-<branch>-<run number>.
 name: pi-image
 
 on:
@@ -48,7 +48,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git ca-certificates curl xz-utils python3 fdisk mount util-linux \
-            libimage-exiftool-perl
+            libimage-exiftool-perl qemu-system-arm
 
       - name: Check out this repository
         uses: actions/checkout@v4
@@ -92,6 +92,9 @@ jobs:
 
       - name: 4. Check the image (layout, bench files, no secrets)
         run: python3 pi/check-image.py "$IMG"
+
+      - name: Boot slot A in QEMU (bench-overlay-init makes the overlay the root)
+        run: python3 pi/boot-test.py "$IMG" --log "$RUNNER_TEMP/boot-test.log"
 
       - name: 5. Compress
         run: |

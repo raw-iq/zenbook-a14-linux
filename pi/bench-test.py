@@ -131,14 +131,14 @@ class Bench:
     def gadget_present(self):
         return self.on_laptop("lsusb -d %s" % GADGET, check=False).returncode == 0
 
-    def ncm_interface(self):
+    def usb_net_interface(self):
         out = self.on_laptop(
             "for d in /sys/class/net/*; do "
-            '[ "$(basename "$(readlink -f "$d/device/driver")")" = cdc_ncm ] && basename "$d"; '
+            '[ "$(basename "$(readlink -f "$d/device/driver")")" = cdc_ether ] && basename "$d"; '
             "done; true"
         ).stdout.split()
         if len(out) != 1:
-            raise Failed("expected one cdc_ncm interface on the laptop, found %r" % out)
+            raise Failed("expected one cdc_ether interface (the gadget's ECM) on the laptop, found %r" % out)
         return out[0]
 
     def drive_device(self):
@@ -286,7 +286,7 @@ class Bench:
             (int(c), int(s))
             for c, s in re.findall(r"bInterfaceClass\s+(\d+).*?\n\s*bInterfaceSubClass\s+(\d+)", out)
         )
-        want = {(3, 1): "HID", (8, 6): "mass storage", (2, 13): "CDC NCM", (2, 2): "CDC ACM"}
+        want = {(3, 1): "HID", (8, 6): "mass storage", (2, 6): "CDC ECM", (2, 2): "CDC ACM"}
         missing = [name for key, name in want.items() if key not in found]
         if missing:
             problems.append("no %s interface" % ", ".join(missing))
@@ -296,7 +296,7 @@ class Bench:
         self.result(
             4,
             not problems,
-            "; ".join(problems) if problems else timing + "%s A14 bench with HID, mass storage, CDC NCM, CDC ACM" % GADGET,
+            "; ".join(problems) if problems else timing + "%s A14 bench with HID, mass storage, CDC ECM, CDC ACM" % GADGET,
         )
 
     # Test 5: keyboard
@@ -437,7 +437,7 @@ class Bench:
     # Test 7: network
 
     def test_7(self):
-        iface = self.ncm_interface()
+        iface = self.usb_net_interface()
         t0 = time.monotonic()
         while "10.42.0.2/24" not in self.on_laptop("ip -4 -o addr show dev %s" % iface).stdout:
             if time.monotonic() - t0 > 60:

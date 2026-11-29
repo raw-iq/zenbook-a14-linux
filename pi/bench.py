@@ -27,7 +27,7 @@ import tty
 CONFIGFS = "/sys/kernel/config/usb_gadget"
 GADGET = CONFIGFS + "/bench"
 CONFIG = GADGET + "/configs/c.1"
-FUNCTIONS = ("hid.usb0", "mass_storage.usb0", "ncm.usb0", "acm.usb0")
+FUNCTIONS = ("hid.usb0", "mass_storage.usb0", "ecm.usb0", "acm.usb0")
 LUN = GADGET + "/functions/mass_storage.usb0/lun.0"
 UDC_CLASS = "/sys/class/udc"
 HIDG = "/dev/hidg0"
@@ -288,7 +288,7 @@ def gadget_create():
     write(GADGET + "/idProduct", PRODUCT_ID)
     write(GADGET + "/bcdDevice", "0x0100")
     write(GADGET + "/bcdUSB", "0x0200")
-    # Interface association descriptors (NCM and ACM use two interfaces each)
+    # Interface association descriptors (ECM and ACM use two interfaces each)
     write(GADGET + "/bDeviceClass", "0xef")
     write(GADGET + "/bDeviceSubClass", "0x02")
     write(GADGET + "/bDeviceProtocol", "0x01")
@@ -307,6 +307,9 @@ def gadget_create():
     write(hid + "/protocol", "1")
     write(hid + "/subclass", "1")
     write(hid + "/report_length", "8")
+    # Keyboard LEDs arrive as SET_REPORT on endpoint 0; an interrupt OUT
+    # endpoint would only take one of the controller's endpoints.
+    write(hid + "/no_out_endpoint", "1")
     with open(hid + "/report_desc", "wb") as f:
         f.write(KEYBOARD_REPORT_DESC)
 
@@ -315,10 +318,13 @@ def gadget_create():
     write(LUN + "/ro", "0")
     write(LUN + "/cdrom", "0")
 
-    ncm = GADGET + "/functions/ncm.usb0"
-    os.mkdir(ncm)
-    write(ncm + "/host_addr", mac(serial, "a1"))
-    write(ncm + "/dev_addr", mac(serial, "a0"))
+    # CDC ECM: one Ethernet frame per USB transfer. CDC NCM's 16 KiB
+    # transfer blocks from the host stalled on the Pi's dwc2 controller
+    # (host TX watchdog, then a bus reset, every 40 to 60 s).
+    ecm = GADGET + "/functions/ecm.usb0"
+    os.mkdir(ecm)
+    write(ecm + "/host_addr", mac(serial, "a1"))
+    write(ecm + "/dev_addr", mac(serial, "a0"))
 
     os.mkdir(GADGET + "/functions/acm.usb0")
 
