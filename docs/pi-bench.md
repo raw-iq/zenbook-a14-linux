@@ -71,11 +71,13 @@ partition on its first start.
    git checkout pi-bench
    run=$(gh run list --workflow pi-image.yml --branch pi-bench --status success --limit 1 \
        --json databaseId --jq '.[0].databaseId')
+   rm -rf ~/pi-bench-image
    gh run download "$run" --dir ~/pi-bench-image
-   ls ~/pi-bench-image
+   ls ~/pi-bench-image/*
    ```
 
-   `ls` shows `pi-bench-pi-bench-<run number>.img.xz` and its `.sha256`.
+   `ls` shows the artifact's folder, `pi-bench-pi-bench-<run number>`, holding
+   `pi-bench-pi-bench-<run number>.img.xz` and its `.sha256`.
 
 2. Put the microSD card in the reader and find its device:
 
@@ -91,7 +93,7 @@ partition on its first start.
    step 2:
 
    ```
-   sudo python3 pi/flash.py --image ~/pi-bench-image/pi-bench-*.img.xz --device /dev/sdb \
+   sudo python3 pi/flash.py --image ~/pi-bench-image/*/pi-bench-*.img.xz --device /dev/sdb \
        --hostname a14-bench --user <your user name> --ssh-key ~/.ssh/id_ed25519.pub \
        --wifi-ssid '<Wi-Fi network name>'
    ```
