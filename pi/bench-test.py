@@ -710,8 +710,8 @@ class Bench:
         problems = []
         if status.get("current slot") != start:
             problems.append("current slot %s, not the old slot %s" % (status.get("current slot"), start))
-        if "failed" not in last:
-            problems.append("last update: %s" % last)
+        if "did not finish booting" not in last:
+            problems.append("last update does not record the reset: %s" % last)
         if secs > 240:
             problems.append("back in the old slot after %.0f s, over 4 minutes" % secs)
         self.result(12, not problems, "; ".join(problems) if problems else

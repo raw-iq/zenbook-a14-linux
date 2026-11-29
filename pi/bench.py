@@ -34,6 +34,9 @@ HIDG = "/dev/hidg0"
 TTYGS = "/dev/ttyGS0"
 BENCH_DIR = "/srv/bench"
 DRIVES = BENCH_DIR + "/drives"
+# The loaded drive file, kept across reboots and updates; gadget up loads it
+# again.
+DRIVE_STATE = BENCH_DIR + "/drive-loaded"
 
 VENDOR_ID = "0x1d6b"  # Linux Foundation
 PRODUCT_ID = "0x0104"  # Multifunction Composite Gadget
@@ -336,6 +339,8 @@ def gadget_up():
         gadget_create()
     if udc_name():
         return
+    if os.path.isdir(BENCH_DIR):
+        drive_restore()
     bind_udc()
 
 
@@ -470,6 +475,8 @@ def drive_file():
 def drive_eject():
     need_root()
     need_gadget()
+    if os.path.exists(DRIVE_STATE):
+        os.remove(DRIVE_STATE)
     if not drive_file():
         return
     if os.path.exists(LUN + "/forced_eject"):
@@ -489,6 +496,14 @@ def drive_load(name):
         raise BenchError("no such file: %s" % path)
     drive_eject()
     write(LUN + "/file", path)
+    write_atomic(DRIVE_STATE, path + "\n", 0o644)
+
+
+def drive_restore():
+    """Loads the drive file that was loaded before the reboot, if it is still there."""
+    path = read(DRIVE_STATE)
+    if path and os.path.isfile(path) and not drive_file():
+        write(LUN + "/file", path)
 
 
 # Serial
@@ -1150,14 +1165,14 @@ def update_check():
             pending = json.load(f)
     except (OSError, ValueError):
         pending = None
-    if is_tryboot():
+    if is_tryboot() and pending and pending.get("slot") == cur:
         deadline = time.monotonic() + HEALTH_TIMEOUT
         while True:
             ok, reason = health_decision(health_checks())
             if ok or time.monotonic() > deadline:
                 break
             time.sleep(5)
-        version = pending.get("version", "?") if pending else "?"
+        version = pending.get("version", "?")
         if ok:
             commit()
             record("committed: slot %s (%s) is current" % (cur, version))
@@ -1166,12 +1181,15 @@ def update_check():
             os.sync()
             return
         record("failed: slot %s (%s): %s; back to slot %s" % (cur, version, reason, other_slot(cur)))
+        pending["recorded"] = True
+        write_atomic(PENDING, json.dumps(pending) + "\n", 0o644)
         os.sync()
         subprocess.run(["systemctl", "reboot"], check=False)
         return
     if pending and pending.get("tried") and pending.get("slot") != cur:
-        last = open(LAST).read() if os.path.exists(LAST) else ""
-        if "slot %s" % pending["slot"] not in last or "committed" in last:
+        # The new slot records a failed health check itself; a reset or a
+        # panic leaves nothing, so it is recorded here.
+        if not pending.get("recorded"):
             record("failed: slot %s (%s) did not finish booting (reset by the watchdog or a panic); slot %s is current"
                    % (pending["slot"], pending.get("version", "?"), cur))
         for path in (PENDING, os.path.join(BOOT, "tryboot.txt")):

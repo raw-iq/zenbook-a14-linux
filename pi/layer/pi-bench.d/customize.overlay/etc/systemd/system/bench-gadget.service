@@ -2,7 +2,7 @@
 Description=A14 bench USB gadget
 DefaultDependencies=no
 Requires=sys-kernel-config.mount
-After=sys-kernel-config.mount systemd-modules-load.service
+After=sys-kernel-config.mount systemd-modules-load.service local-fs.target
 Conflicts=shutdown.target
 Before=shutdown.target
 

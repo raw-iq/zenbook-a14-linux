@@ -253,5 +253,30 @@ class SerialLog(unittest.TestCase):
             self.assertEqual([f for f in os.listdir(d)], ["serial.log"])
 
 
+class DriveState(unittest.TestCase):
+    def test_restore_only_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            lun = os.path.join(d, "lun.0")
+            os.mkdir(lun)
+            with open(os.path.join(lun, "file"), "w") as f:
+                f.write("\n")
+            drive = os.path.join(d, "drive.img")
+            state = os.path.join(d, "drive-loaded")
+            saved = (bench.LUN, bench.DRIVE_STATE)
+            bench.LUN, bench.DRIVE_STATE = lun, state
+            try:
+                bench.drive_restore()  # no state: nothing loaded
+                self.assertEqual(bench.drive_file(), "")
+                with open(state, "w") as f:
+                    f.write(drive + "\n")
+                bench.drive_restore()  # the file is gone: nothing loaded
+                self.assertEqual(bench.drive_file(), "")
+                open(drive, "w").close()
+                bench.drive_restore()
+                self.assertEqual(bench.drive_file(), drive)
+            finally:
+                bench.LUN, bench.DRIVE_STATE = saved
+
+
 if __name__ == "__main__":
     unittest.main()
