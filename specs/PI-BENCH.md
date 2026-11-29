@@ -1,4 +1,4 @@
-# Pi bench image and USB gadget
+# Pi bench image, USB gadget and updates
 
 ## Goal
 
@@ -8,9 +8,19 @@
    backed by a file, a network link and a serial line, all at once.
 3. One command on the Pi, `bench`, drives all four. A host reaches it over SSH, through Wi-Fi or
    the USB network.
+4. A new bench image reaches the Pi over the network and replaces the running system without
+   anyone taking the card out. An image that does not come up healthy is abandoned by itself: the
+   Pi goes back to the image it ran before.
+5. The Pi's settings (host name, user, SSH keys, Wi-Fi) survive every update and every re-flash,
+   and can be changed over SSH without a re-flash; everything under `/srv/bench` survives every
+   update.
 
-This spec covers the image and the gadget only. The test system the drive boots, the boot helper that
-reboots the laptop into it, firmware handling and result reporting are later specs (see Later).
+Two words are used strictly: an **update** installs a new image over the network while the Pi
+runs; a **re-flash** writes a whole image to the card in a card reader with `flash.py`.
+
+This spec covers the image, the gadget and updates. The test system the drive boots, the boot
+helper that reboots the laptop into it, firmware handling and result reporting are later specs
+(see Later).
 
 ## Hardware
 
@@ -37,28 +47,78 @@ not appear with the supply, a data wire is cut.
   Raspberry Pi OS) and one layer of ours.
 - **Build:** `.github/workflows/pi-image.yml` on `ubuntu-24.04-arm`, running rpi-image-gen in a
   Debian trixie arm64 container. Same branch rules as the kernel workflow: it runs on a push to any
-  branch that changes `pi/`, `docs/` or the workflow, and by manual start. The artifact is the compressed
-  image (`.img.xz`) and its SHA-256, kept 30 days, named `pi-bench-<branch>-<run number>`.
+  branch that changes `pi/`, `docs/` or the workflow, and by manual start. The artifact is the
+  compressed image (`.img.xz`) and its SHA-256, kept 30 days, named
+  `pi-bench-<branch>-<run number>`.
 - **Layer** (`pi/layer/`): the packages it needs (`openssh-server`, `python3`, `wpasupplicant`,
   `rfkill`, `raspi-utils-core` for `vcgencmd`, `fdisk` and `dosfstools` for the first boot), the
   `bench` command, its systemd units, and the network setup: systemd-networkd with its DHCP server
   on the USB link, `wpa_supplicant@wlan0` on Wi-Fi, and mDNS on Wi-Fi so the Pi answers
   `<host name>.local`. Nothing else from Raspberry Pi OS Desktop.
+- **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect.
 - **No secrets in the image.** Wi-Fi network and password, the SSH public key, the user and the host
   name are set at flash time by `flash.py` (see Flashing). No Raspberry Pi Imager and no GUI
   application is involved. Password login over SSH is off; the user has no password; group `sudo`
   has passwordless sudo, because `bench` needs root and login is by key only.
-- **Storage:** three partitions on the card: boot (vfat, mounted on `/boot`), root, and
-  `/srv/bench` (ext4). Drive images, logs and anything the bench keeps live under `/srv/bench`.
-- **First boot:** the flashed card boots read-write once. `bench-firstboot` reads
-  `/boot/bench-flash.json` (written by `flash.py`), sets the host name, creates the user with the
-  SSH public key, writes the Wi-Fi network to `wpa_supplicant-wlan0.conf` (mode 0600) and deletes
-  `bench-flash.json`, so the password is no longer on the boot partition. It then makes the SSH
-  host keys, grows `/srv/bench` to the end of the card and switches the kernel command line to the
-  read-only root, then reboots. From then on `/`
-  is a RAM overlay over the root partition, which is mounted read-only, so a power cut cannot
-  damage it.
 - **Size:** the compressed image stays under 600 MB.
+
+## Card layout
+
+The card uses an MBR partition table (the Zero 2 W firmware boots from MBR), so partitions beyond
+the first three sit in an extended partition:
+
+| Partition | Content |
+|---|---|
+| 1, boot (vfat, 512 MB) | the firmware (`bootcode.bin`, `start*.elf`, `fixup*.dat`); `config.txt` and `tryboot.txt`; one directory per slot, `a/` and `b/`, each with that slot's kernel, initramfs, device trees, overlays and `cmdline.txt` |
+| 2, settings (ext4, 32 MB, label `bench-settings`) | the Pi's settings; starts at the same sector in every layout this repository ever uses |
+| 3, extended | holds 5 to 7 |
+| 5, root A (ext4, 4 GiB) | slot A's root file system |
+| 6, root B (ext4, 4 GiB) | slot B's root file system |
+| 7, `/srv/bench` (ext4, rest of the card) | drive images, logs, updates |
+
+- `config.txt` selects the current slot (`os_prefix=a/` and that slot's `cmdline`), and
+  `tryboot.txt` the other one. Each slot's `cmdline.txt` names its own root partition by PARTUUID.
+- A new card has the image in slot A and slot B empty; `tryboot.txt` is written only by an update.
+- **Slot size:** both root slots are 4 GiB, fixed for the life of the layout, so every later image
+  fits either slot. The image carries its root file system only as large as its contents;
+  `flash.py` (for slot A) and `bench update install` (for the other slot) write it into the slot
+  and grow it to fill the slot with `resize2fs`. The workflow warns when the root contents pass
+  3 GiB and fails the build past 3.5 GiB. On a 32 GB card `/srv/bench` gets about 23 GB.
+- The firmware files are shared by both slots. An update replaces them only when the new image's
+  copies differ, and says so; a fault in new firmware is not covered by the fallback.
+- **Read-only roots:** the running slot's root is mounted read-only with a RAM overlay over it from
+  the very first boot, so writes to `/` go to RAM and are gone at the next boot, and a power cut
+  cannot damage the root. The other slot is not mounted. Neither root is ever written except by
+  `flash.py` and `bench update install`, which write a whole file system into a slot.
+
+## Settings
+
+The root file systems hold no settings, so either slot boots with the same identity.
+
+- **Written by `flash.py`:** the settings partition is filled on the host that flashes the card:
+  `settings.json` (host name, user, SSH public key, Wi-Fi country) and the Wi-Fi configuration
+  (network and password), owned by root with mode 0600. No setting, and no password, is ever on the
+  boot partition.
+- **First boot:** a new card already boots on the read-only root with its overlay.
+  `bench-firstboot` makes the SSH host keys on the settings partition if there are none, so the
+  Pi's private host keys never exist on another computer, and grows `/srv/bench` to the end of the
+  card. It writes nothing to the root.
+- The settings partition is mounted read-only on `/etc/bench-settings`; it is remounted read-write
+  only while `bench-firstboot` or `bench settings` writes to it.
+- **Changing settings:** `bench settings` (see bench command) changes them on the running Pi over
+  SSH. Each change remounts the partition read-write, writes a new file, `fsync`s it, renames it
+  into place and remounts read-only, then applies the change at once without a reboot.
+- **No lockout:** Wi-Fi networks are added, not replaced; the Pi keeps every network it knows and
+  joins whichever is in range, so changing networks from a distance cannot cut it off. `bench
+  settings` refuses to remove the network in use or the last SSH key. The USB network link from the
+  laptop is a second way in when Wi-Fi is wrong.
+- `bench-settings.service` applies the settings on every boot, into the overlay, before the
+  network and SSH start: host name; the image's first user (UID 1000) renamed to the chosen name,
+  with its `authorized_keys` (every key in the settings); host keys; Wi-Fi (every network in the
+  settings).
+- The host keys stay the same across updates and re-flashes, so SSH clients see the same host.
+- The settings are not encrypted: anyone holding the card can read the Wi-Fi password, as on any
+  Raspberry Pi OS card.
 
 ## Gadget
 
@@ -103,6 +163,14 @@ Class Definition for HID 1.11, Appendix B.1), named in the code.
 | `bench drive status` | the loaded file or none |
 | `bench serial send <text>` / `bench serial read [--timeout s]` | write a line to, or read lines from, `/dev/ttyGS0` |
 | `bench status` | gadget bound or not, the USB host connected or not (UDC state), the loaded drive file, the host's DHCP lease, the Pi's undervoltage and throttling flags (`vcgencmd get_throttled`), free space on `/srv/bench` |
+| `bench settings show` | host name, user, SSH keys (as fingerprints), Wi-Fi networks and country; never a password |
+| `bench settings wifi add <ssid>` | asks for the password at a hidden prompt (`ssh -t`) and adds the network |
+| `bench settings wifi remove <ssid>` | removes a network; refuses the one in use |
+| `bench settings key add <file>` / `bench settings key remove <fingerprint>` | adds or removes an SSH public key; refuses to remove the last one |
+| `bench settings hostname <name>` | changes the host name |
+| `bench update install <image.img.xz>` | see Updates |
+| `bench update try` | see Updates |
+| `bench update status` | see Updates |
 
 Exit code 0 on success, non-zero with one line of reason on failure (for example a key name it
 does not know, or a write to `/dev/hidg0` with no host connected).
@@ -117,34 +185,84 @@ sudo python3 pi/flash.py --image pi-bench-<branch>-<run>.img.xz --device /dev/sd
     --hostname a14-bench --user <name> --ssh-key ~/.ssh/id_ed25519.pub --wifi-ssid <network>
 ```
 
-- It checks the image against the `.sha256` file beside it, then asks for the Wi-Fi password with
-  a hidden prompt (`getpass`). The password is never printed, logged or written anywhere except the
-  card. `--ssh-key` is read as the user who ran `sudo`.
-- It refuses a device that is not a removable USB or SD reader, is larger than 256 GB, or has a
-  mounted partition. Before writing it prints the device's model and size and asks the owner to
-  type the device name to confirm.
-- It writes the decompressed image (Python `lzma`), syncs, re-reads the partition table, mounts the
-  boot partition and writes `bench-flash.json` (host name, user, SSH public key, Wi-Fi network and
-  password, Wi-Fi country), then unmounts. It prints one line per step and ends with the next
-  step: put the card in the Pi.
+- It checks the image against the `.sha256` file beside it. On a new card it asks for the Wi-Fi
+  password with a hidden prompt (`getpass`). The password is never printed, logged or written
+  anywhere except the card. `--ssh-key` is read as the user who ran `sudo`.
+- It refuses a device that is not a removable USB or SD reader or is larger than 256 GB. Before
+  writing it prints the device's model and size and asks the owner to type the device name to
+  confirm.
+- **Mounted partitions:** after the confirmation it unmounts the card's partitions itself
+  (`udisksctl unmount`), since the owner has agreed to erase the card. If a partition is busy, it
+  names the processes holding it (for example a file manager window) and asks the owner to close
+  them and press Enter. A busy read-only mount may instead be detached with `umount -l`, since
+  nothing writes through it; a busy read-write mount is always refused.
+- **New card:** it writes the decompressed image (Python `lzma`), syncs, re-reads the partition
+  table, mounts the settings partition and writes the settings files (see Settings), then
+  unmounts. The boot partition is written only from the image.
+- **Re-flash:** if the card already has a settings partition at the fixed start, with the label
+  `bench-settings` and a valid `settings.json`, it writes every other part of the image, leaves the
+  settings partition's sectors untouched, and asks no setting questions. It says which settings it
+  kept (host name, user, Wi-Fi network; never the password). `--new-settings` writes a fresh
+  settings partition and asks as on a new card.
+- At the end it powers off the reader (`udisksctl power-off`), so the desktop does not mount the
+  new card, and prints the next step: put the card in the Pi. It prints one line per step.
 - `--wifi-country` defaults to the host's regulatory domain (`iw reg get`), else asks.
+- A host that keeps a reader only for flashing can stop the desktop mounting anything in it with a
+  udev rule (`UDISKS_IGNORE=1` for that reader); the guide mentions this, `flash.py` does not set it.
+
+## Updates
+
+The Raspberry Pi firmware's `tryboot` flag: `reboot '0 tryboot'` makes the next boot, and only
+that boot, read `tryboot.txt` instead of `config.txt`. The flag is cleared before the firmware
+starts, so a crash, hang or reset falls back to `config.txt`. The Raspberry Pi documentation
+states that all models support it. The partition-level variant (`autoboot.txt`) is not used,
+because the documentation does not confirm it for the Zero 2 W.
+
+| Command | Action |
+|---|---|
+| `bench update install <image.img.xz>` | Checks the image against its `.sha256`. Reads the image's partition table; writes its slot A root into the other slot's root partition and its slot A boot files (kernel, initramfs, device trees, overlays) into the other slot's directory; sets that slot's `cmdline.txt` to its own root; writes `tryboot.txt` for that slot; checks the new root with `e2fsck -n`. Prints one line per step. Does not reboot. |
+| `bench update try` | `reboot '0 tryboot'` after an `install`; refuses without one. |
+| `bench update status` | The current slot, the image name and build of each slot (`bench-version` in each slot's directory), whether this boot is a tryboot, and the result of the last update. |
+
+`bench-update-check.service` runs on every boot. On a tryboot
+(`/proc/device-tree/chosen/bootloader/tryboot` is 1), it waits up to 120 s for: the gadget bound,
+Wi-Fi up with an address, `sshd` listening, and `bench status` exiting 0. All pass: it commits by
+rewriting `config.txt` to the new slot (write a new file, `fsync`, rename) and records success. Any
+fails: it records the reason in `/srv/bench/update/last` and reboots normally, which boots the old
+slot.
+
+The hardware watchdog (`bcm2835_wdt`, systemd `RuntimeWatchdogSec=15`) resets a Pi that hangs in
+the new slot; the reset clears the tryboot flag, so the old slot boots.
+
+An update from the lab server is two commands: `scp` of the image and its `.sha256` into
+`/srv/bench/update/`, then `ssh <pi> sudo bench update install ... && sudo bench update try`.
+The GitHub runner on the Pi (see Later) will do the same from a workflow.
 
 ## Documentation
 
-`docs/pi-bench.md` is the owner's guide, written for someone who has not seen this spec:
+`docs/pi-bench.md`, titled "Pi test bench for the Zenbook A14", is written for someone who has not
+seen this spec and addresses the reader directly:
 
-1. What the bench is and what it does for the laptop.
+1. Opening paragraph, before any hardware: the bench lets kernels and test images be tested on the
+   laptop with no one at the desk. It can boot the laptop from a drive it serves, type into the
+   firmware and boot menus, and stays reachable when the laptop's own network or disk is broken;
+   a test never touches the laptop's own disk. Then one or two sentences on what works now (the
+   gadget, `bench`, updates over the network) and what comes later (booting test images, the test
+   cycle). The four USB functions follow as the means.
 2. Parts, with product links.
 3. Making the cable: where to open the jacket, which wire to cut, and the `lsusb` check from
    Cable. Images: the owner's photo of the cut cable, cropped and annotated
    (`docs/images/cable-vbus-cut.jpg`), and a drawing of the USB-A plug face with the four contacts
    named (`docs/images/usb-a-pinout.svg`).
 4. Flashing: downloading the artifact with `gh run download`, finding the card's device with
-   `lsblk`, and the `flash.py` command.
+   `lsblk`, the `flash.py` command, and what a re-flash keeps.
 5. Wiring: a drawing of supply to **PWR IN** and the laptop's USB-A port to **USB** through the
    cable (`docs/images/wiring.svg`).
 6. The `bench` commands, with one example each.
-7. Running the tests, and what each owner step involves.
+7. Updating the bench. Its opening says what it gives the reader: a new bench image goes onto the
+   Pi over the network, and a bad one rolls itself back. Then the two commands and how to read
+   `bench update status`.
+8. Running the tests, and what each owner step involves.
 
 Photos are the owner's own, with metadata stripped; no images are taken from product pages. The
 drawings are SVG, made for this repository.
@@ -159,24 +277,28 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
 **unattended**.
 
 1. **Unattended.** The workflow runs the unit tests of `bench.py` (the keyboard descriptor equals
-   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports) and of
-   `flash.py` (against a faked `/sys/block`: it refuses a non-removable disk, a disk over 256 GB and
-   a disk with a mounted partition; `bench-flash.json` holds what was given), then builds
-   the image on a push to the pull request branch; the run time and image size are in the PR. The
-   image holds no Wi-Fi password, SSH private key or user password (checked by mounting it in the
-   workflow and searching for them; private-key blocks inside library source files, such as test
-   vectors, are listed, not counted). The image holds no `bench-flash.json`.
+   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports; the update
+   logic: reading an image's partition table, choosing the other slot, writing `config.txt` and
+   `tryboot.txt`, the commit by rename, and the health check's decision for each failure; the
+   settings: a change is written by rename, `show` prints no password, the two refusals) and of
+   `flash.py` (against a faked `/sys/block` and mount table: it refuses a non-removable disk, a disk
+   over 256 GB and a busy read-write mount; the settings files hold what was given, with mode 0600,
+   and nothing is written to the boot partition beyond the image; the re-flash path never writes
+   inside the settings partition's sectors). Then it builds the image on a push to the pull request
+   branch; the run time, image size and root contents size are in the PR. The image has the
+   partitions of Card layout and holds no Wi-Fi password, SSH private key or user password, and its
+   settings partition is empty (checked by mounting it in the workflow and searching; private-key
+   blocks inside library source files, such as test vectors, are listed, not counted).
 2. **Owner.** Follow `docs/pi-bench.md` from a terminal: download the image, run `flash.py` and
    type the Wi-Fi password at its prompt, put the card in the Pi, connect the cable from the laptop's
    USB-A port to **USB** with no supply on **PWR IN**, then plug in the supply when the test script
-   says so. The script checks the cable as in Cable: nothing on the laptop's `lsusb`
-   before the supply, the Pi after it. Any step in the guide that is unclear or wrong is fixed in
-   the guide. After the first boot, `/boot/bench-flash.json` is gone and no file on the boot
-   partition holds the Wi-Fi password.
-3. **Unattended.** After first boot has finished (the Pi is on the read-only root), the Pi reaches
-   SSH over Wi-Fi within 90 s of `systemctl reboot` on the Pi. `/` is an overlay on RAM over the
-   root partition, which is mounted read-only; `/srv/bench` is writable; a file written to `/` is
-   gone after a reboot of the Pi.
+   says so. The script checks the cable as in Cable: nothing on the laptop's `lsusb` before the
+   supply, the Pi after it. Any step in the guide that is unclear or wrong is fixed in the guide.
+3. **Unattended.** No file on the boot partition holds the Wi-Fi password; the SSH host keys are on
+   the settings partition; slot A is current and slot B empty; the settings partition
+   is mounted read-only and its files are mode 0600. The Pi reaches SSH over Wi-Fi within 90 s of
+   `systemctl reboot` on the Pi. `/` is an overlay on RAM over the root partition, which is mounted
+   read-only; `/srv/bench` is writable; a file written to `/` is gone after a reboot of the Pi.
 4. **Unattended.** Within 60 s of `systemctl reboot` on the Pi, the laptop's `lsusb -v` shows
    `1d6b:0104 A14 bench` with HID, mass storage, CDC NCM and CDC ACM interfaces.
 5. **Unattended.** `bench type hello` and `bench key enter` arrive as those key events; `bench key
@@ -184,9 +306,8 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
 6. **Unattended.** With no medium the laptop sees a removable disk with no medium. `bench drive
    load` of a 1 GB file with a known pattern: the laptop reads it back from the block device with
    the same SHA-256 at 20 MB/s or more (the Zero 2 W's SD interface runs at 25 MB/s raw). `bench
-   drive eject` then `load` of a second file: the
-   laptop sees the new content without replugging. A write from the laptop changes the backing
-   file.
+   drive eject` then `load` of a second file: the laptop sees the new content without replugging. A
+   write from the laptop changes the backing file.
 7. **Unattended.** The laptop gets `10.42.0.2` by DHCP, keeps its Wi-Fi default route and DNS,
    pings `10.42.0.1` and reaches the Pi's SSH over the USB link. The Pi pings the laptop.
 8. **Unattended.** A line written on the laptop's `/dev/ttyACM0` arrives through `bench serial
@@ -194,8 +315,35 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
    while probing the new port (`AT` commands) are ignored by the test, not counted as failures.
 9. **Unattended.** The laptop reboots (`systemctl reboot` over SSH): once it is up again, tests 4
    and 7 pass without any action on the Pi.
-10. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
+10. **Unattended.** Update to a second build of the same branch: `bench update status` shows the
+    new build in slot B and slot B current; the host key fingerprint, host name, user and Wi-Fi are
+    the same as before; the laptop sees the gadget again. Time from `try` to committed is recorded.
+11. **Unattended.** Update to a copy of the image in which `bench-gadget.service` is disabled (made
+    by the test script on the lab server): the check fails on the gadget, the Pi reboots into the
+    old slot within 4 minutes of `try`, and `bench update status` gives the reason.
+12. **Unattended.** Update to a copy whose new slot `cmdline.txt` names a root partition that does
+    not exist, so the kernel cannot mount root and panics: the watchdog or `panic=` resets it and
+    the old slot boots within 4 minutes.
+13. **Unattended.** Update back the other way (slot B to slot A) with a third build: it commits.
+    Before this update, `bench settings key add` adds a second SSH key and `bench settings wifi add`
+    adds a second network (a test network name, password given through the prompt on a
+    pseudo-terminal); both apply without a reboot (the new key logs in, `wpa_cli list_networks`
+    shows the network), and both are still there after the update. `bench settings key remove` of
+    the last key and `wifi remove` of the network in use are refused. The test removes what it
+    added.
+14. **Unattended.** Files under `/srv/bench/drives/` and the loaded drive file are the same before
+    and after tests 10 to 13.
+15. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
     image it links exists; `exiftool` finds no camera make, model, GPS or date in any photo.
+16. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
+    `flash.py` again without `--new-settings`: it asks no questions and names the kept settings.
+    Back in the Pi, it comes up with the same host key fingerprint, host name, user and Wi-Fi.
+
+## Limitations
+
+- Firmware files are shared by both slots; a bad firmware update is not rolled back.
+- A power cut while `config.txt` is being renamed can leave the boot partition needing `fsck`; the
+  rename is the only write that switches slots.
 
 ## Later
 
