@@ -36,6 +36,9 @@ jobs:
       IG: /opt/rpi-image-gen
       WORK: /opt/work
       OUT: /opt/out
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Start the clock
         run: date +%s > "$RUNNER_TEMP/start"
@@ -70,6 +73,7 @@ jobs:
 
       - name: 3. Build the image
         run: |
+          mkdir -p "$WORK"
           "$IG/rpi-image-gen" build -S "$GITHUB_WORKSPACE/pi" -c pi-bench.yaml -B "$WORK"
           img=$(find "$WORK" -path '*/deploy-*' -name 'pi-bench.img' | head -n 1)
           [ -n "$img" ] || img=$(find "$WORK" -name 'pi-bench.img' | head -n 1)
