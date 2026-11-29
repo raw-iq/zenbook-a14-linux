@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Mounts the three partitions of a built bench image read-only and checks
-them: the layout, the bench files, and that the image holds no Wi-Fi password,
-SSH private key or user password. Needs root (loop mounts).
+"""Mounts the partitions of a built bench image read-only and checks them:
+the card layout (boot, settings, slot A root in the extended partition), the
+slot directory on the boot partition, the bench files, the root contents size,
+an empty settings partition, and that the image holds no Wi-Fi password, SSH
+private key or user password. Needs root (loop mounts).
 
     check-image.py <image.img>
 """
@@ -15,13 +17,19 @@ import subprocess
 import sys
 import tempfile
 
-PARTS = ("boot", "root", "bench")
+GiB = 1 << 30
+ROOT_WARN = 3 * GiB
+ROOT_FAIL = int(3.5 * GiB)
+# start, size in sectors (None: any); the layout of specs/PI-BENCH.md
+LAYOUT = {1: ("c", 8192, 1048576), 2: ("83", 1056768, 65536), 3: ("5", 1122304, None), 5: ("83", 1124352, None)}
+MOUNTED = ((1, "boot"), (2, "settings"), (5, "root"))
 KEY_HEADER = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 WIFI_KEY = re.compile(r"^\s*(psk|wpa-psk|sae_password|password|Passphrase|PreSharedKey)\s*=", re.M)
-FIRSTBOOT_FILES = ("bench-flash.json",)
 ENABLED_UNITS = (
     "sysinit.target.wants/bench-gadget.service",
     "multi-user.target.wants/bench-firstboot.service",
+    "multi-user.target.wants/bench-settings.service",
+    "multi-user.target.wants/bench-update-check.service",
     "multi-user.target.wants/wpa_supplicant@wlan0.service",
 )
 PROGRAMS = ("usr/local/bin/bench", "usr/local/sbin/bench-firstboot", "usr/local/sbin/bench-overlay-init")
@@ -64,77 +72,122 @@ def files(top):
                 yield path
 
 
+def read(path):
+    with open(path, errors="replace") as f:
+        return f.read()
+
+
 def check(c, img, mnt):
-    print("== partitions")
+    print("== card layout")
     print(sh("sfdisk", "-d", img))
     table = json.loads(sh("sfdisk", "-J", img))["partitiontable"]
-    parts = table["partitions"]
-    types = [p["type"] for p in parts]
-    c.expect(types == ["c", "83", "83"], "partition types c 83 83", "partition types %s, not c 83 83" % types)
-    if len(parts) != 3:
+    sig = table["id"].lower().removeprefix("0x")
+    parts = {}
+    for p in table["partitions"]:
+        parts[int(re.search(r"(\d+)$", p["node"]).group(1))] = p
+    for n, (ptype, start, size) in LAYOUT.items():
+        p = parts.get(n)
+        good = p and p["type"] == ptype and p["start"] == start and (size is None or p["size"] == size)
+        c.expect(good, "partition %d: type %s, start %d%s" % (n, ptype, start, ", size %d" % size if size else ""),
+                 "partition %d is %s, not type %s at %d" % (n, p, ptype, start))
+    c.expect(sorted(parts) == [1, 2, 3, 5], "partitions 1, 2, 3 (extended) and 5", "partitions %s" % sorted(parts))
+    if c.failed:
         return
-    for name, p in zip(PARTS, parts):
+    for n, name in MOUNTED:
+        p = parts[n]
         path = os.path.join(mnt, name)
         os.mkdir(path)
-        subprocess.run(
-            ["mount", "-o", "loop,ro,offset=%d,sizelimit=%d" % (p["start"] * 512, p["size"] * 512), img, path], check=True
-        )
-        print("%s: %d MiB, %s" % (name, p["size"] * 512 // 2**20, sh("findmnt", "-n", "-o", "FSTYPE", path).strip()))
-    boot, root, bench = (os.path.join(mnt, n) for n in PARTS)
-    sig = table["id"].lower().removeprefix("0x")
+        subprocess.run(["mount", "-o", "loop,ro,offset=%d,sizelimit=%d" % (p["start"] * 512, p["size"] * 512), img, path],
+                       check=True)
+        print("%s: partition %d, %d MiB, %s, label %s" % (name, n, p["size"] * 512 >> 20, sh("findmnt", "-n", "-o", "FSTYPE", path).strip(),
+                                                    sh("findmnt", "-n", "-o", "LABEL", path).strip() or "?"))
+    boot, settings, root = (os.path.join(mnt, n) for _, n in MOUNTED)
 
-    print("== bench files")
+    print("== root contents")
+    st = os.statvfs(root)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    print("root contents: %d MiB used of a %d MiB file system (slot size 4096 MiB)" % (used >> 20, st.f_blocks * st.f_frsize >> 20))
+    if used > ROOT_FAIL:
+        c.bad("root contents %d MiB, over 3.5 GiB" % (used >> 20))
+    elif used > ROOT_WARN:
+        print("::warning::root contents %d MiB, over 3 GiB (the build fails past 3.5 GiB)" % (used >> 20))
+    else:
+        c.ok("root contents under 3 GiB")
+    with open(os.environ.get("GITHUB_ENV", os.devnull), "a") as f:
+        f.write("ROOT_USED=%d\n" % used)
+
+    print("== boot partition")
+    top = sorted(os.listdir(boot))
+    print("top: " + " ".join(top))
+    slot = os.path.join(boot, "a")
+    print("a/: " + " ".join(sorted(os.listdir(slot))) if os.path.isdir(slot) else "a/: missing")
+    c.expect(os.path.exists(os.path.join(boot, "bootcode.bin")) and glob.glob(os.path.join(boot, "start*.elf"))
+             and glob.glob(os.path.join(boot, "fixup*.dat")), "firmware at the top", "firmware files missing at the top")
+    for f in ("kernel8.img", "bcm2710-rpi-zero-2-w.dtb", "overlays/dwc2.dtbo", "cmdline.txt", "bench-version"):
+        c.expect(os.path.exists(os.path.join(slot, f)), "a/" + f, "a/%s missing" % f)
+    stray = [f for f in top if f.endswith((".dtb", ".img")) or f in ("overlays", "cmdline.txt", "tryboot.txt") or f.startswith("initramfs")]
+    c.expect(not stray, "no slot files and no tryboot.txt at the top", "at the top: %s" % stray)
+    c.expect(not os.path.exists(os.path.join(boot, "b")), "slot b empty", "b/ exists")
+    config = read(os.path.join(boot, "config.txt"))
+    c.expect(re.search(r"^os_prefix=a/$", config, re.M), "config.txt: os_prefix=a/", "config.txt has no os_prefix=a/")
+    c.expect(re.search(r"^dtoverlay=dwc2,dr_mode=peripheral$", config, re.M), "config.txt: dwc2 peripheral",
+             "config.txt has no dtoverlay=dwc2,dr_mode=peripheral")
+    cmdline = read(os.path.join(slot, "cmdline.txt")).split()
+    print("a/cmdline.txt: " + " ".join(cmdline))
+    want = ["root=PARTUUID=%s-05" % sig, "ro", "init=/usr/local/sbin/bench-overlay-init"]
+    c.expect(all(w in cmdline for w in want) and "rw" not in cmdline and any(a.startswith("panic=") for a in cmdline),
+             "a/cmdline.txt: %s, panic=" % " ".join(want), "a/cmdline.txt lacks one of %s, panic= or has rw" % want)
+    print("a/bench-version: " + read(os.path.join(slot, "bench-version")).strip())
+
+    print("== settings partition")
+    content = sorted(set(os.listdir(settings)) - {"lost+found"})
+    c.expect(not content, "settings partition empty", "settings partition holds %s" % content)
+
+    print("== root")
     for f in PROGRAMS:
         c.expect(os.access(os.path.join(root, f), os.X_OK), "/" + f, "/%s missing or not executable" % f)
     for unit in ENABLED_UNITS:
         c.expect(os.path.islink(os.path.join(root, "etc/systemd/system", unit)), "enabled: " + unit, "not enabled: " + unit)
-    c.expect(os.path.isdir(os.path.join(bench, "drives")), "/srv/bench/drives", "/srv/bench/drives missing")
+    masked = os.path.realpath(os.path.join(root, "etc/systemd/system/ssh-hostkeys-generate.service"))
+    c.expect(masked == "/dev/null", "masked: ssh-hostkeys-generate.service", "ssh-hostkeys-generate.service not masked")
+    c.expect("RuntimeWatchdogSec=15" in read(os.path.join(root, "etc/systemd/system.conf.d/10-bench-watchdog.conf")),
+             "RuntimeWatchdogSec=15", "no RuntimeWatchdogSec=15")
+    for d in ("etc/bench-settings", "srv/bench"):
+        c.expect(os.path.isdir(os.path.join(root, d)), "mount point /" + d, "/%s missing" % d)
     for prog in ("usr/local/bin/bench", "usr/local/sbin/bench-firstboot"):
         path = os.path.join(root, prog)
         try:
-            compile(open(path).read(), path, "exec")
+            compile(read(path), path, "exec")
             c.ok("/%s compiles" % prog)
         except (OSError, SyntaxError) as e:
             c.bad("/%s does not compile: %s" % (prog, e))
-
-    # bench-firstboot renames the user with UID 1000 to the flashed user.
-    users = [l.split(":") for l in open(os.path.join(root, "etc/passwd"))]
+    users = [l.split(":") for l in read(os.path.join(root, "etc/passwd")).splitlines()]
     first = [u[0] for u in users if u[2] == "1000"]
-    groups = [g.split(":")[0] for g in open(os.path.join(root, "etc/group")) if first and first[0] in g.strip().split(":")[3].split(",")]
-    c.expect(first, "first user (UID 1000): %s, groups: %s" % (first[0] if first else "", " ".join(groups)), "no user with UID 1000")
-    c.expect("sudo" in groups, "UID 1000 is in group sudo", "UID 1000 is not in group sudo")
-
-    config = open(os.path.join(boot, "config.txt")).read()
-    c.expect(
-        re.search(r"^dtoverlay=dwc2,dr_mode=peripheral$", config, re.M),
-        "config.txt: dwc2 peripheral",
-        "config.txt has no dtoverlay=dwc2,dr_mode=peripheral",
-    )
-    cmdline = open(os.path.join(boot, "cmdline.txt")).read().split()
-    print("cmdline.txt: " + " ".join(cmdline))
-    c.expect(
-        "root=PARTUUID=%s-02" % sig in cmdline and "rw" in cmdline,
-        "cmdline.txt: root=PARTUUID=%s-02 rw" % sig,
-        "cmdline.txt: no root=PARTUUID=%s-02 or no rw" % sig,
-    )
-    fstab = [l.split() for l in open(os.path.join(root, "etc/fstab")) if l.strip() and not l.startswith("#")]
+    groups = [g.split(":")[0] for g in read(os.path.join(root, "etc/group")).splitlines()
+              if first and first[0] in g.split(":")[3].split(",")]
+    c.expect(first and "sudo" in groups, "UID 1000 (%s) is in group sudo" % (first[0] if first else ""), "no UID 1000 user in group sudo")
+    fstab = [l.split() for l in read(os.path.join(root, "etc/fstab")).splitlines() if l.strip() and not l.startswith("#")]
     print("fstab: %s" % fstab)
-    mounts = {f[1]: f[0] for f in fstab}
+    mounts = {f[1]: f for f in fstab}
     c.expect(
-        mounts.get("/boot") == "PARTUUID=%s-01" % sig and mounts.get("/srv/bench") == "PARTUUID=%s-03" % sig and "/" not in mounts,
-        "fstab: /boot and /srv/bench by PARTUUID, no root line",
-        "fstab does not mount /boot and /srv/bench by PARTUUID=%s, or lists /" % sig,
+        mounts.get("/boot", [""])[0] == "LABEL=BENCH-BOOT"
+        and mounts.get("/etc/bench-settings", [""])[0] == "LABEL=bench-settings"
+        and "ro" in mounts["/etc/bench-settings"][3].split(",")
+        and mounts.get("/srv/bench", [""])[0] == "LABEL=bench"
+        and "/" not in mounts,
+        "fstab: /boot, /etc/bench-settings (ro), /srv/bench by label; no root line",
+        "fstab is not as the card layout needs",
     )
 
     print("== secrets")
-    hostkeys = glob.glob(os.path.join(root, "etc/ssh/ssh_host_*"))
-    c.expect(not hostkeys, "no SSH host keys in /etc/ssh", "SSH host keys: %s" % hostkeys)
+    hostkeys = glob.glob(os.path.join(root, "etc/ssh/ssh_host_*")) + glob.glob(os.path.join(settings, "ssh*"))
+    c.expect(not hostkeys, "no SSH host keys", "SSH host keys: %s" % hostkeys)
     # A key file starts with the PEM or OpenSSH header. Library test vectors
     # carry such blocks inside source code (pycryptodome's SelfTest); they
     # are listed, not counted.
     keys, vectors = [], 0
-    for top in (boot, root, bench):
-        for path in files(top):
+    for top_dir in (boot, settings, root):
+        for path in files(top_dir):
             try:
                 with open(path, "rb") as f:
                     data = f.read()
@@ -143,40 +196,27 @@ def check(c, img, mnt):
             if b"PRIVATE KEY-----" not in data or not KEY_HEADER.search(data):
                 continue
             if KEY_HEADER.match(data.lstrip()):
-                keys.append(path[len(mnt) :])
+                keys.append(path[len(mnt):])
             else:
                 vectors += 1
-                print("test vector in source: " + path[len(mnt) :])
-    c.expect(not keys, "no private key file on any partition (%d source files with test vectors)" % vectors, "private key files: %s" % keys)
-
-    hashed = [l.split(":")[0] for l in open(os.path.join(root, "etc/shadow")) if l.split(":")[1].startswith("$")]
+                print("test vector in source: " + path[len(mnt):])
+    c.expect(not keys, "no private key file (%d source files with test vectors listed above)" % vectors, "private key files: %s" % keys)
+    hashed = [l.split(":")[0] for l in read(os.path.join(root, "etc/shadow")).splitlines() if l.split(":")[1].startswith("$")]
     c.expect(not hashed, "no password hash in /etc/shadow", "password hashes for: %s" % hashed)
-    custom = [f for f in FIRSTBOOT_FILES if os.path.exists(os.path.join(boot, f))]
-    c.expect(not custom, "no bench-flash.json on the boot partition", "boot partition holds %s" % custom)
-
     wifi = []
-    for top in (os.path.join(root, "etc"), os.path.join(root, "var/lib/iwd"), boot):
-        for path in files(top):
-            try:
-                text = open(path, errors="replace").read()
-            except OSError:
-                continue
-            network_file = path.endswith((".conf", ".nmconnection", ".psk")) and (
-                "wpa_supplicant" in path or "NetworkManager" in path or "iwd" in path
-            )
+    for top_dir in (os.path.join(root, "etc"), os.path.join(root, "var/lib/iwd"), boot, settings):
+        for path in files(top_dir):
+            text = read(path)
+            network_file = path.endswith((".conf", ".nmconnection", ".psk", ".json")) and (
+                "wpa_supplicant" in path or "NetworkManager" in path or "iwd" in path or path.startswith(settings))
             if re.search(r"^\s*psk=", text, re.M) or (network_file and WIFI_KEY.search(text)):
-                wifi.append(path[len(mnt) :])
-    c.expect(not wifi, "no Wi-Fi key in /etc, /var/lib/iwd or on the boot partition", "Wi-Fi keys in: %s" % wifi)
-    c.expect(
-        not os.path.exists(os.path.join(root, "etc/wpa_supplicant/wpa_supplicant.conf")),
-        "no wpa_supplicant.conf",
-        "/etc/wpa_supplicant/wpa_supplicant.conf exists",
-    )
-
-    print("== authorized_keys (filled in at flash time)")
+                wifi.append(path[len(mnt):])
+    c.expect(not wifi, "no Wi-Fi key anywhere", "Wi-Fi keys in: %s" % wifi)
+    c.expect(not glob.glob(os.path.join(root, "etc/wpa_supplicant/wpa_supplicant*.conf")),
+             "no wpa_supplicant configuration", "a wpa_supplicant configuration is in the image")
     for path in glob.glob(os.path.join(root, "home/*/.ssh/authorized_keys")) + glob.glob(os.path.join(root, "root/.ssh/authorized_keys")):
-        n = sum(1 for l in open(path) if l.strip())
-        print("%s: %d keys" % (path[len(mnt) :], n))
+        n = sum(1 for l in read(path).splitlines() if l.strip())
+        c.expect(n == 0, "%s: empty" % path[len(mnt):], "%s holds %d keys" % (path[len(mnt):], n))
 
 
 def main():
@@ -190,7 +230,7 @@ def main():
         try:
             check(c, img, mnt)
         finally:
-            for name in reversed(PARTS):
+            for _, name in reversed(MOUNTED):
                 path = os.path.join(mnt, name)
                 if os.path.ismount(path):
                     subprocess.run(["umount", path], check=False)

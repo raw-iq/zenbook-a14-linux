@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Unit tests of bench.py that need no gadget: the keyboard report descriptor
-and the reports for key names, chords and typed text."""
+"""Unit tests of bench.py that need no gadget: the keyboard report descriptor,
+the reports for key names, chords and typed text, the update logic and the
+settings."""
 
+import io
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -63,6 +67,174 @@ class Typing(unittest.TestCase):
     def test_untypeable(self):
         with self.assertRaises(bench.BenchError):
             bench.type_text("héllo", 50, 100)
+
+
+# Updates and settings
+
+KEY1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK9bViOxeMOxEdPd+OOVVgaO+XAjMnsgXtd7HyhzAoIQ test@bench"
+FP1 = "SHA256:L+2ajiP3QvAD4aI1uXEWxUEErWdEnc/4rT6A6LRvHAE"  # ssh-keygen -lf
+KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJEZfIdEkuS+3FVrD90Bwvv3Y8VoKXh5m35bl0rNS+C second@bench"
+FP2 = "SHA256:5IG79p3bzHjaG7Ef1Gg1HyEn0M5tKXIGzOYTGkcVCao"
+
+
+def mbr_entry(ptype, start, size):
+    e = bytearray(16)
+    e[4] = ptype
+    e[8:12] = start.to_bytes(4, "little")
+    e[12:16] = size.to_bytes(4, "little")
+    return bytes(e)
+
+
+def sector(entries):
+    s = bytearray(512)
+    for i, e in enumerate(entries):
+        s[446 + 16 * i : 462 + 16 * i] = e
+    s[510:512] = b"\x55\xaa"
+    return bytes(s)
+
+
+class ImageLayout(unittest.TestCase):
+    """The layout genimage writes for the bench image (pi-bench-image.d)."""
+
+    def read_at(self, offset, n):
+        mbr = sector([mbr_entry(0x0C, 8192, 1048576), mbr_entry(0x83, 1056768, 65536), mbr_entry(0x05, 1122304, 2048 + 1000000)])
+        ebr = sector([mbr_entry(0x83, 2048, 1000000)])
+        return {0: mbr, 1122304 * 512: ebr}[offset][:n]
+
+    def test_reads_boot_and_slot_a_root(self):
+        layout = bench.image_layout(self.read_at)
+        self.assertEqual(layout["boot"], (8192 * 512, 1048576 * 512))
+        self.assertEqual(layout["root"], ((1122304 + 2048) * 512, 1000000 * 512))
+        self.assertEqual(layout["root"][0], 549 << 20)
+
+    def test_refuses_other_images(self):
+        with self.assertRaises(bench.BenchError):
+            bench.image_layout(lambda o, n: bytes(512))
+        plain = sector([mbr_entry(0x0C, 8192, 1000), mbr_entry(0x83, 9192, 1000)])
+        with self.assertRaisesRegex(bench.BenchError, "extended"):
+            bench.image_layout(lambda o, n: plain)
+
+
+class Slots(unittest.TestCase):
+    def test_current_and_other(self):
+        self.assertEqual(bench.current_slot("console=tty1 root=PARTUUID=1a2b3c4d-05 ro"), "a")
+        self.assertEqual(bench.current_slot("root=PARTUUID=1a2b3c4d-06 rootwait"), "b")
+        self.assertEqual(bench.other_slot("a"), "b")
+        self.assertEqual(bench.other_slot("b"), "a")
+        with self.assertRaises(bench.BenchError):
+            bench.current_slot("root=/dev/mmcblk0p2")
+
+    def test_config_and_tryboot(self):
+        config = "arm_boost=1\n[pi02]\nenable_uart=1\n[all]\n\n[all]\nos_prefix=a/\n"
+        self.assertEqual(bench.slot_config(config, "b"), config.replace("os_prefix=a/", "os_prefix=b/"))
+        self.assertTrue(bench.slot_config("arm_boost=1\n", "a").endswith("[all]\nos_prefix=a/\n"))
+
+    def test_cmdline_names_own_root(self):
+        line = "console=tty1 root=PARTUUID=deadbeef-05 rootwait ro init=/usr/local/sbin/bench-overlay-init\n"
+        self.assertEqual(
+            bench.slot_cmdline(line, "1a2b3c4d", "b"),
+            "console=tty1 root=PARTUUID=1a2b3c4d-06 rootwait ro init=/usr/local/sbin/bench-overlay-init\n",
+        )
+
+    def test_commit_by_rename(self):
+        with tempfile.TemporaryDirectory() as boot:
+            with open(os.path.join(boot, "config.txt"), "w") as f:
+                f.write("os_prefix=a/\n")
+            with open(os.path.join(boot, "tryboot.txt"), "w") as f:
+                f.write("os_prefix=b/\n")
+            before = os.stat(os.path.join(boot, "config.txt")).st_ino
+            bench.commit(boot)
+            with open(os.path.join(boot, "config.txt")) as f:
+                self.assertEqual(f.read(), "os_prefix=b/\n")
+            self.assertNotEqual(os.stat(os.path.join(boot, "config.txt")).st_ino, before)
+            self.assertFalse(os.path.exists(os.path.join(boot, "tryboot.txt")))
+            self.assertEqual(sorted(os.listdir(boot)), ["config.txt"])
+
+    def test_health_decision(self):
+        good = [("gadget", True, ""), ("wifi", True, ""), ("sshd", True, ""), ("bench status", True, "")]
+        self.assertEqual(bench.health_decision(good), (True, "all checks passed"))
+        for i, name in enumerate(["gadget", "wifi", "sshd", "bench status"]):
+            checks = list(good)
+            checks[i] = (name, False, "broken")
+            self.assertEqual(bench.health_decision(checks), (False, name + ": broken"))
+        self.assertEqual(
+            bench.health_decision([("gadget", False, "not bound"), ("wifi", False, "no address")])[1], "gadget: not bound"
+        )
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.remounts = []
+        with open(os.path.join(self.dir, "settings.json"), "w") as f:
+            json.dump({"hostname": "a14-bench", "user": "tester", "ssh_keys": [KEY1], "wifi_country": "NO"}, f)
+        with open(os.path.join(self.dir, "wifi.json"), "w") as f:
+            json.dump({"networks": [{"ssid": "Lab", "psk": bench.wpa_psk("Lab", "lab-password")}]}, f)
+        self.s = bench.Settings(self.dir, remount=self.remounts.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fingerprint_matches_ssh_keygen(self):
+        self.assertEqual(bench.key_fingerprint(KEY1), FP1)
+        self.assertEqual(bench.key_fingerprint(KEY2), FP2)
+
+    def test_psk_ieee_vector(self):
+        self.assertEqual(
+            bench.wpa_psk("IEEE", "password"), "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"
+        )
+
+    def test_change_written_by_rename(self):
+        path = os.path.join(self.dir, "settings.json")
+        before = os.stat(path).st_ino
+        self.s.set_hostname("bench-two")
+        self.assertNotEqual(os.stat(path).st_ino, before)
+        with open(path) as f:
+            self.assertEqual(json.load(f)["hostname"], "bench-two")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(self.remounts, [True, False])
+        self.assertFalse([f for f in os.listdir(self.dir) if f.endswith(".new")])
+
+    def test_show_prints_no_password(self):
+        self.s.wifi_add("Second", "second-password")
+        out = io.StringIO()
+        bench.Settings(self.dir, remount=self.remounts.append).show(out)
+        text = out.getvalue()
+        for secret in ("lab-password", "second-password", bench.wpa_psk("Lab", "lab-password"), bench.wpa_psk("Second", "second-password")):
+            self.assertNotIn(secret, text)
+        self.assertIn("wifi network: Lab", text)
+        self.assertIn("wifi network: Second", text)
+        self.assertIn(FP1, text)
+
+    def test_wifi_add_keeps_networks(self):
+        self.s.wifi_add("Second", "second-password")
+        self.assertEqual([n["ssid"] for n in self.s.networks], ["Lab", "Second"])
+        conf = bench.wpa_conf("NO", self.s.networks)
+        self.assertIn("country=NO", conf)
+        self.assertEqual(conf.count("network={"), 2)
+        self.assertNotIn("second-password", conf)
+        with self.assertRaises(bench.BenchError):
+            self.s.wifi_add("Short", "short")
+
+    def test_refuses_removing_network_in_use(self):
+        self.s.wifi_add("Second", "second-password")
+        with self.assertRaisesRegex(bench.BenchError, "in use"):
+            self.s.wifi_remove("Lab", in_use="Lab")
+        self.s.wifi_remove("Second", in_use="Lab")
+        self.assertEqual([n["ssid"] for n in self.s.networks], ["Lab"])
+
+    def test_refuses_removing_last_key(self):
+        with self.assertRaisesRegex(bench.BenchError, "last SSH key"):
+            self.s.key_remove(FP1)
+        self.s.key_add(KEY2)
+        self.s.key_remove(FP1)
+        self.assertEqual(self.s.data["ssh_keys"], [KEY2])
+
+    def test_public_key_parsing(self):
+        self.assertEqual(bench.parse_public_key(KEY1 + "\n"), KEY1)
+        with self.assertRaises(bench.BenchError):
+            bench.parse_public_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")
 
 
 if __name__ == "__main__":

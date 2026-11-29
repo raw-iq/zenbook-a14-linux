@@ -1,0 +1,15 @@
+[Unit]
+Description=A14 bench settings: host name, user, SSH keys, Wi-Fi
+DefaultDependencies=no
+After=local-fs.target bench-firstboot.service
+Before=network-pre.target systemd-networkd.service wpa_supplicant@wlan0.service ssh.service systemd-resolved.service
+Wants=network-pre.target
+ConditionPathIsMountPoint=/etc/bench-settings
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/bench settings apply
+
+[Install]
+WantedBy=multi-user.target

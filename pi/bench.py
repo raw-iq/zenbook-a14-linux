@@ -7,10 +7,15 @@ Standard library only.
 """
 
 import argparse
+import base64
 import errno
+import getpass
 import glob
+import hashlib
 import json
+import lzma
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -550,6 +555,581 @@ def serial_read(timeout):
         print(buf.rstrip(b"\r").decode(errors="replace"), flush=True)
 
 
+# Settings
+#
+# The settings partition (label bench-settings, mounted read-only on
+# /etc/bench-settings) holds settings.json (host name, user, SSH public keys,
+# Wi-Fi country), wifi.json (networks: SSID and WPA2 PSK) and ssh/ (the host
+# keys). flash.py writes the first two, bench-firstboot the host keys.
+
+SETTINGS_DIR = "/etc/bench-settings"
+SETTINGS_FILE = "settings.json"
+WIFI_FILE = "wifi.json"
+WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant-wlan0.conf"
+FIRST_USER_UID = 1000  # the image's user, renamed to the one in the settings
+HOSTNAME_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-")
+
+
+def wpa_psk(ssid, password):
+    """The WPA2 pre-shared key: PBKDF2-SHA1 of the passphrase over the SSID."""
+    if not 8 <= len(password) <= 63:
+        raise BenchError("a WPA2 password has 8 to 63 characters")
+    return hashlib.pbkdf2_hmac("sha1", password.encode(), ssid.encode(), 4096, 32).hex()
+
+
+def key_fingerprint(key):
+    """SHA256:<base64> as ssh-keygen -l prints it."""
+    try:
+        blob = base64.b64decode(key.split()[1], validate=True)
+    except (IndexError, ValueError):
+        raise BenchError("not an SSH public key: %r" % key[:40])
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def parse_public_key(text):
+    if "PRIVATE KEY" in text:
+        raise BenchError("that is a private key: give the .pub file")
+    keys = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("#")]
+    if len(keys) != 1 or not keys[0].startswith(KEY_TYPES):
+        raise BenchError("expected one SSH public key")
+    key_fingerprint(keys[0])
+    return keys[0]
+
+
+def write_atomic(path, text, mode=0o600):
+    """Write a new file, fsync it, rename it over the old one, fsync the
+    directory."""
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, mode)
+    os.rename(tmp, path)
+    dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def remount_settings(writable):
+    subprocess.run(["mount", "-o", "remount," + ("rw" if writable else "ro"), SETTINGS_DIR], check=True)
+
+
+class Settings:
+    def __init__(self, path=SETTINGS_DIR, remount=remount_settings):
+        self.path = path
+        self.remount = remount
+        try:
+            with open(os.path.join(path, SETTINGS_FILE)) as f:
+                self.data = json.load(f)
+        except (OSError, ValueError) as e:
+            raise BenchError("cannot read %s: %s" % (os.path.join(path, SETTINGS_FILE), e))
+        try:
+            with open(os.path.join(path, WIFI_FILE)) as f:
+                self.networks = json.load(f)["networks"]
+        except FileNotFoundError:
+            self.networks = []
+        except (OSError, ValueError, KeyError) as e:
+            raise BenchError("cannot read %s: %s" % (os.path.join(path, WIFI_FILE), e))
+
+    def save(self):
+        """Each file: remount read-write, write by rename, remount read-only."""
+        self.remount(True)
+        try:
+            write_atomic(os.path.join(self.path, SETTINGS_FILE), json.dumps(self.data, indent=2) + "\n")
+            write_atomic(os.path.join(self.path, WIFI_FILE), json.dumps({"networks": self.networks}, indent=2) + "\n")
+        finally:
+            os.sync()
+            self.remount(False)
+
+    def show(self, out=sys.stdout):
+        print("hostname: %s" % self.data.get("hostname", ""), file=out)
+        print("user: %s" % self.data.get("user", ""), file=out)
+        for k in self.data.get("ssh_keys", []):
+            parts = k.split()
+            print("ssh key: %s %s %s" % (key_fingerprint(k), parts[0], " ".join(parts[2:])), file=out)
+        print("wifi country: %s" % self.data.get("wifi_country", ""), file=out)
+        for n in self.networks:
+            print("wifi network: %s" % n["ssid"], file=out)
+
+    def wifi_add(self, ssid, password):
+        psk = wpa_psk(ssid, password)
+        self.networks = [n for n in self.networks if n["ssid"] != ssid] + [{"ssid": ssid, "psk": psk}]
+        self.save()
+
+    def wifi_remove(self, ssid, in_use):
+        if ssid not in [n["ssid"] for n in self.networks]:
+            raise BenchError("no Wi-Fi network %r in the settings" % ssid)
+        if ssid == in_use:
+            raise BenchError("%r is the network in use: add and join another one first" % ssid)
+        self.networks = [n for n in self.networks if n["ssid"] != ssid]
+        self.save()
+
+    def key_add(self, key):
+        keys = self.data.setdefault("ssh_keys", [])
+        if key_fingerprint(key) not in [key_fingerprint(k) for k in keys]:
+            keys.append(key)
+        self.save()
+
+    def key_remove(self, fingerprint):
+        keys = self.data.get("ssh_keys", [])
+        left = [k for k in keys if key_fingerprint(k) != fingerprint]
+        if len(left) == len(keys):
+            raise BenchError("no SSH key with fingerprint %s" % fingerprint)
+        if not left:
+            raise BenchError("refusing to remove the last SSH key")
+        self.data["ssh_keys"] = left
+        self.save()
+
+    def set_hostname(self, name):
+        if not HOSTNAME_RE.fullmatch(name):
+            raise BenchError("host name %r: use a-z, 0-9 and -" % name)
+        self.data["hostname"] = name
+        self.save()
+
+
+def wifi_in_use():
+    out = subprocess.run(["wpa_cli", "-i", "wlan0", "status"], capture_output=True, text=True).stdout
+    m = re.search(r"^ssid=(.*)$", out, re.M)
+    return m.group(1) if m and "wpa_state=COMPLETED" in out else None
+
+
+def wpa_conf(country, networks):
+    lines = ["ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev", "update_config=0", "country=" + country, ""]
+    for n in networks:
+        # SSID in hex and the PSK as 64 hex digits: nothing to escape.
+        lines += ["network={", "\tssid=" + n["ssid"].encode().hex(), "\tscan_ssid=1", "\tkey_mgmt=WPA-PSK",
+                  "\tpsk=" + n["psk"], "}", ""]
+    return "\n".join(lines)
+
+
+def apply_hostname(name):
+    write_atomic("/etc/hostname", name + "\n", 0o644)
+    with open("/etc/hosts") as f:
+        hosts = [l for l in f.read().splitlines() if not l.startswith("127.0.1.1")]
+    write_atomic("/etc/hosts", "\n".join(hosts + ["127.0.1.1\t" + name]) + "\n", 0o644)
+    subprocess.run(["hostname", name], check=True)
+
+
+def apply_user(name, keys):
+    import pwd
+
+    if not USER_RE.fullmatch(name) or name == "root":
+        raise BenchError("bad user name %r in the settings" % name)
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        old = pwd.getpwuid(FIRST_USER_UID).pw_name
+        subprocess.run(["usermod", "-l", name, "-d", "/home/" + name, "-m", old], check=True)
+        subprocess.run(["groupmod", "-n", name, old], check=True)
+    subprocess.run(["usermod", "-p", "*", "-aG", "sudo", name], check=True)
+    user = pwd.getpwnam(name)
+    ssh = os.path.join(user.pw_dir, ".ssh")
+    os.makedirs(ssh, mode=0o700, exist_ok=True)
+    os.chown(ssh, user.pw_uid, user.pw_gid)
+    path = os.path.join(ssh, "authorized_keys")
+    write_atomic(path, "".join(k + "\n" for k in keys), 0o600)
+    os.chown(path, user.pw_uid, user.pw_gid)
+
+
+def apply_host_keys(settings_dir):
+    for src in sorted(glob.glob(os.path.join(settings_dir, "ssh", "ssh_host_*"))):
+        dst = os.path.join("/etc/ssh", os.path.basename(src))
+        with open(src) as f:
+            write_atomic(dst, f.read(), 0o644 if src.endswith(".pub") else 0o600)
+
+
+def apply_wifi(country, networks, live):
+    write_atomic(WPA_CONF, wpa_conf(country, networks), 0o600)
+    subprocess.run(["rfkill", "unblock", "wifi"], check=False)
+    if live:
+        subprocess.run(["wpa_cli", "-i", "wlan0", "reconfigure"], check=False, capture_output=True)
+
+
+def settings_apply(s, live=False):
+    d = s.data
+    apply_hostname(d["hostname"])
+    apply_user(d["user"], d.get("ssh_keys", []))
+    apply_host_keys(s.path)
+    apply_wifi(d.get("wifi_country", "00"), s.networks, live)
+
+
+def settings_command(args):
+    need_root()  # the settings files are root's, mode 0600
+    s = Settings()
+    if args.action == "show":
+        s.show()
+        return
+    if args.action == "apply":
+        settings_apply(s)
+    elif args.action == "wifi":
+        if args.op == "add":
+            password = getpass.getpass("Wi-Fi password for %s (hidden): " % args.ssid)
+            s.wifi_add(args.ssid, password)
+            apply_wifi(s.data.get("wifi_country", "00"), s.networks, live=True)
+        else:
+            s.wifi_remove(args.ssid, wifi_in_use())
+            apply_wifi(s.data.get("wifi_country", "00"), s.networks, live=True)
+    elif args.action == "key":
+        if args.op == "add":
+            with open(args.arg) as f:
+                s.key_add(parse_public_key(f.read()))
+        else:
+            s.key_remove(args.arg)
+        apply_user(s.data["user"], s.data["ssh_keys"])
+    elif args.action == "hostname":
+        s.set_hostname(args.name)
+        apply_hostname(args.name)
+
+
+# Updates
+#
+# Two root slots: a (partition 5) and b (partition 6). The boot partition holds
+# the shared firmware, config.txt (current slot) and, during an update,
+# tryboot.txt (the other slot), and one directory per slot with its kernel,
+# initramfs, device trees, overlays, cmdline.txt and bench-version.
+
+BOOT = "/boot"
+UPDATE_DIR = BENCH_DIR + "/update"
+PENDING = UPDATE_DIR + "/pending.json"
+LAST = UPDATE_DIR + "/last"
+SLOT_PARTITION = {"a": 5, "b": 6}
+TRYBOOT_FLAG = "/proc/device-tree/chosen/bootloader/tryboot"
+HEALTH_TIMEOUT = 120
+SECTOR = 512
+
+
+def parse_mbr(sector):
+    """The four primary entries of an MBR (or EBR) sector:
+    [(type, start sector, size in sectors)]; empty entries are (0, 0, 0)."""
+    if len(sector) < 512 or sector[510:512] != b"\x55\xaa":
+        raise BenchError("no MBR signature")
+    entries = []
+    for i in range(4):
+        e = sector[446 + 16 * i : 462 + 16 * i]
+        entries.append((e[4], int.from_bytes(e[8:12], "little"), int.from_bytes(e[12:16], "little")))
+    return entries
+
+
+def image_layout(read_at):
+    """Where an image keeps its boot partition and slot A root (partition 5):
+    {"boot": (start, size), "root": (start, size)} in bytes. read_at(offset,
+    n) returns n bytes of the uncompressed image."""
+    primary = parse_mbr(read_at(0, SECTOR))
+    boot = primary[0]
+    ext = [e for e in primary if e[0] in (0x05, 0x0F)]
+    if boot[0] not in (0x0B, 0x0C) or not ext:
+        raise BenchError("not a bench image: no vfat partition 1 or no extended partition")
+    ext_start = ext[0][1]
+    logical = parse_mbr(read_at(ext_start * SECTOR, SECTOR))[0]
+    if logical[0] != 0x83:
+        raise BenchError("not a bench image: partition 5 is not Linux")
+    return {
+        "boot": (boot[1] * SECTOR, boot[2] * SECTOR),
+        "root": ((ext_start + logical[1]) * SECTOR, logical[2] * SECTOR),
+    }
+
+
+def current_slot(cmdline):
+    m = re.search(r"\broot=PARTUUID=([0-9a-f]{8})-0([56])\b", cmdline)
+    if not m:
+        raise BenchError("cannot tell the slot from the kernel command line")
+    return {"5": "a", "6": "b"}[m.group(2)]
+
+
+def other_slot(slot):
+    return {"a": "b", "b": "a"}[slot]
+
+
+def slot_config(config_text, slot):
+    """config.txt (or tryboot.txt) for a slot: os_prefix=<slot>/."""
+    line = "os_prefix=%s/" % slot
+    if re.search(r"^os_prefix=.*$", config_text, re.M):
+        return re.sub(r"^os_prefix=.*$", line, config_text, flags=re.M)
+    return config_text.rstrip("\n") + "\n\n[all]\n" + line + "\n"
+
+
+def slot_cmdline(cmdline, disk_id, slot):
+    return re.sub(r"\broot=\S+", "root=PARTUUID=%s-%02d" % (disk_id, SLOT_PARTITION[slot]), cmdline.strip()) + "\n"
+
+
+def commit(boot=BOOT):
+    """config.txt becomes what tryboot.txt says (new file, fsync, rename)."""
+    tryboot = os.path.join(boot, "tryboot.txt")
+    with open(tryboot) as f:
+        text = f.read()
+    write_atomic(os.path.join(boot, "config.txt"), text, 0o644)
+    os.remove(tryboot)
+
+
+def health_decision(checks):
+    """checks: [(name, ok, detail)] -> (ok, reason of the first failure)."""
+    for name, ok, detail in checks:
+        if not ok:
+            return False, "%s: %s" % (name, detail)
+    return True, "all checks passed"
+
+
+def sshd_listening():
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as f:
+                for line in f.readlines()[1:]:
+                    fields = line.split()
+                    if fields[1].endswith(":0016") and fields[3] == "0A":
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def health_checks():
+    wifi = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", "wlan0"], capture_output=True, text=True).stdout
+    st = subprocess.run([sys.executable, os.path.abspath(__file__), "status"], capture_output=True, text=True)
+    return [
+        ("gadget", bool(udc_name()), "not bound to a USB controller"),
+        ("wifi", " inet " in wifi, "no IPv4 address on wlan0"),
+        ("sshd", sshd_listening(), "nothing listening on port 22"),
+        ("bench status", st.returncode == 0, "exit %d: %s" % (st.returncode, st.stderr.strip())),
+    ]
+
+
+def disk_id(disk):
+    with open(disk, "rb") as f:
+        mbr = f.read(SECTOR)
+    return "%08x" % int.from_bytes(mbr[440:444], "little")
+
+
+def boot_disk():
+    src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", BOOT], capture_output=True, text=True, check=True).stdout.strip()
+    parent = subprocess.run(["lsblk", "-n", "-o", "PKNAME", src], capture_output=True, text=True, check=True).stdout.strip()
+    return "/dev/" + parent
+
+
+def partition_device(disk, number):
+    return "%s%s%d" % (disk, "p" if disk[-1].isdigit() else "", number)
+
+
+def check_sha256(image):
+    sums = image + ".sha256"
+    try:
+        with open(sums) as f:
+            want = f.read().split()[0].lower()
+    except (OSError, IndexError):
+        raise BenchError("no checksum file %s" % sums)
+    h = hashlib.sha256()
+    with open(image, "rb") as f:
+        for chunk in iter(lambda: f.read(4 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        raise BenchError("%s does not match %s" % (image, sums))
+
+
+def copy_range(src, start, size, dst_fd):
+    src.seek(start)
+    left = size
+    while left:
+        chunk = src.read(min(left, 4 << 20))
+        if not chunk:
+            raise BenchError("the image ends early")
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(dst_fd, view) :]
+        left -= len(chunk)
+    os.fsync(dst_fd)
+
+
+def step(text):
+    print("bench update: " + text, flush=True)
+
+
+def update_install(image):
+    need_root()
+    image = os.path.abspath(image)
+    step("checking %s against its .sha256" % os.path.basename(image))
+    check_sha256(image)
+    with open("/proc/cmdline") as f:
+        cur = current_slot(f.read())
+    new = other_slot(cur)
+    disk = boot_disk()
+    target = partition_device(disk, SLOT_PARTITION[new])
+    target_size = int(open("/sys/class/block/%s/size" % os.path.basename(target)).read()) * SECTOR
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    boot_img = os.path.join(UPDATE_DIR, "boot.vfat")
+    with lzma.open(image, "rb") as src:
+        def read_at(offset, n):
+            src.seek(offset)
+            return src.read(n)
+
+        layout = image_layout(read_at)
+        boot_start, boot_size = layout["boot"]
+        root_start, root_size = layout["root"]
+        if root_size > target_size:
+            raise BenchError("the image's root (%d MiB) does not fit slot %s (%d MiB)" % (root_size >> 20, new, target_size >> 20))
+        step("current slot %s; writing the new image into slot %s (%s)" % (cur, new, target))
+        fd = os.open(boot_img, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            copy_range(src, boot_start, boot_size, fd)
+        finally:
+            os.close(fd)
+        step("writing the root file system (%d MiB) to %s" % (root_size >> 20, target))
+        fd = os.open(target, os.O_WRONLY | os.O_EXCL)
+        try:
+            copy_range(src, root_start, root_size, fd)
+        finally:
+            os.close(fd)
+    step("growing it to fill the slot")
+    subprocess.run(["e2fsck", "-f", "-y", target], check=False, capture_output=True)
+    subprocess.run(["resize2fs", target], check=True, capture_output=True)
+    r = subprocess.run(["e2fsck", "-n", "-f", target], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise BenchError("e2fsck -n of %s: %s" % (target, (r.stdout + r.stderr).strip().splitlines()[-1:]))
+    step("e2fsck -n of %s: clean" % target)
+
+    mnt = "/run/bench-update-boot"
+    os.makedirs(mnt, exist_ok=True)
+    subprocess.run(["mount", "-o", "loop,ro", boot_img, mnt], check=True)
+    try:
+        src_slot = os.path.join(mnt, "a")
+        dst = os.path.join(BOOT, new)
+        staging = dst + ".new"
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.copytree(src_slot, staging, copy_function=shutil.copyfile)
+        with open(os.path.join(staging, "cmdline.txt")) as f:
+            cmdline = slot_cmdline(f.read(), disk_id(disk), new)
+        write_atomic(os.path.join(staging, "cmdline.txt"), cmdline, 0o644)
+        shutil.rmtree(dst, ignore_errors=True)
+        os.rename(staging, dst)
+        step("slot %s boot files in %s/; cmdline.txt: %s" % (new, dst, cmdline.strip()))
+        changed = []
+        for name in sorted(os.listdir(mnt)):
+            path = os.path.join(mnt, name)
+            if not os.path.isfile(path) or name in ("config.txt", "tryboot.txt"):
+                continue
+            here = os.path.join(BOOT, name)
+            with open(path, "rb") as f:
+                data = f.read()
+            if os.path.exists(here):
+                with open(here, "rb") as f:
+                    if f.read() == data:
+                        continue
+            fd = os.open(here + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(here + ".new", here)
+            changed.append(name)
+        step("firmware files replaced (shared by both slots, not rolled back): %s" % ", ".join(changed) if changed else "firmware files unchanged")
+        with open(os.path.join(mnt, "config.txt")) as f:
+            write_atomic(os.path.join(BOOT, "tryboot.txt"), slot_config(f.read(), new), 0o644)
+        step("tryboot.txt points at slot %s" % new)
+        version = (open(os.path.join(dst, "bench-version")).read().strip() if os.path.exists(os.path.join(dst, "bench-version")) else "unknown")
+    finally:
+        subprocess.run(["umount", mnt], check=False)
+        os.remove(boot_img)
+    write_atomic(PENDING, json.dumps({"slot": new, "version": version, "image": os.path.basename(image)}) + "\n", 0o644)
+    os.sync()
+    step("installed %s in slot %s; run bench update try to boot it once" % (version, new))
+
+
+def update_try():
+    need_root()
+    try:
+        with open(PENDING) as f:
+            pending = json.load(f)
+    except (OSError, ValueError):
+        raise BenchError("nothing installed: run bench update install first")
+    with open("/proc/cmdline") as f:
+        cur = current_slot(f.read())
+    if pending.get("slot") == cur or not os.path.exists(os.path.join(BOOT, "tryboot.txt")):
+        raise BenchError("no installed update for the other slot: run bench update install first")
+    pending["tried"] = True
+    write_atomic(PENDING, json.dumps(pending) + "\n", 0o644)
+    os.sync()
+    step("rebooting once into slot %s (tryboot)" % pending["slot"])
+    subprocess.run(["systemctl", "reboot", "0 tryboot"], check=True)
+
+
+def is_tryboot():
+    try:
+        with open(TRYBOOT_FLAG, "rb") as f:
+            return int.from_bytes(f.read()[:4], "big") == 1
+    except OSError:
+        return False
+
+
+def record(text):
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    write_atomic(LAST, "%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), text), 0o644)
+    print("bench update: " + text, flush=True)
+
+
+def update_check():
+    """Run at every boot by bench-update-check.service."""
+    need_root()
+    with open("/proc/cmdline") as f:
+        cur = current_slot(f.read())
+    try:
+        with open(PENDING) as f:
+            pending = json.load(f)
+    except (OSError, ValueError):
+        pending = None
+    if is_tryboot():
+        deadline = time.monotonic() + HEALTH_TIMEOUT
+        while True:
+            ok, reason = health_decision(health_checks())
+            if ok or time.monotonic() > deadline:
+                break
+            time.sleep(5)
+        version = pending.get("version", "?") if pending else "?"
+        if ok:
+            commit()
+            record("committed: slot %s (%s) is current" % (cur, version))
+            if os.path.exists(PENDING):
+                os.remove(PENDING)
+            os.sync()
+            return
+        record("failed: slot %s (%s): %s; back to slot %s" % (cur, version, reason, other_slot(cur)))
+        os.sync()
+        subprocess.run(["systemctl", "reboot"], check=False)
+        return
+    if pending and pending.get("tried") and pending.get("slot") != cur:
+        last = open(LAST).read() if os.path.exists(LAST) else ""
+        if "slot %s" % pending["slot"] not in last or "committed" in last:
+            record("failed: slot %s (%s) did not finish booting (reset by the watchdog or a panic); slot %s is current"
+                   % (pending["slot"], pending.get("version", "?"), cur))
+        for path in (PENDING, os.path.join(BOOT, "tryboot.txt")):
+            if os.path.exists(path):
+                os.remove(path)
+        os.sync()
+
+
+def update_status():
+    with open("/proc/cmdline") as f:
+        cur = current_slot(f.read())
+    print("current slot: %s" % cur)
+    print("tryboot: %s" % ("yes" if is_tryboot() else "no"))
+    for slot in ("a", "b"):
+        path = os.path.join(BOOT, slot, "bench-version")
+        version = open(path).read().strip() if os.path.exists(path) else "empty"
+        print("slot %s: %s%s" % (slot, version, " (current)" if slot == cur else ""))
+    if os.path.exists(PENDING):
+        with open(PENDING) as f:
+            p = json.load(f)
+        print("pending: slot %s, %s%s" % (p["slot"], p.get("version", "?"), ", tried" if p.get("tried") else ", not tried yet"))
+    else:
+        print("pending: none")
+    print("last update: %s" % (open(LAST).read().strip() if os.path.exists(LAST) else "none"))
+
+
 # Status
 
 
@@ -647,6 +1227,29 @@ def main(argv=None):
 
     sub.add_parser("status", help="gadget, host, drive, lease, power and space")
 
+    st = sub.add_parser("settings", help="host name, user, SSH keys, Wi-Fi (the settings partition)")
+    stsub = st.add_subparsers(dest="action", metavar="action")
+    stsub.required = True
+    stsub.add_parser("show", help="the settings; never a password")
+    stsub.add_parser("apply", help="apply the settings to the running system (at boot)")
+    w = stsub.add_parser("wifi", help="add or remove a Wi-Fi network")
+    w.add_argument("op", choices=["add", "remove"])
+    w.add_argument("ssid")
+    kk = stsub.add_parser("key", help="add an SSH public key file, or remove a key by fingerprint")
+    kk.add_argument("op", choices=["add", "remove"])
+    kk.add_argument("arg", metavar="file|fingerprint")
+    h = stsub.add_parser("hostname", help="change the host name")
+    h.add_argument("name")
+
+    u = sub.add_parser("update", help="install a new image into the other slot and try it")
+    usub = u.add_subparsers(dest="action", metavar="action")
+    usub.required = True
+    ui = usub.add_parser("install", help="write an .img.xz into the other slot")
+    ui.add_argument("image")
+    usub.add_parser("try", help="boot the other slot once (tryboot)")
+    usub.add_parser("status", help="slots, versions and the last update")
+    usub.add_parser("check", help="commit or abandon a tryboot (at boot)")
+
     args = p.parse_args(argv)
     if args.cmd == "gadget":
         gadget_up() if args.action == "up" else gadget_down()
@@ -666,6 +1269,11 @@ def main(argv=None):
             serial_send(" ".join(args.text))
         else:
             serial_read(args.timeout)
+    elif args.cmd == "settings":
+        settings_command(args)
+    elif args.cmd == "update":
+        {"install": lambda: update_install(args.image), "try": update_try, "status": update_status,
+         "check": update_check}[args.action]()
     else:
         status()
     return 0

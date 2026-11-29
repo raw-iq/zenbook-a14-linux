@@ -81,7 +81,9 @@ jobs:
       - name: 3. Build the image
         run: |
           mkdir -p "$WORK"
-          "$IG/rpi-image-gen" build -S "$GITHUB_WORKSPACE/pi" -c pi-bench.yaml -B "$WORK"
+          # The slot directory's bench-version: image name and commit.
+          "$IG/rpi-image-gen" build -S "$GITHUB_WORKSPACE/pi" -c pi-bench.yaml -B "$WORK" \
+            -- "IGconf_bench_version=$NAME@${GITHUB_SHA::7}"
           img=$(find "$WORK" -path '*/deploy-*' -name 'pi-bench.img' | head -n 1)
           [ -n "$img" ] || img=$(find "$WORK" -name 'pi-bench.img' | head -n 1)
           [ -n "$img" ] || { echo "::error::no pi-bench.img under $WORK"; find "$WORK" -maxdepth 3; exit 1; }
@@ -126,5 +128,8 @@ jobs:
             echo "Run time: $((secs / 60)) min $((secs % 60)) s"
             if [ -n "${IMG_XZ_SIZE:-}" ]; then
               echo "Image: $((IMG_RAW_SIZE / 1048576)) MiB, compressed $IMG_XZ_SIZE bytes ($((IMG_XZ_SIZE / 1048576)) MiB)"
+            fi
+            if [ -n "${ROOT_USED:-}" ]; then
+              echo "Root contents: $((ROOT_USED / 1048576)) MiB (warning at 3 GiB, failure at 3.5 GiB; slot 4 GiB)"
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"

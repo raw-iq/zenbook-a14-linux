@@ -9,13 +9,14 @@ install -D -m 0755 "$LAYER_DIR/../bench.py" "$root/usr/local/bin/bench"
 chmod 0755 "$root"/usr/local/sbin/bench-*
 chmod 0440 "$root/etc/sudoers.d/010_bench"
 
-# wpa_supplicant@wlan0 reads wpa_supplicant-wlan0.conf, which bench-firstboot
-# writes from the Wi-Fi settings flash.py put on the boot partition.
+# Mount points: the settings partition (read-only, see the image layer's
+# fstab) and /srv/bench, which flash.py makes on the card.
+mkdir -p "$root/etc/bench-settings" "$root/srv/bench"
 
-# Mount points: the boot partition is mounted on /boot (see the image layer's
-# fstab), and /srv/bench is the third partition.
-mkdir -p "$root/srv/bench/drives"
+# Host keys come from the settings partition (bench settings apply), not from
+# a key generator in the overlay.
+chroot "$root" systemctl mask ssh-hostkeys-generate.service
 
-chroot "$root" systemctl enable \
-   bench-gadget.service bench-firstboot.service wpa_supplicant@wlan0.service
+chroot "$root" systemctl enable bench-gadget.service bench-firstboot.service \
+   bench-settings.service bench-update-check.service wpa_supplicant@wlan0.service
 chroot "$root" systemctl disable wpa_supplicant.service

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test 10: checks the owner's guide docs/pi-bench.md. Every section the
+"""Test 15: checks the owner's guide docs/pi-bench.md. Every section the
 spec's Documentation list names is there, every image it links exists (and the
 three named in the spec are linked), every SVG parses, and exiftool finds no
 camera make, model, GPS position or date in any photo under docs/.
@@ -21,6 +21,7 @@ SECTIONS = (
     "Flashing",
     "Wiring",
     "The bench command",
+    "Updating the bench",
     "Running the tests",
 )
 IMAGES = ("images/cable-vbus-cut.jpg", "images/usb-a-pinout.svg", "images/wiring.svg")
@@ -88,7 +89,7 @@ def main():
 
     for p in problems:
         print("FAIL: " + p)
-    print("test 10: %s" % ("FAIL" if problems else "pass"))
+    print("test 15: %s" % ("FAIL" if problems else "pass"))
     return 1 if problems else 0
 
 
