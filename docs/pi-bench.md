@@ -1,9 +1,14 @@
-# Pi bench: owner's guide
+# Pi test bench for the Zenbook A14
 
 ## What the bench is
 
-The bench is a Raspberry Pi Zero 2 W cabled to one of the Zenbook A14's USB-A ports. To the laptop
-it is one USB device with four parts:
+The bench lets kernels and test images be tested on the Zenbook A14 without anyone at the desk. A
+Raspberry Pi Zero 2 W, cabled to the laptop, can boot the laptop from a drive it serves, type into
+the firmware and boot menus, and stays reachable when the laptop's own network or disk is broken.
+A test never touches the laptop's own disk or its daily system. The USB gadget and the `bench`
+command work now; booting test images from the drive and the unattended test cycle come later.
+
+To the laptop the Pi is one USB device with four parts, which is how it does all this:
 
 - a **keyboard**, which works in the UEFI setup and boot menus as well as in Linux;
 - a **removable drive**, whose content is a file on the Pi and can be swapped without unplugging;
@@ -11,10 +16,9 @@ it is one USB device with four parts:
   without touching the laptop's Wi-Fi routes or DNS;
 - a **serial line**, `/dev/ttyACM0` on the laptop.
 
-One command on the Pi, `bench`, drives all four. The Pi is reached over SSH on Wi-Fi or over the
+One command on the Pi, `bench`, drives all four. You reach the Pi over SSH, on Wi-Fi or over the
 USB network. The Pi has its own power supply, so it stays up while the laptop reboots, sleeps or is
-off, and the laptop finds it again by itself. Later this lets the bench boot test images on the
-laptop and type into its firmware menus without anyone at the desk.
+off, and the laptop finds it again by itself.
 
 ## Parts
 
@@ -24,7 +28,7 @@ laptop and type into its firmware menus without anyone at the desk.
 | 5 V micro USB supply, 2 A or more | [raspberrypi.com: Raspberry Pi 12.5W micro USB power supply](https://www.raspberrypi.com/products/micro-usb-power-supply/) |
 | microSD card, 32 GB, high endurance | [raspberrypi.com: Raspberry Pi SD cards](https://www.raspberrypi.com/products/sd-cards/), or any 32 GB high-endurance card |
 | USB-A to micro USB data cable | any cable that carries data (not a charge-only cable); its VBUS wire gets cut, see below |
-| Raspberry Pi Imager, on the computer that writes the card | [raspberrypi.com: Raspberry Pi Imager](https://www.raspberrypi.com/software/) |
+| A Linux computer with a microSD card reader | to write the card, with `git`, `gh` (logged in to GitHub) and Python 3 |
 
 ## Making the cable
 
@@ -53,31 +57,59 @@ there:
 
 ## Flashing
 
-1. On GitHub, open this repository's **Actions** tab, workflow **pi-image**, and the newest green
-   run on the branch to test. Download its artifact `pi-bench-<branch>-<run number>` (a zip) and
-   unzip it. It holds `pi-bench-<branch>-<run number>.img.xz`, its `.sha256`, and
-   `imager-manifest.py`.
-2. Open the image in Raspberry Pi Imager:
-   - **Imager 2.x** offers its settings only for images listed in a manifest. In the unzipped
-     folder run `python3 imager-manifest.py pi-bench-<branch>-<run number>.img.xz`. It writes
-     `pi-bench-<branch>-<run number>.rpi-imager-manifest` next to the image. Double-click that file
-     (or in Imager: **App Options**, **Content Repository**, **Edit**, **Use custom file**, pick
-     the manifest, **Apply & Restart**). Choose the device **Raspberry Pi Zero 2 W**, the OS
-     **A14 bench (pi-bench-...)**, and the microSD card.
-   - **Imager 1.x:** choose the device, then **Use custom** and pick the `.img.xz`.
-3. Fill in the settings (Imager 2 asks for them step by step; Imager 1 under **Edit settings**):
-   - **Hostname:** `a14-bench` (the Pi then answers `a14-bench.local`).
-   - **User:** a user name and a password. The password is not used over SSH.
-   - **Wi-Fi:** network name, password and country.
-   - **SSH:** enabled, **Use public key authentication**, with the public key of the computer that
-     runs the tests (for example the contents of its `~/.ssh/id_ed25519.pub`).
-   - Locale and Raspberry Pi Connect: leave as they are.
-4. Write the card and put it in the Pi.
+`pi/flash.py` writes the image to the card from a terminal; there is no GUI application. It sets
+the Pi's host name, your user and SSH key, and the Wi-Fi network. It asks for the Wi-Fi password
+with a hidden prompt, and the password goes nowhere but the card. The Pi deletes it from the boot
+partition on its first start.
 
-The first start takes a few minutes and reboots twice: Imager's settings are applied, then the Pi
-makes its SSH host keys, grows `/srv/bench` to the rest of the card and switches to the read-only
-root. After that `/` is a RAM overlay: changes to it are gone at the next boot, and only
-`/srv/bench` keeps files.
+1. Clone this repository (the URL is on its GitHub page, under **Code**), then, inside the
+   clone, get the newest image built from the `pi-bench` branch (use the branch you are
+   testing). `gh` finds the repository from the clone:
+
+   ```
+   cd zenbook-a14-linux
+   git checkout pi-bench
+   run=$(gh run list --workflow pi-image.yml --branch pi-bench --status success --limit 1 \
+       --json databaseId --jq '.[0].databaseId')
+   gh run download "$run" --dir ~/pi-bench-image
+   ls ~/pi-bench-image
+   ```
+
+   `ls` shows `pi-bench-pi-bench-<run number>.img.xz` and its `.sha256`.
+
+2. Put the microSD card in the reader and find its device:
+
+   ```
+   lsblk -d -o NAME,TRAN,RM,SIZE,MODEL
+   ```
+
+   The card is the line with `RM` 1 (or a name starting with `mmcblk`) and the card's size, for
+   example `sdb  usb  1  29.7G  Card Reader`. Unmount it if your desktop mounted it
+   (`sudo umount /dev/sdb?*`).
+
+3. Write the card, with your own user name, key file and Wi-Fi network name, and the device from
+   step 2:
+
+   ```
+   sudo python3 pi/flash.py --image ~/pi-bench-image/pi-bench-*.img.xz --device /dev/sdb \
+       --hostname a14-bench --user <your user name> --ssh-key ~/.ssh/id_ed25519.pub \
+       --wifi-ssid '<Wi-Fi network name>'
+   ```
+
+   It checks the image against its `.sha256`, takes the Wi-Fi country from the computer
+   (`iw reg get`; `--wifi-country NO` sets it), and asks for the Wi-Fi password. It refuses a
+   device that is not a removable USB or SD card reader, is larger than 256 GB, or has a mounted
+   partition. Before writing it shows the reader's model and size and asks you to type the device
+   name again. Use the public key of the computer you will run the tests from. The user on the Pi
+   has no password: you log in with that key, and `sudo` needs no password.
+
+4. When it prints `done`, put the card in the Pi.
+
+The first start takes a few minutes and reboots once. The Pi applies the settings and deletes
+`bench-flash.json` from the boot partition. It then makes its SSH host keys, grows `/srv/bench`
+to the rest of the card, and switches to the read-only root. After that, `/` is a RAM overlay:
+changes to it are gone at the next boot, and only `/srv/bench` keeps files. The Pi answers SSH at
+`a14-bench.local`.
 
 ## Wiring
 
@@ -108,7 +140,7 @@ Key names: letters, digits, `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `
 
 ## Running the tests
 
-The tests run from a third computer that reaches the Pi and the laptop over SSH, with key login and
+The tests run from a computer (not the laptop or the Pi) that reaches the Pi and the laptop over SSH, with key login and
 passwordless sudo on both. From a checkout of this repository:
 
 ```
@@ -121,10 +153,11 @@ Test 1 (the image build) and test 10 (this guide) run on GitHub. What the script
   as above, put it in the Pi, cable the laptop's USB-A port to **USB**, and leave **PWR IN**
   empty. The script checks that the laptop sees nothing, then asks you to plug in the supply and
   press Enter. It then checks that the Pi appears on the laptop and waits for the first start to
-  finish (up to 15 minutes).
+  finish (up to 15 minutes). Last, it asks for the Wi-Fi password again (hidden) and checks that
+  `bench-flash.json` is gone and no file on the Pi's boot partition holds the password.
 - **Tests 3 to 8** run by themselves: the Pi reboots once (test 3), the laptop briefly shows a
   keyboard, a disk and a network adapter in use. No key reaches the laptop's desktop: the keyboard
   test grabs the device.
 - **Test 9** reboots the laptop. Leave it out with `--tests 2-8` when the laptop is in use.
 
-If a step in this guide is unclear or wrong, the guide is fixed.
+If a step in this guide is unclear or wrong, report it so the guide gets fixed.

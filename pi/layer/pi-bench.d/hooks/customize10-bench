@@ -9,9 +9,8 @@ install -D -m 0755 "$LAYER_DIR/../bench.py" "$root/usr/local/bin/bench"
 chmod 0755 "$root"/usr/local/sbin/bench-*
 chmod 0440 "$root/etc/sudoers.d/010_bench"
 
-# wpa_supplicant@wlan0 reads wpa_supplicant-wlan0.conf; the first-boot script
-# from Raspberry Pi Imager writes wpa_supplicant.conf.
-ln -sf wpa_supplicant.conf "$root/etc/wpa_supplicant/wpa_supplicant-wlan0.conf"
+# wpa_supplicant@wlan0 reads wpa_supplicant-wlan0.conf, which bench-firstboot
+# writes from the Wi-Fi settings flash.py put on the boot partition.
 
 # Mount points: the boot partition is mounted on /boot (see the image layer's
 # fstab), and /srv/bench is the third partition.

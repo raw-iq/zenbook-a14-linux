@@ -18,7 +18,7 @@ import tempfile
 PARTS = ("boot", "root", "bench")
 KEY_HEADER = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 WIFI_KEY = re.compile(r"^\s*(psk|wpa-psk|sae_password|password|Passphrase|PreSharedKey)\s*=", re.M)
-FIRSTBOOT_FILES = ("userconf", "userconf.txt", "firstrun.sh", "user-data", "network-config", "meta-data", "rpi-preseed.toml")
+FIRSTBOOT_FILES = ("bench-flash.json",)
 ENABLED_UNITS = (
     "sysinit.target.wants/bench-gadget.service",
     "multi-user.target.wants/bench-firstboot.service",
@@ -97,7 +97,7 @@ def check(c, img, mnt):
         except (OSError, SyntaxError) as e:
             c.bad("/%s does not compile: %s" % (prog, e))
 
-    # Raspberry Pi Imager's first-boot script renames the user with UID 1000.
+    # bench-firstboot renames the user with UID 1000 to the flashed user.
     users = [l.split(":") for l in open(os.path.join(root, "etc/passwd"))]
     first = [u[0] for u in users if u[2] == "1000"]
     groups = [g.split(":")[0] for g in open(os.path.join(root, "etc/group")) if first and first[0] in g.strip().split(":")[3].split(",")]
@@ -152,7 +152,7 @@ def check(c, img, mnt):
     hashed = [l.split(":")[0] for l in open(os.path.join(root, "etc/shadow")) if l.split(":")[1].startswith("$")]
     c.expect(not hashed, "no password hash in /etc/shadow", "password hashes for: %s" % hashed)
     custom = [f for f in FIRSTBOOT_FILES if os.path.exists(os.path.join(boot, f))]
-    c.expect(not custom, "no first-boot customisation files on the boot partition", "boot partition holds %s" % custom)
+    c.expect(not custom, "no bench-flash.json on the boot partition", "boot partition holds %s" % custom)
 
     wifi = []
     for top in (os.path.join(root, "etc"), os.path.join(root, "var/lib/iwd"), boot):

@@ -17,6 +17,7 @@ With --laptop-log, every step on the laptop is appended to that file there.
 """
 
 import argparse
+import getpass
 import hashlib
 import re
 import shlex
@@ -168,20 +169,38 @@ class Bench:
             time.sleep(1)
         first = self.usb_ids()
         appeared = time.monotonic() - t0
-        # First boot: Imager's firstrun.sh, then bench-firstboot, then the read-only root.
-        while time.monotonic() - t0 < 900:
+        # First boot: bench-firstboot applies bench-flash.json, then the read-only root.
+        while True:
+            if time.monotonic() - t0 > 900:
+                raise Failed("the Pi is not on SSH with the read-only root 900 s after the supply")
             if self.reachable(self.pi, timeout=3):
-                r = self.on_pi("findmnt -n -o FSTYPE /", check=False)
-                if r.stdout.strip() == "overlay":
-                    self.result(
-                        2,
-                        True,
-                        "no Pi on the laptop without the supply; %s after %.0f s with it; first boot done "
-                        "(read-only root, SSH) after %.0f s" % (", ".join(first), appeared, time.monotonic() - t0),
-                    )
-                    return
+                if self.on_pi("findmnt -n -o FSTYPE /", check=False).stdout.strip() == "overlay":
+                    break
             time.sleep(5)
-        raise Failed("the Pi is not on SSH with the read-only root 900 s after the supply")
+        booted = time.monotonic() - t0
+        if self.on_pi("test -e /boot/bench-flash.json", check=False).returncode == 0:
+            raise Failed("/boot/bench-flash.json is still on the boot partition")
+        # The password goes to grep on the Pi through stdin, never on a command line.
+        password = getpass.getpass("Wi-Fi password, to check the boot partition does not hold it (hidden): ")
+        leak = None
+        if password:
+            r = subprocess.run(
+                SSH + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"],
+                input=password + "\n",
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            leak = r.stdout.split()
+        if leak:
+            raise Failed("files on the boot partition hold the Wi-Fi password: %s" % leak)
+        self.result(
+            2,
+            True,
+            "no Pi on the laptop without the supply; %s after %.0f s with it; first boot done "
+            "(read-only root, SSH) after %.0f s; bench-flash.json gone, no boot file holds the Wi-Fi password%s"
+            % (", ".join(first), appeared, booted, "" if password else " (not checked: no password given)"),
+        )
 
     # Test 3 and 4: one Pi reboot, timed from the reboot command
 

@@ -1,4 +1,5 @@
-# Runs the unit tests of pi/bench.py and the check of docs/pi-bench.md, then
+# Runs the unit tests of pi/bench.py and pi/flash.py and the check of
+# docs/pi-bench.md, then
 # builds the Raspberry Pi Zero 2 W bench image (Raspberry Pi OS Lite, 64-bit,
 # Debian trixie) with rpi-image-gen from pi/config, pi/layer and pi/bench.py,
 # checks it for secrets and uploads it as pi-bench-<branch>-<run number>.
@@ -9,6 +10,7 @@ on:
     branches: ['**']
     paths:
       - 'pi/**'
+      - 'docs/**'
       - '.github/workflows/pi-image.yml'
   workflow_dispatch:
 
@@ -31,9 +33,6 @@ jobs:
     env:
       IMAGE_GEN_URL: https://github.com/raspberrypi/rpi-image-gen
       IMAGE_GEN_COMMIT: 049253244d5033c0ae2badbb5105ed9e714e9c1d
-      # Raspberry Pi Imager, for the manifest schema
-      IMAGER_URL: https://raw.githubusercontent.com/raspberrypi/rpi-imager
-      IMAGER_COMMIT: 3f3cf661e54f5be4e398c0506b6619864b183cf9
       IG: /opt/rpi-image-gen
       WORK: /opt/work
       OUT: /opt/out
@@ -48,13 +47,13 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git ca-certificates curl xz-utils python3 python3-jsonschema fdisk mount util-linux \
+            git ca-certificates curl xz-utils python3 fdisk mount util-linux \
             libimage-exiftool-perl
 
       - name: Check out this repository
         uses: actions/checkout@v4
 
-      - name: Unit tests of bench.py
+      - name: Unit tests of bench.py and flash.py
         run: python3 -m unittest discover -s pi -p 'test_*.py' -v
 
       - name: Test 10, the owner's guide
@@ -108,31 +107,6 @@ jobs:
             echo "::error::the compressed image is $size bytes, over 600 MB"
             exit 1
           fi
-
-      - name: 6. Check the Imager manifest script
-        run: |
-          cp pi/imager-manifest.py "$OUT/"
-          python3 pi/imager-manifest.py "$OUT/$NAME.img.xz"
-          curl -fsSL -o "$RUNNER_TEMP/os-list-schema.json" "$IMAGER_URL/$IMAGER_COMMIT/doc/json-schema/os-list-schema.json"
-          python3 - "$RUNNER_TEMP/os-list-schema.json" "$OUT/$NAME.rpi-imager-manifest" "$IMG" << 'EOF'
-          import hashlib, json, os, sys
-          import jsonschema
-          schema, manifest, img = sys.argv[1:]
-          data = json.load(open(manifest))
-          jsonschema.validate(data, json.load(open(schema)))
-          entry = data["os_list"][0]
-          h = hashlib.sha256()
-          with open(img, "rb") as f:
-              for chunk in iter(lambda: f.read(1 << 20), b""):
-                  h.update(chunk)
-          assert entry["extract_size"] == os.path.getsize(img), "extract_size"
-          assert entry["extract_sha256"] == h.hexdigest(), "extract_sha256"
-          assert entry["init_format"] == "systemd"
-          print("manifest valid:", json.dumps(entry, indent=2))
-          EOF
-          # It points at this runner's path; the owner writes their own.
-          rm "$OUT/$NAME.rpi-imager-manifest"
-          ls -l "$OUT"
 
       - name: Upload the artifact
         uses: actions/upload-artifact@v4

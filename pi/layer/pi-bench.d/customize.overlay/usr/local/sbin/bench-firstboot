@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Runs once, on the first boot after flashing, while the root file system is
-still writable (Raspberry Pi Imager's first-boot script has run by then): makes
-the SSH host keys, grows /srv/bench to the end of the card, then switches the
-kernel command line to the read-only root with a RAM overlay and reboots into
-it."""
+still writable: applies /boot/bench-flash.json (written by flash.py: host
+name, user with SSH key, Wi-Fi) and deletes it, makes the SSH host keys, grows
+/srv/bench to the end of the card, then switches the kernel command line to the
+read-only root with a RAM overlay and reboots into it."""
 
+import hashlib
+import json
 import os
+import pwd
+import re
 import subprocess
 import sys
 
 CMDLINE = "/boot/cmdline.txt"
+FLASH_CONFIG = "/boot/bench-flash.json"
 OVERLAY_INIT = "/usr/local/sbin/bench-overlay-init"
+WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant-wlan0.conf"
+FIRST_USER_UID = 1000  # the image's locked user, renamed to the flashed user
 
 
 def run(*cmd, **kw):
@@ -22,6 +29,97 @@ def output(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def set_hostname(name):
+    with open("/etc/hostname", "w") as f:
+        f.write(name + "\n")
+    with open("/etc/hosts") as f:
+        hosts = [l for l in f.read().splitlines() if not l.startswith("127.0.1.1")]
+    hosts.append("127.0.1.1\t" + name)
+    with open("/etc/hosts", "w") as f:
+        f.write("\n".join(hosts) + "\n")
+    run("hostname", name)
+
+
+def set_user(name, key):
+    """The image's user with UID 1000 becomes <name>: no password, in group
+    sudo, the given SSH public key."""
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        try:
+            old = pwd.getpwuid(FIRST_USER_UID).pw_name
+            run("usermod", "-l", name, "-d", "/home/" + name, "-m", old)
+            run("groupmod", "-n", name, old)
+        except KeyError:
+            run("useradd", "-m", "-s", "/bin/bash", "-G", "sudo", name)
+    run("usermod", "-p", "*", "-aG", "sudo", name)
+    user = pwd.getpwnam(name)
+    ssh = os.path.join(user.pw_dir, ".ssh")
+    os.makedirs(ssh, mode=0o700, exist_ok=True)
+    keys = os.path.join(ssh, "authorized_keys")
+    with open(keys, "w") as f:
+        f.write(key.strip() + "\n")
+    for path, mode in ((ssh, 0o700), (keys, 0o600)):
+        os.chown(path, user.pw_uid, user.pw_gid)
+        os.chmod(path, mode)
+
+
+def set_wifi(ssid, password, country):
+    """wpa_supplicant-wlan0.conf, mode 0600. The SSID is written in hex and the
+    passphrase as its 256-bit PSK, so neither needs escaping and the
+    passphrase itself is not stored."""
+    lines = [
+        "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev",
+        "update_config=0",
+        "country=" + country,
+        "",
+        "network={",
+        "\tssid=" + ssid.encode().hex(),
+        "\tscan_ssid=1",
+    ]
+    if password:
+        psk = hashlib.pbkdf2_hmac("sha1", password.encode(), ssid.encode(), 4096, 32).hex()
+        lines += ["\tkey_mgmt=WPA-PSK WPA-PSK-SHA256", "\tpsk=" + psk]
+    else:
+        lines += ["\tkey_mgmt=NONE"]
+    lines += ["}", ""]
+    if os.path.islink(WPA_CONF):
+        os.unlink(WPA_CONF)
+    fd = os.open(WPA_CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines))
+    os.chmod(WPA_CONF, 0o600)
+    subprocess.run(["rfkill", "unblock", "wifi"], check=False)
+
+
+def apply_flash_config():
+    if not os.path.exists(FLASH_CONFIG):
+        print("bench-firstboot: no %s; host name, user and Wi-Fi stay unset" % FLASH_CONFIG, flush=True)
+        return
+    with open(FLASH_CONFIG) as f:
+        config = json.load(f)
+    hostname, user = config["hostname"], config["user"]
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", hostname):
+        raise SystemExit("bench-firstboot: bad host name %r" % hostname)
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user) or user == "root":
+        raise SystemExit("bench-firstboot: bad user name %r" % user)
+    set_hostname(hostname)
+    set_user(user, config["ssh_key"])
+    wifi = config.get("wifi") or {}
+    if wifi.get("ssid"):
+        set_wifi(wifi["ssid"], wifi.get("password", ""), wifi.get("country", "00"))
+    # The Wi-Fi password must not stay on the boot partition.
+    with open(FLASH_CONFIG, "r+b") as f:
+        size = os.fstat(f.fileno()).st_size
+        f.write(b"\0" * size)
+        f.flush()
+        os.fsync(f.fileno())
+    os.remove(FLASH_CONFIG)
+    os.sync()
+    print("bench-firstboot: applied and deleted %s: host %s, user %s, Wi-Fi %s" % (
+        FLASH_CONFIG, hostname, user, "set" if wifi.get("ssid") else "none"), flush=True)
+
+
 def main():
     if output("findmnt", "-n", "-o", "FSTYPE", "/") == "overlay":
         return 0
@@ -30,6 +128,8 @@ def main():
     init = "init=" + OVERLAY_INIT
     if init in args:
         return 0
+
+    apply_flash_config()
 
     # Host keys live on the read-only root from now on.
     run("ssh-keygen", "-A")

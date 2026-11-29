@@ -19,8 +19,8 @@ mmdebstrap:
   packages:
     # bench is one Python file using the standard library only
     - python3
-    # Wi-Fi: Raspberry Pi Imager's first-boot script writes
-    # /etc/wpa_supplicant/wpa_supplicant.conf
+    # Wi-Fi: bench-firstboot writes wpa_supplicant-wlan0.conf from the
+    # settings flash.py put on the boot partition
     - wpasupplicant
     - rfkill
     # vcgencmd, for the undervoltage and throttling flags
