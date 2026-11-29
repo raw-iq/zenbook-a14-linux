@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Fri, 27 Nov 2026 17:08:44 +0100
+Subject: [PATCH 06/14] arm64: dts: qcom: glymur-asus-zenbook-a14: Power the
+ HDMI bridge PHY domain
+
+The HDMI bridge (Parade PS185HDM) is fed by the third USB/DP combo PHY
+(phy@88e1000). That PHY's COM aux clock sits in GCC_USB30_TERT_GDSC,
+whose only other consumer, the third USB controller (usb@a000000), is
+disabled on this board. Without a consumer the GDSC stays off,
+gcc_usb3_tert_phy_com_aux_clk cannot be enabled and the PHY init fails
+with -EBUSY at every boot.
+
+Make the HDMI bridge a consumer of the GDSC.
+---
+ arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 02e7f1818..0e9d06dbf 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -60,6 +60,8 @@ hdmi-bridge {
+ 		pinctrl-0 = <&usb2_dp_hot_plug_detect>;
+ 		pinctrl-names = "default";
+ 
++		power-domains = <&gcc GCC_USB30_TERT_GDSC>;
++
+ 		ports {
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;

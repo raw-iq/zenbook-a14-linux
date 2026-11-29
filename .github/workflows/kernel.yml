@@ -1,0 +1,171 @@
+# Builds the Zenbook A14 (UX3407NA) kernel as Debian packages from kernel/base,
+# kernel/patches/series and kernel/a14.config. The same file runs on every branch and
+# builds whatever that branch's kernel/ holds.
+name: kernel
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'kernel/**'
+      - '.github/workflows/kernel.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Start the clock and the disk sampler
+        run: |
+          # The kernel tree and the output directory sit beside this checkout; bindeb-pkg
+          # writes the packages to the tree's parent directory.
+          echo "SRC=$RUNNER_WORKSPACE/linux" >> "$GITHUB_ENV"
+          echo "OUT=$RUNNER_WORKSPACE/out" >> "$GITHUB_ENV"
+          date +%s > "$RUNNER_TEMP/start"
+          df -B1M --output=used / | tail -n 1 | tr -d ' ' > "$RUNNER_TEMP/disk-base"
+          # Samples the used space on / every 10 s for the rest of the job; the last step reads the peak.
+          nohup sh -c 'peak=0; while :; do u=$(df -B1M --output=used / | tail -n 1 | tr -d " "); [ "$u" -gt "$peak" ] && peak=$u && echo "$peak" > "$RUNNER_TEMP/disk-peak"; sleep 10; done' > /dev/null 2>&1 &
+          df -h /
+
+      - name: 1. Install the build packages
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev libdw-dev dwarves \
+            debhelper-compat rsync kmod cpio python3 zstd
+          gcc --version | head -n 1
+
+      - name: 2. Fetch the base commit
+        run: |
+          read -r url commit extra < kernel/base
+          [ -n "$url" ] && [ -z "$extra" ] && echo "$commit" | grep -qE '^[0-9a-f]{40}$' || {
+            echo "::error file=kernel/base::kernel/base must be one line: <url> <40-character commit>"
+            exit 1
+          }
+          mkdir -p "$SRC"
+          cd "$SRC"
+          git init -q
+          git fetch -q --depth 1 "$url" "$commit"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='Base: %H %s'
+          echo "BASE_URL=$url" >> "$GITHUB_ENV"
+          echo "BASE_COMMIT=$commit" >> "$GITHUB_ENV"
+
+      - name: 3. Apply the patches
+        run: |
+          series=$GITHUB_WORKSPACE/kernel/patches/series
+          n=0
+          while read -r patch; do
+            case "$patch" in ''|'#'*) continue ;; esac
+            file=$GITHUB_WORKSPACE/kernel/patches/$patch
+            [ -f "$file" ] || { echo "::error file=kernel/patches/series::patch $patch is listed in series but missing"; exit 1; }
+            if ! git -C "$SRC" apply --index "$file"; then
+              echo "::error file=kernel/patches/$patch::patch $patch does not apply"
+              exit 1
+            fi
+            n=$((n + 1))
+            echo "applied $patch"
+          done < "$series"
+          echo "$n patches applied"
+
+      - name: 4. Configure
+        run: |
+          cd "$SRC"
+          cp "$GITHUB_WORKSPACE/kernel/a14.config" .config
+          make -s olddefconfig
+          # Every symbol a14.config sets (CONFIG_X=... or "# CONFIG_X is not set") must come
+          # out of olddefconfig unchanged; a renamed or dropped option shows up here. A symbol
+          # that is "not set" and absent from .config (its dependencies, such as a toolchain
+          # capability, are not met) is still off, so it counts as kept.
+          pattern='^(CONFIG_[A-Za-z0-9_]+=|# CONFIG_[A-Za-z0-9_]+ is not set$)'
+          grep -E "$pattern" "$GITHUB_WORKSPACE/kernel/a14.config" | sort > "$RUNNER_TEMP/want"
+          grep -E "$pattern" .config | sort > "$RUNNER_TEMP/have"
+          bad=0
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            sym=$(echo "$line" | grep -oE 'CONFIG_[A-Za-z0-9_]+' | head -n 1)
+            now=$(grep -E "^(${sym}=|# ${sym} is not set$)" .config || echo "absent")
+            if [ "$now" = absent ] && [ "$line" = "# $sym is not set" ]; then
+              echo "$sym: not set in a14.config, absent from .config (off)"
+              continue
+            fi
+            echo "::error file=kernel/a14.config::$sym changed by olddefconfig: a14.config has '$line', .config has '$now'"
+            bad=1
+          done <<< "$(comm -23 "$RUNNER_TEMP/want" "$RUNNER_TEMP/have")"
+          [ "$bad" = 0 ] || exit 1
+          echo "all $(wc -l < "$RUNNER_TEMP/want") symbols set in a14.config kept"
+
+      - name: Release name
+        run: |
+          cd "$SRC"
+          kver=$(make -s kernelversion)
+          branch=$(printf '%s' "$GITHUB_REF_NAME" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9.' '-' | cut -c 1-24)
+          suffix=-a14-$branch-$GITHUB_RUN_NUMBER
+          release=$(make -s LOCALVERSION="$suffix" kernelrelease)
+          [ "$release" = "$kver$suffix" ] || { echo "::error::kernelrelease $release is not $kver$suffix"; exit 1; }
+          echo "KVER=$kver" >> "$GITHUB_ENV"
+          echo "SUFFIX=$suffix" >> "$GITHUB_ENV"
+          echo "RELEASE=$release" >> "$GITHUB_ENV"
+          echo "Release: $release"
+
+      - name: 5. Build the packages
+        run: |
+          cd "$SRC"
+          mkdir -p "$OUT"
+          echo "make -j$(nproc) bindeb-pkg LOCALVERSION=$SUFFIX KDEB_PKGVERSION=$KVER-$GITHUB_RUN_NUMBER"
+          if ! make -j"$(nproc)" LOCALVERSION="$SUFFIX" KDEB_PKGVERSION="$KVER-$GITHUB_RUN_NUMBER" bindeb-pkg > "$OUT/build.log" 2>&1; then
+            tail -n 200 "$OUT/build.log"
+            echo "::error::make bindeb-pkg failed; the last 200 lines of the build log are above"
+            exit 1
+          fi
+          tail -n 20 "$OUT/build.log"
+          df -h /
+
+      - name: 6. Collect the artifact
+        run: |
+          cd "$SRC/.."
+          mv linux-image-"$RELEASE"_*.deb linux-headers-"$RELEASE"_*.deb "$OUT/"
+          cp "$SRC/.config" "$OUT/config-$RELEASE"
+          {
+            echo "release: $RELEASE"
+            echo "repository: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            echo "branch: $GITHUB_REF_NAME"
+            echo "commit: $GITHUB_SHA"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "base: $BASE_URL $BASE_COMMIT"
+            echo "patches:"
+            grep -vE '^(#|$)' "$GITHUB_WORKSPACE/kernel/patches/series" | sed 's/^/  /'
+          } > "$OUT/build-info.txt"
+          cat "$OUT/build-info.txt"
+          ls -l "$OUT"
+
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RELEASE }}
+          path: ${{ env.OUT }}/
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Run time and peak disk use
+        if: always()
+        run: |
+          start=$(cat "$RUNNER_TEMP/start")
+          secs=$(( $(date +%s) - start ))
+          base=$(cat "$RUNNER_TEMP/disk-base")
+          peak=$(cat "$RUNNER_TEMP/disk-peak" 2>/dev/null || echo "$base")
+          echo "Run time: $((secs / 60)) min $((secs % 60)) s"
+          echo "Peak disk use on /: $peak MiB used, $((peak - base)) MiB above the $base MiB at the start"
+          df -h /

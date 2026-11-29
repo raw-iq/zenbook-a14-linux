@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Fri, 27 Nov 2026 20:44:41 +0100
+Subject: [PATCH 07/14] HID: asus: Hold the 0B05:4B42 keyboard backlight level
+ at full
+
+On the Zenbook A14 (UX3407NA) the keyboard backlight is lit by two
+controls: the EC level (asus-glymur-ec, mailbox command 0x01, subcommand
+0x87, 0x00 to 0xff) and the keyboard's own level (feature report
+5a ba c5 c4 <0-3>). The light is the product of the two; either at 0
+keeps the keys dark. Measured with a camera at fixed exposure, EC 0xff
+with keyboard levels 3, 2, 1, 0 and keyboard level 3 with EC 0xff, 0xaa,
+0x55, 0x00 both give four distinct steps down to dark. The EC keeps its
+level across reboots.
+
+asus-glymur-ec already registers asus::kbd_backlight for this machine
+and the Zenbook A16, so the EC is the brightness control. Add
+QUIRK_EC_KBD_BACKLIGHT to the 0B05:4B42 entry, which both laptops share,
+and set the keyboard's own level to full at probe, so the EC level alone
+sets the brightness.
+
+Local A14 patch.
+---
+ drivers/hid/hid-asus.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/hid/hid-asus.c b/drivers/hid/hid-asus.c
+index d7b044b3a..4d2ddded8 100644
+--- a/drivers/hid/hid-asus.c
++++ b/drivers/hid/hid-asus.c
+@@ -102,6 +102,7 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
+ #define QUIRK_ROG_ALLY_XPAD		BIT(13)
+ #define QUIRK_HID_FN_LOCK		BIT(14)
+ #define QUIRK_FILTER_CAMERA_COMPANION	BIT(15)
++#define QUIRK_EC_KBD_BACKLIGHT		BIT(16)
+ 
+ #define I2C_KEYBOARD_QUIRKS			(QUIRK_FIX_NOTEBOOK_REPORT | \
+ 						 QUIRK_NO_INIT_REPORTS | \
+@@ -1632,6 +1633,15 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 		(asus_kbd_register_leds(hdev)))
+ 		hid_warn(hdev, "Failed to initialize backlight.\n");
+ 
++	/*
++	 * The EC sets the backlight brightness on these laptops
++	 * (asus-glymur-ec); the light is the EC level scaled by the
++	 * keyboard's own level, so hold the keyboard level at full.
++	 */
++	if (is_vendor && (drvdata->quirks & QUIRK_EC_KBD_BACKLIGHT) &&
++	    asus_has_report_id(hdev, FEATURE_KBD_REPORT_ID))
++		asus_kbd_set_brightness(hdev, ASUS_EV_MAX_BRIGHTNESS);
++
+ 	/*
+ 	 * For ROG keyboards, skip rename for consistency and ->input check as
+ 	 * some devices do not have inputs.
+@@ -1802,7 +1812,8 @@ static const struct hid_device_id asus_devices[] = {
+ 		USB_DEVICE_ID_ASUSTEK_I2C_KEYBOARD), I2C_KEYBOARD_QUIRKS},
+ 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
+ 		USB_DEVICE_ID_ASUSTEK_I2C_ZENBOOK_KEYBOARD),
+-	  I2C_KEYBOARD_QUIRKS | QUIRK_FILTER_CAMERA_COMPANION },
++	  I2C_KEYBOARD_QUIRKS | QUIRK_FILTER_CAMERA_COMPANION |
++	  QUIRK_EC_KBD_BACKLIGHT },
+ 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
+ 		USB_DEVICE_ID_ASUSTEK_I2C_TOUCHPAD), I2C_TOUCHPAD_QUIRKS },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_ASUSTEK,
