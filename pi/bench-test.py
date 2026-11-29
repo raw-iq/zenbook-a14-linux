@@ -329,12 +329,17 @@ class Bench:
     # Test 5: keyboard
 
     def test_5(self):
-        dev = self.on_laptop("ls /dev/input/by-id/ | grep -i 'A14_bench.*-event-kbd' | head -n 1").stdout.strip()
-        if not dev:
-            raise Failed("no A14 bench keyboard in /dev/input/by-id on the laptop")
-        self.laptop_log("evtest --grab on /dev/input/by-id/%s for the bench keyboard test" % dev)
+        # /proc/bus/input/devices: the gadget's input device by vendor and
+        # product (udev names no by-id link for it on every host).
+        devices = self.on_laptop("cat /proc/bus/input/devices").stdout.split("\n\n")
+        events = [re.search(r"\bevent\d+\b", d).group(0) for d in devices
+                  if "Vendor=1d6b Product=0104" in d and re.search(r"Handlers=.*\bkbd\b.*\bevent\d+", d)]
+        if len(events) != 1:
+            raise Failed("expected one A14 bench keyboard in /proc/bus/input/devices on the laptop, found %r" % events)
+        dev = "/dev/input/" + events[0]
+        self.laptop_log("evtest --grab on %s (A14 bench keyboard) for the bench keyboard test" % dev)
         proc = subprocess.Popen(
-            SSH + [self.laptop, "sudo timeout 25 evtest --grab /dev/input/by-id/" + dev],
+            SSH + [self.laptop, "sudo timeout 25 evtest --grab " + dev],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -440,7 +445,7 @@ class Bench:
 
         self.laptop_log("writing 1 MiB at offset 1 MiB of the bench drive %s" % dev)
         self.on_laptop(
-            "python3 -c %s %s 1 | sudo dd of=%s bs=1M seek=1 count=1 oflag=direct conv=fsync status=none"
+            "python3 -c %s %s 1 | sudo dd of=%s bs=1M seek=1 count=1 iflag=fullblock oflag=direct conv=fsync status=none"
             % (shlex.quote(PATTERN), WRITE_SEED.decode(), dev)
         )
         got = self.on_pi(
@@ -607,8 +612,11 @@ class Bench:
             time.sleep(1)
         while time.monotonic() - t0 < limit:
             if self.reachable(self.pi, timeout=3):
+                # Committed: the Pi stays in the boot it tried (tryboot stays
+                # yes); abandoned: it is back in the old slot. Either way
+                # nothing is pending any more.
                 status = self.update_status()
-                if status.get("pending") == "none" and status.get("tryboot") == "no":
+                if status.get("pending") == "none":
                     return time.monotonic() - t0, status
             time.sleep(5)
         raise Failed("no committed or abandoned update %d s after bench update try" % limit)
