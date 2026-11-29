@@ -84,19 +84,25 @@ jobs:
           cp "$GITHUB_WORKSPACE/kernel/a14.config" .config
           make -s olddefconfig
           # Every symbol a14.config sets (CONFIG_X=... or "# CONFIG_X is not set") must come
-          # out of olddefconfig unchanged; a renamed or dropped option shows up here.
+          # out of olddefconfig unchanged; a renamed or dropped option shows up here. A symbol
+          # that is "not set" and absent from .config (its dependencies, such as a toolchain
+          # capability, are not met) is still off, so it counts as kept.
           pattern='^(CONFIG_[A-Za-z0-9_]+=|# CONFIG_[A-Za-z0-9_]+ is not set$)'
           grep -E "$pattern" "$GITHUB_WORKSPACE/kernel/a14.config" | sort > "$RUNNER_TEMP/want"
           grep -E "$pattern" .config | sort > "$RUNNER_TEMP/have"
-          changed=$(comm -23 "$RUNNER_TEMP/want" "$RUNNER_TEMP/have")
-          if [ -n "$changed" ]; then
-            while IFS= read -r line; do
-              sym=$(echo "$line" | grep -oE 'CONFIG_[A-Za-z0-9_]+' | head -n 1)
-              now=$(grep -E "^(${sym}=|# ${sym} is not set$)" .config || echo "absent")
-              echo "::error file=kernel/a14.config::$sym changed by olddefconfig: a14.config has '$line', .config has '$now'"
-            done <<< "$changed"
-            exit 1
-          fi
+          bad=0
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            sym=$(echo "$line" | grep -oE 'CONFIG_[A-Za-z0-9_]+' | head -n 1)
+            now=$(grep -E "^(${sym}=|# ${sym} is not set$)" .config || echo "absent")
+            if [ "$now" = absent ] && [ "$line" = "# $sym is not set" ]; then
+              echo "$sym: not set in a14.config, absent from .config (off)"
+              continue
+            fi
+            echo "::error file=kernel/a14.config::$sym changed by olddefconfig: a14.config has '$line', .config has '$now'"
+            bad=1
+          done <<< "$(comm -23 "$RUNNER_TEMP/want" "$RUNNER_TEMP/have")"
+          [ "$bad" = 0 ] || exit 1
           echo "all $(wc -l < "$RUNNER_TEMP/want") symbols set in a14.config kept"
 
       - name: Release name
