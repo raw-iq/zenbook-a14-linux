@@ -76,8 +76,11 @@ steps do it.
 
 ## Tests
 
-1. A manual run on the pinned inputs succeeds and uploads the artifact; the run time and peak
-   disk use are recorded in the run log.
+1. A run triggered by a push of the pinned inputs succeeds and uploads the artifact; the run time
+   and peak disk use are recorded in the run log. All tests except the manual start run on the
+   pull request branch before it is merged; the manual start (`gh workflow run kernel.yml --ref
+   main`) is checked once after the merge, because GitHub lists a workflow for manual starts only
+   when it is on the default branch.
 2. The `.config` the run produced equals the config of `7.4.0-rc4.5-a14` apart from
    `CONFIG_LOCALVERSION` and lines the compiler version changes (`CONFIG_CC_VERSION_TEXT`,
    `CONFIG_GCC_VERSION` and the `CONFIG_*_HAS_*`/`CONFIG_CC_*` capability symbols); any other
