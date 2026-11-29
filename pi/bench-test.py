@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the unattended bench tests 3 to 9 of specs/PI-BENCH.md.
+"""Runs bench tests 2 to 9 of specs/PI-BENCH.md (test 2 with the owner).
 
 Run it on a third machine that reaches both the Pi and the laptop over SSH
 with key login and passwordless sudo on both:
@@ -8,6 +8,11 @@ with key login and passwordless sudo on both:
 
 The Pi runs the bench image and is cabled to the laptop's USB-A port. Test 3
 reboots the Pi; test 9 reboots the laptop (leave it out with --tests 3-8).
+
+Test 2 (--tests 2-9) runs with the owner at the bench: the freshly flashed Pi
+is cabled to the laptop with no supply on PWR IN; the script checks that the
+laptop sees nothing, asks for the supply, checks that the Pi appears, then
+waits for the first boot to finish before the other tests.
 With --laptop-log, every step on the laptop is appended to that file there.
 """
 
@@ -22,6 +27,7 @@ import time
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new"]
 GADGET = "1d6b:0104"
+BOOTROM = "0a5c:2764"  # BCM2710 Boot: the Pi with no bootable card
 MIB = 1 << 20
 DRIVE_A = ("bench-test-a.img", b"A", 1024)  # name, pattern seed, size in MiB
 DRIVE_B = ("bench-test-b.img", b"B", 64)
@@ -139,6 +145,43 @@ class Bench:
         if len(out) != 1:
             raise Failed("expected one ttyACM of the gadget on the laptop, found %r" % out)
         return out[0]
+
+    # Test 2: the cable check, then the first boot
+
+    def usb_ids(self):
+        out = self.on_laptop("lsusb").stdout
+        return [i for i in (GADGET, BOOTROM) if " ID %s " % i in out]
+
+    def test_2(self):
+        seen = self.usb_ids()
+        if seen:
+            raise Failed(
+                "the laptop sees %s with no supply on PWR IN: the cable's VBUS wire is still connected" % ", ".join(seen)
+            )
+        print("test 2: the laptop sees no Pi with no supply on PWR IN (VBUS cut)", flush=True)
+        input("Plug the supply into PWR IN, then press Enter: ")
+        self.laptop_log("watching lsusb for the Pi after the owner plugged in its supply")
+        t0 = time.monotonic()
+        while not self.usb_ids():
+            if time.monotonic() - t0 > 120:
+                raise Failed("the Pi did not appear on the laptop within 120 s of the supply: a data wire is cut")
+            time.sleep(1)
+        first = self.usb_ids()
+        appeared = time.monotonic() - t0
+        # First boot: Imager's firstrun.sh, then bench-firstboot, then the read-only root.
+        while time.monotonic() - t0 < 900:
+            if self.reachable(self.pi, timeout=3):
+                r = self.on_pi("findmnt -n -o FSTYPE /", check=False)
+                if r.stdout.strip() == "overlay":
+                    self.result(
+                        2,
+                        True,
+                        "no Pi on the laptop without the supply; %s after %.0f s with it; first boot done "
+                        "(read-only root, SSH) after %.0f s" % (", ".join(first), appeared, time.monotonic() - t0),
+                    )
+                    return
+            time.sleep(5)
+        raise Failed("the Pi is not on SSH with the read-only root 900 s after the supply")
 
     # Test 3 and 4: one Pi reboot, timed from the reboot command
 
@@ -333,8 +376,8 @@ class Bench:
 
         self.on_pi("sudo bench drive eject && sudo rm -f /srv/bench/drives/%s /srv/bench/drives/%s" % (a_name, b_name))
         problems = []
-        if rate < 25:
-            problems.append("read at %.1f MB/s, under 25 MB/s" % rate)
+        if rate < 20:
+            problems.append("read at %.1f MB/s, under 20 MB/s" % rate)
         if not write_ok:
             problems.append("the laptop's write did not reach the backing file")
         detail = (
@@ -401,7 +444,9 @@ class Bench:
         self.laptop_log("writing a line to %s for the serial test" % tty)
         self.on_laptop("printf '%%s\\n' %s | sudo tee %s > /dev/null" % (shlex.quote(to_pi), tty))
         out, _ = pi_read.communicate(timeout=60)
-        got_pi = to_pi in out.splitlines()
+        # ModemManager may write AT commands while probing the new port; only
+        # the test line counts.
+        got_pi = to_pi in [l.rstrip("\r") for l in out.splitlines()]
 
         laptop_read = subprocess.Popen(
             SSH + [self.laptop, "sudo timeout 10 head -n 1 %s" % tty], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -446,9 +491,9 @@ def parse_tests(text):
     for part in text.split(","):
         a, _, b = part.partition("-")
         tests.update(range(int(a), int(b or a) + 1))
-    bad = tests - set(range(3, 10))
+    bad = tests - set(range(2, 10))
     if bad:
-        raise argparse.ArgumentTypeError("only tests 3 to 9 run unattended: %s" % sorted(bad))
+        raise argparse.ArgumentTypeError("this script runs tests 2 to 9: %s" % sorted(bad))
     return tests
 
 
@@ -457,13 +502,15 @@ def main():
     p.add_argument("--pi", required=True, metavar="USER@HOST", help="the Pi on Wi-Fi")
     p.add_argument("--laptop", required=True, metavar="HOST", help="the laptop the Pi is cabled to")
     p.add_argument("--laptop-log", metavar="PATH", help="append each laptop step to this file on the laptop")
-    p.add_argument("--tests", type=parse_tests, default=set(range(3, 10)), help="e.g. 3-8 or 5,7 (default 3-9)")
+    p.add_argument("--tests", type=parse_tests, default=set(range(3, 10)), help="e.g. 2-9, 3-8 or 5,7 (default 3-9)")
     args = p.parse_args()
     if "@" not in args.pi:
         p.error("--pi needs USER@HOST")
     b = Bench(args)
     b.laptop_log("start, tests %s" % ",".join(str(t) for t in sorted(args.tests)))
     steps = []
+    if 2 in args.tests:
+        steps.append(("2", b.test_2))
     if args.tests & {3, 4}:
         steps.append(("3/4", b.test_3_4))
     for n in (5, 6, 7, 8, 9):

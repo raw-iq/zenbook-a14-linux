@@ -35,11 +35,109 @@ PRODUCT_ID = "0x0104"  # Multifunction Composite Gadget
 MANUFACTURER = "Raspberry Pi"
 PRODUCT = "A14 bench"
 
-# Boot-protocol keyboard: 1 modifier byte, 1 reserved byte, 6 key codes.
-KEYBOARD_REPORT_DESC = bytes.fromhex(
-    "05 01 09 06 a1 01 05 07 19 e0 29 e7 15 00 25 01 75 01 95 08 81 02"
-    " 95 01 75 08 81 03 95 05 75 01 05 08 19 01 29 05 91 02 95 01 75 03"
-    " 91 03 95 06 75 08 15 00 25 65 05 07 19 00 29 65 81 00 c0"
+# HID short items (HID 1.11, section 6.2.2.2): one prefix byte (tag, type,
+# data size) and one data byte. Main items: Input, Output, Collection, End
+# Collection; global: Usage Page, Logical Minimum/Maximum, Report Size/Count;
+# local: Usage, Usage Minimum/Maximum.
+def _item(prefix, *data):
+    return bytes([prefix | len(data)]) + bytes(data)
+
+
+def usage_page(page):
+    return _item(0x04, page)
+
+
+def usage(u):
+    return _item(0x08, u)
+
+
+def usage_minimum(u):
+    return _item(0x18, u)
+
+
+def usage_maximum(u):
+    return _item(0x28, u)
+
+
+def logical_minimum(v):
+    return _item(0x14, v)
+
+
+def logical_maximum(v):
+    return _item(0x24, v)
+
+
+def report_size(bits):
+    return _item(0x74, bits)
+
+
+def report_count(n):
+    return _item(0x94, n)
+
+
+def collection(kind):
+    return _item(0xA0, kind)
+
+
+def end_collection():
+    return _item(0xC0)
+
+
+def input_item(flags):
+    return _item(0x80, flags)
+
+
+def output_item(flags):
+    return _item(0x90, flags)
+
+
+GENERIC_DESKTOP, KEYBOARD, KEY_CODES, LEDS = 0x01, 0x06, 0x07, 0x08
+APPLICATION = 0x01
+DATA_ARRAY, CONSTANT, DATA_VARIABLE = 0x00, 0x01, 0x02
+
+# The boot-protocol keyboard report descriptor of Device Class Definition for
+# HID 1.11, Appendix B.1 (63 bytes). The input report is 8 bytes: modifiers,
+# reserved, 6 key codes; the output report is 1 byte of LED states.
+KEYBOARD_REPORT_DESC = b"".join(
+    [
+        usage_page(GENERIC_DESKTOP),
+        usage(KEYBOARD),
+        collection(APPLICATION),
+        # byte 0: modifier keys, one bit each (Left Control 0xE0 to Right GUI 0xE7)
+        usage_page(KEY_CODES),
+        usage_minimum(0xE0),
+        usage_maximum(0xE7),
+        logical_minimum(0),
+        logical_maximum(1),
+        report_size(1),
+        report_count(8),
+        input_item(DATA_VARIABLE),
+        # byte 1: reserved
+        report_count(1),
+        report_size(8),
+        input_item(CONSTANT),
+        # output byte, bits 0 to 4: LEDs (Num Lock 1 to Kana 5)
+        report_count(5),
+        report_size(1),
+        usage_page(LEDS),
+        usage_minimum(1),
+        usage_maximum(5),
+        output_item(DATA_VARIABLE),
+        # output byte, bits 5 to 7: padding
+        report_count(1),
+        report_size(3),
+        output_item(CONSTANT),
+        # bytes 2 to 7: up to 6 key codes pressed at once (0 to 101)
+        report_count(6),
+        report_size(8),
+        logical_minimum(0),
+        logical_maximum(101),
+        usage_page(KEY_CODES),
+        usage_minimum(0),
+        usage_maximum(101),
+        input_item(DATA_ARRAY),
+        end_collection(),
+    ]
 )
 
 MODIFIERS = {"ctrl": 0x01, "shift": 0x02, "alt": 0x04, "super": 0x08}

@@ -1,31 +1,62 @@
-#!/bin/sh
-# Runs once, on the first normal boot after flashing, while the root file
-# system is still writable (Raspberry Pi Imager's first-boot script has run by
-# then): make the SSH host keys, grow /srv/bench to the end of the card, then
-# switch the kernel command line to the read-only root with a RAM overlay and
-# reboot into it.
+#!/usr/bin/env python3
+"""Runs once, on the first boot after flashing, while the root file system is
+still writable (Raspberry Pi Imager's first-boot script has run by then): makes
+the SSH host keys, grows /srv/bench to the end of the card, then switches the
+kernel command line to the read-only root with a RAM overlay and reboots into
+it."""
 
-set -eu
+import os
+import subprocess
+import sys
 
-[ "$(findmnt -n -o FSTYPE /)" != overlay ] || exit 0
-cmdline=/boot/cmdline.txt
-init=/usr/local/sbin/bench-overlay-init
-if grep -q "init=$init" "$cmdline"; then
-   exit 0
-fi
+CMDLINE = "/boot/cmdline.txt"
+OVERLAY_INIT = "/usr/local/sbin/bench-overlay-init"
 
-# Host keys live on the read-only root from now on.
-ssh-keygen -A
 
-part=$(findmnt -n -o SOURCE /srv/bench)
-name=${part##*/}
-disk=/dev/$(lsblk -n -o PKNAME "$part")
-num=$(cat "/sys/class/block/$name/partition")
-echo ', +' | sfdisk --no-reread --no-tell-kernel -N "$num" "$disk"
-partx -u -n "$num" "$disk"
-resize2fs "$part"
+def run(*cmd, **kw):
+    print("bench-firstboot: " + " ".join(cmd), flush=True)
+    return subprocess.run(cmd, check=True, text=True, **kw)
 
-sed -i -e '1s/\(^\| \)rw\( \|$\)/\1ro\2/' -e "1s|\$| init=$init|" "$cmdline"
-echo "bench-firstboot: $(cat "$cmdline")"
-sync
-systemctl --no-block reboot
+
+def output(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def main():
+    if output("findmnt", "-n", "-o", "FSTYPE", "/") == "overlay":
+        return 0
+    with open(CMDLINE) as f:
+        args = f.read().split()
+    init = "init=" + OVERLAY_INIT
+    if init in args:
+        return 0
+
+    # Host keys live on the read-only root from now on.
+    run("ssh-keygen", "-A")
+
+    part = output("findmnt", "-n", "-o", "SOURCE", "/srv/bench")
+    disk = "/dev/" + output("lsblk", "-n", "-o", "PKNAME", part)
+    with open("/sys/class/block/%s/partition" % os.path.basename(part)) as f:
+        num = f.read().strip()
+    run("sfdisk", "--no-reread", "--no-tell-kernel", "-N", num, disk, input=", +\n")
+    run("partx", "-u", "-n", num, disk)
+    run("resize2fs", part)
+
+    args = ["ro" if a == "rw" else a for a in args]
+    if "ro" not in args:
+        args.append("ro")
+    args.append(init)
+    # The boot partition is vfat: write a new file, then rename it over the old.
+    with open(CMDLINE + ".new", "w") as f:
+        f.write(" ".join(args) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(CMDLINE + ".new", CMDLINE)
+    print("bench-firstboot: cmdline.txt: " + " ".join(args), flush=True)
+    os.sync()
+    run("systemctl", "--no-block", "reboot")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

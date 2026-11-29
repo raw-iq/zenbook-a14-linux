@@ -1,4 +1,5 @@
-# Builds the Raspberry Pi Zero 2 W bench image (Raspberry Pi OS Lite, 64-bit,
+# Runs the unit tests of pi/bench.py and the check of docs/pi-bench.md, then
+# builds the Raspberry Pi Zero 2 W bench image (Raspberry Pi OS Lite, 64-bit,
 # Debian trixie) with rpi-image-gen from pi/config, pi/layer and pi/bench.py,
 # checks it for secrets and uploads it as pi-bench-<branch>-<run number>.
 name: pi-image
@@ -47,10 +48,17 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git ca-certificates curl xz-utils python3 python3-jsonschema fdisk mount util-linux
+            git ca-certificates curl xz-utils python3 python3-jsonschema fdisk mount util-linux \
+            libimage-exiftool-perl
 
       - name: Check out this repository
         uses: actions/checkout@v4
+
+      - name: Unit tests of bench.py
+        run: python3 -m unittest discover -s pi -p 'test_*.py' -v
+
+      - name: Test 10, the owner's guide
+        run: python3 pi/check-docs.py
 
       - name: 1. Fetch rpi-image-gen
         run: |
@@ -82,7 +90,7 @@ jobs:
           echo "IMG=$img" >> "$GITHUB_ENV"
 
       - name: 4. Check the image (layout, bench files, no secrets)
-        run: bash pi/check-image.sh "$IMG"
+        run: python3 pi/check-image.py "$IMG"
 
       - name: 5. Compress
         run: |

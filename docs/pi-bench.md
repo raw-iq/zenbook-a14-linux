@@ -1,0 +1,130 @@
+# Pi bench: owner's guide
+
+## What the bench is
+
+The bench is a Raspberry Pi Zero 2 W cabled to one of the Zenbook A14's USB-A ports. To the laptop
+it is one USB device with four parts:
+
+- a **keyboard**, which works in the UEFI setup and boot menus as well as in Linux;
+- a **removable drive**, whose content is a file on the Pi and can be swapped without unplugging;
+- a **network adapter**, which gives the laptop the address `10.42.0.2` and the Pi `10.42.0.1`,
+  without touching the laptop's Wi-Fi routes or DNS;
+- a **serial line**, `/dev/ttyACM0` on the laptop.
+
+One command on the Pi, `bench`, drives all four. The Pi is reached over SSH on Wi-Fi or over the
+USB network. The Pi has its own power supply, so it stays up while the laptop reboots, sleeps or is
+off, and the laptop finds it again by itself. Later this lets the bench boot test images on the
+laptop and type into its firmware menus without anyone at the desk.
+
+## Parts
+
+| Part | Link |
+|---|---|
+| Raspberry Pi Zero 2 W | [raspberrypi.com: Raspberry Pi Zero 2 W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) |
+| 5 V micro USB supply, 2 A or more | [raspberrypi.com: Raspberry Pi 12.5W micro USB power supply](https://www.raspberrypi.com/products/micro-usb-power-supply/) |
+| microSD card, 32 GB, high endurance | [raspberrypi.com: Raspberry Pi SD cards](https://www.raspberrypi.com/products/sd-cards/), or any 32 GB high-endurance card |
+| USB-A to micro USB data cable | any cable that carries data (not a charge-only cable); its VBUS wire gets cut, see below |
+| Raspberry Pi Imager, on the computer that writes the card | [raspberrypi.com: Raspberry Pi Imager](https://www.raspberrypi.com/software/) |
+
+## Making the cable
+
+The data cable must carry the USB data and ground but not the 5 V line (VBUS). Otherwise the
+laptop powers the Pi and the Pi's supply feeds the laptop's port.
+
+![The cable with its VBUS wire cut, a few centimetres from the USB-A plug](images/cable-vbus-cut.jpg)
+
+1. Open the cable's jacket a few centimetres from the **USB-A** plug (the end that goes into the
+   laptop), over about 2 cm. Pull back any foil or braid.
+2. Find the four wires. VBUS is usually red, GND black, D+ green and D- white. The drawing shows
+   which contact of the plug each one belongs to; if the colours are unusual, a continuity meter
+   from the VBUS contact finds the right wire.
+3. Cut only the VBUS wire, and keep its two ends apart (tape each end). Leave the other three
+   intact. Tape the jacket closed.
+
+![USB-A plug face with the four contacts: GND, D+, D-, VBUS](images/usb-a-pinout.svg)
+
+Check the cut, with the Pi (with or without a card) cabled to a Linux computer and run `lsusb`
+there:
+
+- **No supply on the Pi's PWR IN:** `lsusb` shows no Raspberry Pi. If it shows one, VBUS is still
+  connected.
+- **Supply plugged in:** the Pi appears, as `0a5c:2764 BCM2710 Boot` with no card, or as
+  `1d6b:0104` (the bench gadget) with the bench card. If nothing appears, a data wire is cut.
+
+## Flashing
+
+1. On GitHub, open this repository's **Actions** tab, workflow **pi-image**, and the newest green
+   run on the branch to test. Download its artifact `pi-bench-<branch>-<run number>` (a zip) and
+   unzip it. It holds `pi-bench-<branch>-<run number>.img.xz`, its `.sha256`, and
+   `imager-manifest.py`.
+2. Open the image in Raspberry Pi Imager:
+   - **Imager 2.x** offers its settings only for images listed in a manifest. In the unzipped
+     folder run `python3 imager-manifest.py pi-bench-<branch>-<run number>.img.xz`. It writes
+     `pi-bench-<branch>-<run number>.rpi-imager-manifest` next to the image. Double-click that file
+     (or in Imager: **App Options**, **Content Repository**, **Edit**, **Use custom file**, pick
+     the manifest, **Apply & Restart**). Choose the device **Raspberry Pi Zero 2 W**, the OS
+     **A14 bench (pi-bench-...)**, and the microSD card.
+   - **Imager 1.x:** choose the device, then **Use custom** and pick the `.img.xz`.
+3. Fill in the settings (Imager 2 asks for them step by step; Imager 1 under **Edit settings**):
+   - **Hostname:** `a14-bench` (the Pi then answers `a14-bench.local`).
+   - **User:** a user name and a password. The password is not used over SSH.
+   - **Wi-Fi:** network name, password and country.
+   - **SSH:** enabled, **Use public key authentication**, with the public key of the computer that
+     runs the tests (for example the contents of its `~/.ssh/id_ed25519.pub`).
+   - Locale and Raspberry Pi Connect: leave as they are.
+4. Write the card and put it in the Pi.
+
+The first start takes a few minutes and reboots twice: Imager's settings are applied, then the Pi
+makes its SSH host keys, grows `/srv/bench` to the rest of the card and switches to the read-only
+root. After that `/` is a RAM overlay: changes to it are gone at the next boot, and only
+`/srv/bench` keeps files.
+
+## Wiring
+
+![Supply to PWR IN; the laptop's USB-A port to USB through the VBUS-cut cable](images/wiring.svg)
+
+- The supply goes into **PWR IN**, the micro USB socket at the corner of the board.
+- The cut cable goes from the laptop's USB-A port into **USB**, the micro USB socket next to it.
+
+## The bench command
+
+Run on the Pi, with `sudo` (it needs root); `bench --help` lists everything.
+
+| Command | Example |
+|---|---|
+| `bench gadget up` / `down` | `sudo bench gadget up` (runs at boot) |
+| `bench key <name>...` | `sudo bench key f2 down down enter`, `sudo bench key ctrl+alt+del` |
+| `bench type <text>` | `sudo bench type 'hello world'` |
+| `bench drive load <file>` | `sudo bench drive load test.img` (a file in `/srv/bench/drives/`) |
+| `bench drive eject` | `sudo bench drive eject` |
+| `bench drive status` | `bench drive status` |
+| `bench serial send <text>` | `sudo bench serial send hello` |
+| `bench serial read [--timeout s]` | `sudo bench serial read --timeout 30` |
+| `bench status` | `bench status` |
+
+Key names: letters, digits, `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`,
+`right`, `f1` to `f12`, `del`, and `ctrl`, `shift`, `alt`, `super` in chords joined with `+`.
+`--hold` and `--gap` set how long each key is held and the pause between keys, in milliseconds.
+
+## Running the tests
+
+The tests run from a third computer that reaches the Pi and the laptop over SSH, with key login and
+passwordless sudo on both. From a checkout of this repository:
+
+```
+python3 pi/bench-test.py --pi <user>@a14-bench.local --laptop <laptop host> --tests 2-9
+```
+
+Test 1 (the image build) and test 10 (this guide) run on GitHub. What the script needs from you:
+
+- **Test 2** is the only one with hands on the bench. Before starting the script: flash the card
+  as above, put it in the Pi, cable the laptop's USB-A port to **USB**, and leave **PWR IN**
+  empty. The script checks that the laptop sees nothing, then asks you to plug in the supply and
+  press Enter. It then checks that the Pi appears on the laptop and waits for the first start to
+  finish (up to 15 minutes).
+- **Tests 3 to 8** run by themselves: the Pi reboots once (test 3), the laptop briefly shows a
+  keyboard, a disk and a network adapter in use. No key reaches the laptop's desktop: the keyboard
+  test grabs the device.
+- **Test 9** reboots the laptop. Leave it out with `--tests 2-8` when the laptop is in use.
+
+If a step in this guide is unclear or wrong, the guide is fixed.
