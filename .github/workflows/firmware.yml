@@ -48,8 +48,11 @@ jobs:
 
       - name: Check the requests in the log
         run: |
-          grep '^urlopen: ' "$RUNNER_TEMP/tests.log" | sort | uniq -c
-          if grep '^urlopen: ' "$RUNNER_TEMP/tests.log" | grep -v '^urlopen: http://127\.0\.0\.1:[0-9]*/'; then
+          # Each request the tests make is logged as "urlopen: URL" (in verbose mode, after the
+          # test's name on the same line).
+          grep -oE 'urlopen: [^ ]+' "$RUNNER_TEMP/tests.log" > "$RUNNER_TEMP/requests"
+          sed -E 's|:[0-9]+/|:PORT/|' "$RUNNER_TEMP/requests" | sort | uniq -c
+          if grep -vE '^urlopen: http://127\.0\.0\.1:[0-9]+/' "$RUNNER_TEMP/requests"; then
             echo "::error::a test made a request to a host other than the local test server"
             exit 1
           fi
