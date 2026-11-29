@@ -30,7 +30,9 @@ with `subprocess`. Python standard library only; no pip packages.
 Options: `--cache DIR` (default `~/.cache/a14-firmware`, or `/var/cache/a14-firmware` as root) for
 the downloaded package; `--package FILE` to use an already downloaded package instead of fetching,
 for a machine that has no network until its Wi-Fi firmware is installed; `--version` to pick a
-tested version other than the newest.
+tested version other than the newest; `--root DIR` to treat `DIR` as the file system root (the
+firmware directory, the manifest, `/proc/device-tree` and `/sys/class/dmi` are read and written
+under it, and the initramfs is not rebuilt), which the unit tests use.
 
 The package is downloaded once. A cached copy whose SHA-256 matches is used without contacting
 ASUS; a partial download resumes (HTTP range request) and is checked when complete; a cached copy
@@ -92,6 +94,48 @@ Plain lines, one per action: what was downloaded, checked, built, installed, and
 result. Non-zero exit on any check failure, with the reason. No colours, no progress bars beyond
 a download percentage.
 
+## Unit tests
+
+`firmware/test_a14_firmware.py` (standard library `unittest`) tests the script with made-up
+data only. No test reads, downloads or holds an ASUS file, and no test reaches the internet.
+
+- **Package:** a test builds a small 7-Zip archive of dummy files in the package's folder layout
+  (with `7z`) and runs the script against it with a table of the dummies' hashes in place of
+  `PACKAGES`: extraction, hash checks, the choice between two files of one name, refusal of a
+  package with one changed byte, refusal of a version not in the table, the minimum BIOS check.
+- **Derived files:** synthetic `board-2.bin` (the ath12k board file format: magic, then
+  type-length-value elements) and `ornnv11.bin` / `clnbtnv10.b17` (the QCA NVM tag format) are
+  built by the test; the merged results are checked element by element and tag by tag, including
+  the case where `board-2.bin` already holds the A14 entries.
+- **Download:** a local HTTP server in the test serves the dummy package: a fresh download, a
+  resumed partial download (range request), a cached copy that fails its check and is fetched
+  again, and a cached copy used with the server stopped.
+- **check:** the local server serves a made-up ASUS driver list; exit codes 0, 1 and 2.
+- **Install, status, uninstall:** with `--root` on a temporary directory holding a fake
+  `/proc/device-tree` (`firmware-name` properties) and DMI BIOS version: the files land where the
+  device tree says, the manifest lists them, `status` matches, `uninstall` removes only the
+  manifest's files, and a file not in the manifest is never touched.
+- The tests replace `urllib.request.urlopen` so any request to a host other than the local test
+  server fails the test.
+
+`.github/workflows/firmware.yml` runs them on `ubuntu-24.04` on a push to any branch that changes
+`firmware/`, `docs/firmware.md` or the workflow, with the system `python3` and `p7zip-full`.
+
+## Documentation
+
+`docs/firmware.md`, titled "Firmware for the Zenbook A14", addresses the reader directly:
+
+1. Opening paragraph: Linux on the A14 needs firmware that linux-firmware does not ship; without
+   it there is no sound, no compute DSP, no Wi-Fi and no Bluetooth. This script fetches it from
+   ASUS's own public driver download and installs it, and the repository never holds the firmware.
+2. Running it: install `7zip`, then `sudo python3 firmware/a14-firmware.py install`; what it
+   prints; reboot.
+3. A machine with no network yet: download the package on another computer (the URL from the
+   script's table), copy it over, and run `install --package FILE`.
+4. Updates: `check`, and what its exit codes mean.
+5. Removing it: `uninstall`.
+6. What the script contains and why it is safe to publish: names, versions, URLs and hashes only.
+
 ## Tests
 
 Tests run in their numbered order. Each is marked **owner** (needs the owner's hands) or
@@ -115,3 +159,8 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
    packages.
 8. **Unattended.** The repository contains no firmware file and no byte sequence copied from an
    ASUS file: a review of the source finds only names, paths, versions, URLs and hashes.
+9. **Unattended.** The workflow runs the unit tests on a push to the pull request branch and they
+   pass; the run's log shows no request to any host but the local test server. A deliberately
+   broken copy of the board-file merge fails them.
+10. **Unattended.** `docs/firmware.md` exists with every section listed in Documentation, and its
+    commands match the script's `--help`.
