@@ -63,6 +63,10 @@ itself.
      `KDEB_PKGVERSION=<kernel version>-<run number>`.
   6. Upload the `linux-image` and `linux-headers` packages, the final `.config` and the build log
      as one artifact named after the release, kept 30 days.
+  7. On `main` only: publish a GitHub Release whose tag and title are the release name, with the
+     `linux-image` package, the A14 device tree (`glymur-asus-zenbook-a14-ux3407na.dtb`) and a
+     `SHA256SUMS` file as assets, so a laptop can download the kernel without a GitHub token
+     (the setup script in [SETUP.md](SETUP.md) does). Other branches publish no release.
 - **Release name:** `<kernelversion>-a14-<branch>-<run number>`, for example
   `7.4.0-rc4-a14-main-3` or `7.4.0-rc4-a14-suspend-s1-4`. `<branch>` is the branch name lowercased,
   with every character outside `a-z0-9.` replaced by `-` and cut to 24 characters, so it is valid
@@ -109,6 +113,10 @@ steps do it.
    `uname -r` equal to the release name. Wi-Fi, Bluetooth, both cameras, the sound card with the
    PA Volume ceiling of 6, the keyboard backlight and the watchdog work on it. The laptop returns
    to the saved default afterwards.
+
+7. **Unattended.** After a merge to `main`, the run publishes a release named after the build with
+   the three assets; downloading them without authentication works and their hashes match
+   `SHA256SUMS`. A run on another branch publishes none.
 
 ## Later
 
