@@ -1123,7 +1123,7 @@ def update_try():
     write_atomic(PENDING, json.dumps(pending) + "\n", 0o644)
     os.sync()
     step("rebooting once into slot %s (tryboot)" % pending["slot"])
-    subprocess.run(["systemctl", "reboot", "0 tryboot"], check=True)
+    subprocess.run(["systemctl", "reboot", "--reboot-argument=0 tryboot"], check=True)
 
 
 def is_tryboot():

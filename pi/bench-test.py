@@ -44,6 +44,18 @@ DRIVE_A = ("bench-test-a.img", b"A", 1024)  # name, pattern seed, size in MiB
 DRIVE_B = ("bench-test-b.img", b"B", 64)
 WRITE_SEED = b"W"
 
+# Run on the Pi: names the files on the boot partition that hold one of the
+# stored WPA2 keys.
+BOOT_KEY_SEARCH = """
+import json, os
+keys = [n["psk"].encode() for n in json.load(open("/etc/bench-settings/wifi.json"))["networks"]]
+for d, _, names in os.walk("/boot"):
+    for n in names:
+        data = open(os.path.join(d, n), "rb").read()
+        if any(k in data for k in keys):
+            print(os.path.join(d, n))
+"""
+
 # Writes <size MiB> of the pattern for <seed> to stdout: block k (1 MiB) is the
 # SHA-256 of seed + k, repeated. The same code runs here, on the Pi and on the
 # laptop.
@@ -70,6 +82,8 @@ class Failed(Exception):
 class Bench:
     def __init__(self, args):
         self.wifi_password = None
+        self.slot_note = None
+        self.boot_secret_checked = None
         self.images = args.images or []
         self.work = os.path.abspath(args.work)
         self.state_file = os.path.join(self.work, "state.json")
@@ -240,7 +254,8 @@ class Bench:
         if self.on_pi("test -e /bench-test-marker", check=False).returncode == 0:
             problems.append("/bench-test-marker survived the reboot")
         size = self.on_pi("df -BM --output=size /srv/bench | tail -n 1").stdout.strip()
-        detail = "no boot file holds the Wi-Fi password; host keys on the settings partition; slot A current, B empty; " \
+        detail = "no boot file holds %s; host keys on the settings partition; %s; " % (
+            self.boot_secret_checked, self.slot_note or "slot A current, B empty") + \
             "settings partition ro, files 0600; SSH %.0f s after the reboot command; / overlay, /media/root-ro ext4 ro, " \
             "/srv/bench writable (%s), marker gone" % (
             ssh_up,
@@ -251,18 +266,30 @@ class Bench:
     def card_checks(self):
         """Test 3's checks of the card: password, host keys, slots, settings."""
         problems = []
-        # The password goes to grep on the Pi through stdin, never on a command line.
-        password = self.wifi_password or getpass.getpass("Wi-Fi password, to check no boot file holds it (hidden): ")
-        self.wifi_password = password
-        r = subprocess.run(SSH + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"], input=password + "\n",
-                           capture_output=True, text=True, timeout=60)
+        # The password goes to grep on the Pi through stdin, never on a command
+        # line. Without a terminal to ask on, the stored WPA2 keys are searched
+        # for instead (flash.py writes only those).
+        if sys.stdin.isatty():
+            secret = self.wifi_password or getpass.getpass("Wi-Fi password, to check no boot file holds it (hidden): ")
+            self.wifi_password = secret
+            what = "the Wi-Fi password"
+            r = subprocess.run(SSH + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"], input=secret + "\n",
+                               capture_output=True, text=True, timeout=60)
+        else:
+            what = "a stored Wi-Fi key"
+            r = subprocess.run(SSH + [self.pi, "sudo python3 -"], input=BOOT_KEY_SEARCH, capture_output=True, text=True,
+                               timeout=120)
         if r.stdout.split():
-            problems.append("boot files hold the Wi-Fi password: %s" % r.stdout.split())
+            problems.append("boot files hold %s: %s" % (what, r.stdout.split()))
+        self.boot_secret_checked = what
         keys = self.on_pi("sudo sh -c 'ls /etc/bench-settings/ssh/ssh_host_*_key'", check=False).stdout.split()
         if len(keys) < 1:
             problems.append("no SSH host keys on the settings partition")
         status = self.update_status()
-        if status.get("current slot") != "a" or status.get("slot b") != "empty":
+        if status.get("last update", "none") != "none":
+            # Slot A current and B empty hold for a new card only.
+            self.slot_note = "slots not checked: an update has run since flashing (current %s)" % status.get("current slot")
+        elif status.get("current slot") != "a" or status.get("slot b") != "empty":
             problems.append("slots: current %s, slot b %s; expected a and empty" % (status.get("current slot"), status.get("slot b")))
         opts = self.on_pi("findmnt -n -o OPTIONS /etc/bench-settings", check=False).stdout.strip()
         if not opts.startswith("ro"):
