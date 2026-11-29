@@ -79,13 +79,19 @@ The script prints one line per step and ends with: reboot.
 
 ## Network during setup
 
-The laptop's Wi-Fi needs the board data the firmware step installs, so the first run may have no
-Wi-Fi. Any of these works:
+On the Concept image the laptop has no Wi-Fi: linux-firmware's
+`ath12k/QCC2072/hw1.0/board-2.bin` has no board data for the A14 (`variant=UX3407Q`), so ath12k
+refuses to start until the firmware step has added it. The Concept installer may need a network
+too: installing next to Windows can fail in its storage probe
+([LP #2168963](https://bugs.launchpad.net/bugs/2168963)) until the clock has synced over a network.
+So the install and the first setup run need a wired network on the USB-A port, or the files given
+on the command line. Any of these works:
 
 - The Pi test bench's USB network with sharing on (`bench net share on`, to be added to
   [PI-BENCH.md](PI-BENCH.md) once its pull request is merged): the laptop reaches the internet
   through the Pi over the USB-A cable.
-- A USB Ethernet adapter on the USB-A port, or phone USB tethering.
+- A USB Ethernet adapter on the USB-A port (an AX88179 adapter on a USB 2.0 hub worked in the
+  Concept live session), or phone USB tethering.
 - No network: the three files downloaded on another computer and given with `--kernel`,
   `--firmware-package` and `--topology-source`.
 
@@ -110,7 +116,8 @@ the disk-unlock key file, masked suspend, the saved GRUB default for test kernel
    command.
 2. Installing the Concept image next to Windows: where to download it, booting it from a USB
    stick in the USB-A port, the installer choices.
-3. Getting a network for the first run, with the three options above.
+3. Getting a network for the install and the first run: that Wi-Fi does not work until setup has
+   run, why, and the three options above.
 4. Running `a14-setup.py install`, what it prints, reboot.
 5. Checking the result with `status`; going back with `uninstall`.
 
