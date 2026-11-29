@@ -62,12 +62,26 @@ DRIVER_LIST_URL = ("https://www.asus.com/support/api/product.asmx/GetPDDrivers?w
 DRIVER_LIST_TITLE = "Qualcomm Board Support Package"
 USER_AGENT = "a14-firmware"
 
-FIRMWARE = Path("/lib/firmware")
-UPDATES = FIRMWARE / "updates"
-MANIFEST = UPDATES / "a14-firmware.json"
-DEVICE_TREE = Path("/proc/device-tree")
-BIOS_VERSION = Path("/sys/class/dmi/id/bios_version")
-DRACUT_CONF = Path("/etc/dracut.conf.d/a14-firmware.conf")
+# The file system paths the script reads and writes, under ROOT. ROOT is None for a normal run
+# (the paths are under /); --root DIR sets it to DIR, and then the install steps do not need root
+# and the initramfs is not rebuilt.
+ROOT = None
+
+
+def set_root(root):
+    """Put the firmware directory, manifest, device tree and DMI paths under root (None: /)."""
+    global ROOT, FIRMWARE, UPDATES, MANIFEST, DEVICE_TREE, BIOS_VERSION, DRACUT_CONF
+    ROOT = Path(root).resolve() if root else None
+    base = ROOT or Path("/")
+    FIRMWARE = base / "lib/firmware"
+    UPDATES = FIRMWARE / "updates"
+    MANIFEST = UPDATES / "a14-firmware.json"
+    DEVICE_TREE = base / "proc/device-tree"
+    BIOS_VERSION = base / "sys/class/dmi/id/bios_version"
+    DRACUT_CONF = base / "etc/dracut.conf.d/a14-firmware.conf"
+
+
+set_root(None)
 
 # Remoteproc nodes whose firmware-name properties give the DSP paths. The ADSP's JSON service
 # files go in the directory of its firmware.
@@ -445,6 +459,9 @@ def initramfs_lacks(kernel, paths):
 
 def rebuild_initramfs(dsp_paths):
     """Rebuild the running kernel's initramfs; with dracut, check that it holds dsp_paths."""
+    if ROOT is not None:
+        say(f"initramfs not rebuilt (--root {ROOT})")
+        return
     kernel = os.uname().release
     tool = initramfs_tool()
     commands = {"dracut": ["dracut", "--force", "--kver", kernel],
@@ -486,7 +503,7 @@ def rebuild_initramfs(dsp_paths):
 
 
 def need_root(command):
-    if os.geteuid() != 0:
+    if ROOT is None and os.geteuid() != 0:
         raise Failure(f"{command} needs root; run it with sudo")
 
 
@@ -516,8 +533,11 @@ def cmd_install(args):
     if args.dry_run:
         for path, data, source in plan:
             say(f"would install {path} (SHA-256 {sha256_bytes(data)}, from {source})")
-        say(f"would write manifest {MANIFEST} and rebuild the initramfs for "
-            f"{os.uname().release} with {initramfs_tool() or 'no tool found'}")
+        if ROOT is not None:
+            say(f"would write manifest {MANIFEST}; initramfs not rebuilt (--root {ROOT})")
+        else:
+            say(f"would write manifest {MANIFEST} and rebuild the initramfs for "
+                f"{os.uname().release} with {initramfs_tool() or 'no tool found'}")
         return 0
     manifest_files = []
     for path, data, source in plan:
@@ -615,8 +635,12 @@ def cmd_uninstall(args):
     return 0
 
 
-def main():
-    common = argparse.ArgumentParser(add_help=False)
+def main(argv=None):
+    rooted = argparse.ArgumentParser(add_help=False)
+    rooted.add_argument("--root", metavar="DIR",
+                        help="treat DIR as the file system root (firmware directory, manifest, "
+                             "device tree, DMI) and do not rebuild the initramfs; for tests")
+    common = argparse.ArgumentParser(add_help=False, parents=[rooted])
     common.add_argument("--cache", metavar="DIR",
                         help="package cache (default ~/.cache/a14-firmware, or "
                              "/var/cache/a14-firmware as root)")
@@ -634,14 +658,18 @@ def main():
                          help="print what would be written where; write nothing outside the "
                               "cache")
     install.set_defaults(run=cmd_install)
-    commands.add_parser("status", help="show the installed files and whether they match"
+    commands.add_parser("status", parents=[rooted],
+                        help="show the installed files and whether they match"
                         ).set_defaults(run=cmd_status)
-    commands.add_parser("check", help="compare the installed, newest tested and newest "
-                        "available package versions (exit 2: newer untested version)"
+    commands.add_parser("check", parents=[rooted],
+                        help="compare the installed, newest tested and newest available "
+                             "package versions (exit 2: newer untested version)"
                         ).set_defaults(run=cmd_check)
-    commands.add_parser("uninstall", help="remove the files this script installed"
+    commands.add_parser("uninstall", parents=[rooted],
+                        help="remove the files this script installed"
                         ).set_defaults(run=cmd_uninstall)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    set_root(args.root)
     try:
         return args.run(args)
     except Failure as error:
