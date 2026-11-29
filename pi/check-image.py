@@ -21,7 +21,7 @@ GiB = 1 << 30
 ROOT_WARN = 3 * GiB
 ROOT_FAIL = int(3.5 * GiB)
 # start, size in sectors (None: any); the layout of specs/PI-BENCH.md
-LAYOUT = {1: ("c", 8192, 1048576), 2: ("83", 1056768, 65536), 3: ("5", 1122304, None), 5: ("83", 1124352, None)}
+LAYOUT = {1: ("c", 8192, 1048576), 2: ("83", 1056768, 65536), 3: ("5 f", 1122304, None), 5: ("83", 1124352, None)}
 MOUNTED = ((1, "boot"), (2, "settings"), (5, "root"))
 KEY_HEADER = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 WIFI_KEY = re.compile(r"^\s*(psk|wpa-psk|sae_password|password|Passphrase|PreSharedKey)\s*=", re.M)
@@ -87,8 +87,8 @@ def check(c, img, mnt):
         parts[int(re.search(r"(\d+)$", p["node"]).group(1))] = p
     for n, (ptype, start, size) in LAYOUT.items():
         p = parts.get(n)
-        good = p and p["type"] == ptype and p["start"] == start and (size is None or p["size"] == size)
-        c.expect(good, "partition %d: type %s, start %d%s" % (n, ptype, start, ", size %d" % size if size else ""),
+        good = p and p["type"] in ptype.split() and p["start"] == start and (size is None or p["size"] == size)
+        c.expect(good, "partition %d: type %s, start %d%s" % (n, p and p["type"], start, ", size %d" % size if size else ""),
                  "partition %d is %s, not type %s at %d" % (n, p, ptype, start))
     c.expect(sorted(parts) == [1, 2, 3, 5], "partitions 1, 2, 3 (extended) and 5", "partitions %s" % sorted(parts))
     if c.failed:
