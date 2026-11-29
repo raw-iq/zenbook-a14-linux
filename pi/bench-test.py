@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
-"""Runs bench tests 2 to 9 of specs/PI-BENCH.md (test 2 with the owner).
+"""Runs bench tests 2 to 14 and 16 of specs/PI-BENCH.md (2 and 16 with the
+owner at the bench).
 
-Run it on a third machine that reaches both the Pi and the laptop over SSH
-with key login and passwordless sudo on both:
+Run it on a machine that reaches both the Pi and the laptop over SSH with key
+login and passwordless sudo on both (and sudo here, for test 11's image copy):
 
-    python3 pi/bench-test.py --pi <user>@<pi host> --laptop <laptop host>
+    python3 pi/bench-test.py --pi <user>@<pi host> --laptop <laptop host> \
+        --images <second build>.img.xz <third build>.img.xz
 
 The Pi runs the bench image and is cabled to the laptop's USB-A port. Test 3
-reboots the Pi; test 9 reboots the laptop (leave it out with --tests 3-8).
+reboots the Pi; test 9 reboots the laptop (leave it out with --tests
+2-8,10-14). Tests 10 to 13 update the Pi to the two later builds given with
+--images (each with its .sha256 beside it); test 11 makes a copy of the first
+with bench-gadget.service disabled, in --work.
 
-Test 2 (--tests 2-9) runs with the owner at the bench: the freshly flashed Pi
-is cabled to the laptop with no supply on PWR IN; the script checks that the
-laptop sees nothing, asks for the supply, checks that the Pi appears, then
-waits for the first boot to finish before the other tests.
+Test 2 (--tests 2-14) runs with the owner at the bench: the freshly flashed
+Pi is cabled to the laptop with no supply on PWR IN; the script checks that
+the laptop sees nothing, asks for the supply, checks that the Pi appears, then
+waits for it on SSH. Test 16 (--tests 16) runs after the owner has re-flashed
+the card and compares the Pi's identity with the one recorded before.
 With --laptop-log, every step on the laptop is appended to that file there.
 """
 
 import argparse
 import getpass
+import glob
 import hashlib
+import json
+import os
+import pty
 import re
 import shlex
 import subprocess
@@ -59,6 +69,10 @@ class Failed(Exception):
 
 class Bench:
     def __init__(self, args):
+        self.wifi_password = None
+        self.images = args.images or []
+        self.work = os.path.abspath(args.work)
+        self.state_file = os.path.join(self.work, "state.json")
         self.pi = args.pi
         self.pi_user, _, self.pi_host = args.pi.rpartition("@")
         self.laptop = args.laptop
@@ -169,7 +183,8 @@ class Bench:
             time.sleep(1)
         first = self.usb_ids()
         appeared = time.monotonic() - t0
-        # First boot: bench-firstboot applies bench-flash.json, then the read-only root.
+        # First boot: host keys on the settings partition, /srv/bench grown; the
+        # root is read-only from the start.
         while True:
             if time.monotonic() - t0 > 900:
                 raise Failed("the Pi is not on SSH with the read-only root 900 s after the supply")
@@ -177,29 +192,11 @@ class Bench:
                 if self.on_pi("findmnt -n -o FSTYPE /", check=False).stdout.strip() == "overlay":
                     break
             time.sleep(5)
-        booted = time.monotonic() - t0
-        if self.on_pi("test -e /boot/bench-flash.json", check=False).returncode == 0:
-            raise Failed("/boot/bench-flash.json is still on the boot partition")
-        # The password goes to grep on the Pi through stdin, never on a command line.
-        password = getpass.getpass("Wi-Fi password, to check the boot partition does not hold it (hidden): ")
-        leak = None
-        if password:
-            r = subprocess.run(
-                SSH + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"],
-                input=password + "\n",
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            leak = r.stdout.split()
-        if leak:
-            raise Failed("files on the boot partition hold the Wi-Fi password: %s" % leak)
         self.result(
             2,
             True,
-            "no Pi on the laptop without the supply; %s after %.0f s with it; first boot done "
-            "(read-only root, SSH) after %.0f s; bench-flash.json gone, no boot file holds the Wi-Fi password%s"
-            % (", ".join(first), appeared, booted, "" if password else " (not checked: no password given)"),
+            "no Pi on the laptop without the supply; %s after %.0f s with it; on SSH with the read-only root after %.0f s"
+            % (", ".join(first), appeared, time.monotonic() - t0),
         )
 
     # Test 3 and 4: one Pi reboot, timed from the reboot command
@@ -229,7 +226,7 @@ class Bench:
             self.run(4, lambda: self.test_4_checks(usb_up))
 
     def test_3_checks(self, ssh_up):
-        problems = []
+        problems = self.card_checks()
         if ssh_up > 90:
             problems.append("SSH after %.0f s, over 90 s" % ssh_up)
         root = self.on_pi("findmnt -n -o FSTYPE /").stdout.strip()
@@ -243,11 +240,42 @@ class Bench:
         if self.on_pi("test -e /bench-test-marker", check=False).returncode == 0:
             problems.append("/bench-test-marker survived the reboot")
         size = self.on_pi("df -BM --output=size /srv/bench | tail -n 1").stdout.strip()
-        detail = "SSH %.0f s after the reboot command; / overlay, /media/root-ro ext4 ro, /srv/bench writable (%s), marker gone" % (
+        detail = "no boot file holds the Wi-Fi password; host keys on the settings partition; slot A current, B empty; " \
+            "settings partition ro, files 0600; SSH %.0f s after the reboot command; / overlay, /media/root-ro ext4 ro, " \
+            "/srv/bench writable (%s), marker gone" % (
             ssh_up,
             size,
         )
         self.result(3, not problems, "; ".join(problems) if problems else detail)
+
+    def card_checks(self):
+        """Test 3's checks of the card: password, host keys, slots, settings."""
+        problems = []
+        # The password goes to grep on the Pi through stdin, never on a command line.
+        password = self.wifi_password or getpass.getpass("Wi-Fi password, to check no boot file holds it (hidden): ")
+        self.wifi_password = password
+        r = subprocess.run(SSH + [self.pi, "sudo grep -rlF -f /dev/stdin /boot; true"], input=password + "\n",
+                           capture_output=True, text=True, timeout=60)
+        if r.stdout.split():
+            problems.append("boot files hold the Wi-Fi password: %s" % r.stdout.split())
+        keys = self.on_pi("sudo sh -c 'ls /etc/bench-settings/ssh/ssh_host_*_key'", check=False).stdout.split()
+        if len(keys) < 1:
+            problems.append("no SSH host keys on the settings partition")
+        status = self.update_status()
+        if status.get("current slot") != "a" or status.get("slot b") != "empty":
+            problems.append("slots: current %s, slot b %s; expected a and empty" % (status.get("current slot"), status.get("slot b")))
+        opts = self.on_pi("findmnt -n -o OPTIONS /etc/bench-settings", check=False).stdout.strip()
+        if not opts.startswith("ro"):
+            problems.append("the settings partition is mounted %r, not read-only" % opts)
+        modes = self.on_pi("sudo find /etc/bench-settings -type f ! -path '*/lost+found/*' -printf '%m %p\\n'").stdout.split("\n")
+        wrong = [m for m in modes if m.strip() and not m.startswith("600 ")]
+        if wrong:
+            problems.append("settings files not mode 0600: %s" % wrong)
+        return problems
+
+    def update_status(self):
+        out = self.on_pi("bench update status", check=False).stdout
+        return dict(l.split(": ", 1) for l in out.splitlines() if ": " in l)
 
     def test_4_checks(self, usb_up=None):
         out = self.on_laptop("sudo lsusb -v -d %s" % GADGET).stdout
@@ -504,15 +532,263 @@ class Bench:
         self.results[before:] = [("9", ok, "laptop back on SSH after %.0f s; tests 4 and 7 %s" % (back, "pass" if ok else "fail"))]
         print("test 9: %s" % ("pass" if ok else "FAIL"), flush=True)
 
+    # Tests 10 to 14: updates
+
+    def identity(self):
+        show = self.on_pi("sudo bench settings show").stdout
+        return {
+            "host key": self.on_pi("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub").stdout.split()[1],
+            "hostname": self.on_pi("hostname").stdout.strip(),
+            "user": self.on_pi("id -un").stdout.strip(),
+            "wifi": sorted(l.split(": ", 1)[1] for l in show.splitlines() if l.startswith("wifi network: ")),
+        }
+
+    def save_state(self, **kw):
+        state = self.load_state()
+        state.update(kw)
+        os.makedirs(self.work, exist_ok=True)
+        with open(self.state_file, "w") as f:
+            json.dump(state, f, indent=2)
+
+    def load_state(self):
+        try:
+            with open(self.state_file) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def drives(self):
+        return self.on_pi("sudo sh -c 'cd /srv/bench/drives && sha256sum * 2>/dev/null; bench drive status'").stdout
+
+    def scp_image(self, image):
+        subprocess.run(["scp", "-q", "-o", "BatchMode=yes", image, image + ".sha256", "%s:/srv/bench/update/" % self.pi],
+                       check=True, timeout=1800)
+        return "/srv/bench/update/" + os.path.basename(image)
+
+    def update(self, image, before_try=None, limit=600):
+        """install, an optional command on the Pi, try; then wait until the
+        update is committed or abandoned. Returns (seconds from try, status)."""
+        remote = self.scp_image(image)
+        self.on_pi("sudo bench update install %s" % shlex.quote(remote), timeout=1800)
+        if before_try:
+            self.on_pi(before_try)
+        self.on_pi("sudo bench update try", check=False, timeout=20)
+        t0 = time.monotonic()
+        while self.reachable(self.pi, timeout=3):
+            if time.monotonic() - t0 > 60:
+                raise Failed("the Pi still answers SSH 60 s after bench update try")
+            time.sleep(1)
+        while time.monotonic() - t0 < limit:
+            if self.reachable(self.pi, timeout=3):
+                status = self.update_status()
+                if status.get("pending") == "none" and status.get("tryboot") == "no":
+                    return time.monotonic() - t0, status
+            time.sleep(5)
+        raise Failed("no committed or abandoned update %d s after bench update try" % limit)
+
+    @staticmethod
+    def build_name(image):
+        return os.path.basename(image)[: -len(".img.xz")]
+
+    def need_images(self):
+        if len(self.images) != 2:
+            raise Failed("--images needs two later builds of the branch (the second and the third)")
+
+    def test_10(self):
+        self.need_images()
+        before = self.identity()
+        self.on_pi("sudo dd if=/dev/urandom of=/srv/bench/drives/bench-test-keep.img bs=1M count=16 status=none"
+                   " && sudo bench drive load bench-test-keep.img")
+        self.save_state(identity=before, drives=self.drives())
+        start = self.update_status().get("current slot")
+        secs, status = self.update(self.images[0])
+        new = bench_other(start)
+        problems = []
+        if status.get("current slot") != new or not status.get("slot %s" % new, "").startswith(self.build_name(self.images[0])):
+            problems.append("status after the update: %s" % status)
+        if "committed" not in status.get("last update", ""):
+            problems.append("last update: %s" % status.get("last update"))
+        after = self.identity()
+        if after != before:
+            problems.append("identity changed: %s -> %s" % (before, after))
+        t0 = time.monotonic()
+        while not self.gadget_present() and time.monotonic() - t0 < 60:
+            time.sleep(1)
+        if not self.gadget_present():
+            problems.append("the laptop does not see the gadget after the update")
+        self.result(10, not problems, "; ".join(problems) if problems else
+                    "slot %s current with %s; committed %.0f s after try; host key %s, host name, user and Wi-Fi unchanged; "
+                    "gadget back on the laptop" % (new, status.get("slot %s" % new), secs, after["host key"]))
+
+    def no_gadget_copy(self, image):
+        """A copy of image with bench-gadget.service disabled, made here."""
+        os.makedirs(self.work, exist_ok=True)
+        raw = os.path.join(self.work, "no-gadget.img")
+        out = os.path.join(self.work, self.build_name(image) + "-no-gadget.img.xz")
+        with open(raw, "wb") as f:
+            subprocess.run(["xz", "-dc", image], stdout=f, check=True)
+        table = json.loads(subprocess.run(["sfdisk", "-J", raw], capture_output=True, text=True, check=True).stdout)
+        parts = {int(re.search(r"(\d+)$", p["node"]).group(1)): p for p in table["partitiontable"]["partitions"]}
+        mnt = os.path.join(self.work, "mnt")
+        os.makedirs(mnt, exist_ok=True)
+        for n, edit in ((5, "rm -f %s/etc/systemd/system/sysinit.target.wants/bench-gadget.service"),
+                        (1, "sed -i 's/$/+no-gadget/' %s/a/bench-version")):
+            p = parts[n]
+            subprocess.run(["sudo", "mount", "-o", "loop,offset=%d,sizelimit=%d" % (p["start"] * 512, p["size"] * 512), raw, mnt], check=True)
+            try:
+                subprocess.run(["sudo", "sh", "-c", edit % shlex.quote(mnt)], check=True)
+            finally:
+                subprocess.run(["sudo", "umount", mnt], check=True)
+        with open(out, "wb") as f:
+            subprocess.run(["xz", "-T0", "-1", "-c", raw], stdout=f, check=True)
+        os.remove(raw)
+        digest = subprocess.run(["sha256sum", os.path.basename(out)], cwd=self.work, capture_output=True, text=True, check=True).stdout
+        with open(out + ".sha256", "w") as f:
+            f.write(digest)
+        return out
+
+    def test_11(self):
+        self.need_images()
+        start = self.update_status().get("current slot")
+        image = self.no_gadget_copy(self.images[0])
+        secs, status = self.update(image, limit=600)
+        last = status.get("last update", "")
+        problems = []
+        if status.get("current slot") != start:
+            problems.append("current slot %s, not the old slot %s" % (status.get("current slot"), start))
+        if "failed" not in last or "gadget" not in last:
+            problems.append("last update: %s" % last)
+        if secs > 240:
+            problems.append("back in the old slot after %.0f s, over 4 minutes" % secs)
+        self.result(11, not problems, "; ".join(problems) if problems else
+                    "back in slot %s %.0f s after try; %s" % (start, secs, last))
+
+    def test_12(self):
+        self.need_images()
+        start = self.update_status().get("current slot")
+        new = bench_other(start)
+        # bench update install names the slot's own root; the test then points
+        # the new slot's cmdline.txt at a partition that does not exist.
+        edit = "sudo sed -i -E 's/root=PARTUUID=([0-9a-f]{8})-0[56]/root=PARTUUID=\\1-09/' /boot/%s/cmdline.txt" % new
+        secs, status = self.update(self.images[0], before_try=edit, limit=600)
+        last = status.get("last update", "")
+        problems = []
+        if status.get("current slot") != start:
+            problems.append("current slot %s, not the old slot %s" % (status.get("current slot"), start))
+        if "failed" not in last:
+            problems.append("last update: %s" % last)
+        if secs > 240:
+            problems.append("back in the old slot after %.0f s, over 4 minutes" % secs)
+        self.result(12, not problems, "; ".join(problems) if problems else
+                    "no root for slot %s: back in slot %s %.0f s after try; %s" % (new, start, secs, last))
+
+    def ssh_key_login(self, key):
+        return subprocess.run(["ssh", "-i", key, "-o", "IdentitiesOnly=yes"] + SSH[1:] + [self.pi, "true"],
+                              capture_output=True, timeout=60).returncode == 0
+
+    def wifi_add_on_pty(self, ssid, password):
+        """bench settings wifi add over ssh -t, answering the hidden prompt."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp("ssh", ["ssh", "-tt"] + SSH[1:] + [self.pi, "sudo bench settings wifi add %s" % shlex.quote(ssid)])
+        out = b""
+        deadline = time.monotonic() + 60
+        sent = False
+        while time.monotonic() < deadline:
+            try:
+                chunk = os.read(fd, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            if not sent and b"password" in out.lower():
+                os.write(fd, (password + "\n").encode())
+                sent = True
+        _, code = os.waitpid(pid, 0)
+        return os.waitstatus_to_exitcode(code), out.decode(errors="replace")
+
+    def test_13(self):
+        self.need_images()
+        problems = []
+        key = os.path.join(self.work, "bench-test-key")
+        os.makedirs(self.work, exist_ok=True)
+        for f in (key, key + ".pub"):
+            if os.path.exists(f):
+                os.remove(f)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "bench-test", "-f", key], check=True)
+        with open(key + ".pub") as f:
+            pub = f.read().strip()
+        fp = subprocess.run(["ssh-keygen", "-lf", key + ".pub"], capture_output=True, text=True, check=True).stdout.split()[1]
+        subprocess.run(["scp", "-q", "-o", "BatchMode=yes", key + ".pub", "%s:bench-test-key.pub" % self.pi], check=True)
+        self.on_pi("sudo bench settings key add bench-test-key.pub")
+        if not self.ssh_key_login(key):
+            problems.append("the added key does not log in")
+        test_net = "bench-test-%d" % (time.time() % 100000)
+        code, out = self.wifi_add_on_pty(test_net, "bench-test-%d" % time.time())
+        if code:
+            problems.append("bench settings wifi add exit %d: %s" % (code, out.strip()))
+        if test_net not in self.on_pi("sudo wpa_cli -i wlan0 list_networks").stdout:
+            problems.append("wpa_cli list_networks does not show %s" % test_net)
+        start = self.update_status().get("current slot")
+        secs, status = self.update(self.images[1])
+        new = bench_other(start)
+        if status.get("current slot") != new or "committed" not in status.get("last update", ""):
+            problems.append("update to %s: %s" % (self.build_name(self.images[1]), status))
+        if not self.ssh_key_login(key):
+            problems.append("the added key does not log in after the update")
+        show = self.on_pi("sudo bench settings show").stdout
+        if fp not in show or ("wifi network: " + test_net) not in show:
+            problems.append("the added key or network is gone after the update")
+        in_use = re.search(r"^ssid=(.*)$", self.on_pi("sudo wpa_cli -i wlan0 status").stdout, re.M)
+        if not in_use or self.on_pi("sudo bench settings wifi remove %s" % shlex.quote(in_use.group(1)), check=False).returncode == 0:
+            problems.append("removing the network in use was not refused")
+        self.on_pi("sudo bench settings wifi remove %s" % shlex.quote(test_net))
+        self.on_pi("sudo bench settings key remove %s" % fp)
+        own = [l.split()[2] for l in self.on_pi("sudo bench settings show").stdout.splitlines() if l.startswith("ssh key: ")]
+        r = self.on_pi("sudo bench settings key remove %s" % own[0], check=False) if len(own) == 1 else None
+        if r is None or r.returncode == 0:
+            problems.append("removing the last key was not refused (keys: %s)" % own)
+        self.result(13, not problems, "; ".join(problems) if problems else
+                    "key and network %s added without a reboot and kept across the update to slot %s (%.0f s); "
+                    "removing the network in use and the last key refused; test key and network removed" % (test_net, new, secs))
+
+    def test_14(self):
+        before = self.load_state().get("drives")
+        if before is None:
+            raise Failed("no record from test 10 of the drives before the updates")
+        after = self.drives()
+        self.on_pi("sudo bench drive eject && sudo rm -f /srv/bench/drives/bench-test-keep.img")
+        self.result(14, after == before, "drives and the loaded file unchanged across tests 10 to 13" if after == before
+                    else "drives changed: %r -> %r" % (before, after))
+
+    # Test 16: after a re-flash
+
+    def test_16(self):
+        before = self.load_state().get("identity")
+        if before is None:
+            raise Failed("no identity recorded before the re-flash (run the tests up to 14 first)")
+        now = self.identity()
+        status = self.update_status()
+        ok = now == before
+        self.result(16, ok, "after the re-flash: host key %s, host name %s, user %s, Wi-Fi %s as before; slot %s current"
+                    % (now["host key"], now["hostname"], now["user"], ", ".join(now["wifi"]), status.get("current slot"))
+                    if ok else "changed by the re-flash: %s -> %s" % (before, now))
+
+
+
+def bench_other(slot):
+    return {"a": "b", "b": "a"}.get(slot, "?")
+
 
 def parse_tests(text):
     tests = set()
     for part in text.split(","):
         a, _, b = part.partition("-")
         tests.update(range(int(a), int(b or a) + 1))
-    bad = tests - set(range(2, 10))
+    bad = tests - set(range(2, 15)) - {16}
     if bad:
-        raise argparse.ArgumentTypeError("this script runs tests 2 to 9: %s" % sorted(bad))
+        raise argparse.ArgumentTypeError("this script runs tests 2 to 14 and 16: %s" % sorted(bad))
     return tests
 
 
@@ -521,7 +797,9 @@ def main():
     p.add_argument("--pi", required=True, metavar="USER@HOST", help="the Pi on Wi-Fi")
     p.add_argument("--laptop", required=True, metavar="HOST", help="the laptop the Pi is cabled to")
     p.add_argument("--laptop-log", metavar="PATH", help="append each laptop step to this file on the laptop")
-    p.add_argument("--tests", type=parse_tests, default=set(range(3, 10)), help="e.g. 2-9, 3-8 or 5,7 (default 3-9)")
+    p.add_argument("--tests", type=parse_tests, default=set(range(3, 15)), help="e.g. 2-14, 3-8 or 16 (default 3-14)")
+    p.add_argument("--images", nargs=2, metavar="IMG", help="two later builds (.img.xz with .sha256) for tests 10 to 13")
+    p.add_argument("--work", default="bench-test-work", help="directory for test state and image copies")
     args = p.parse_args()
     if "@" not in args.pi:
         p.error("--pi needs USER@HOST")
@@ -532,7 +810,7 @@ def main():
         steps.append(("2", b.test_2))
     if args.tests & {3, 4}:
         steps.append(("3/4", b.test_3_4))
-    for n in (5, 6, 7, 8, 9):
+    for n in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16):
         if n in args.tests:
             steps.append((str(n), getattr(b, "test_%d" % n)))
     for name, step in steps:
@@ -540,6 +818,11 @@ def main():
     wanted = {str(t) for t in args.tests}
     b.results = [r for r in b.results if str(r[0]) in wanted or r[0] == "3/4"]
     failed = [r for r in b.results if not r[1]]
+    if not failed and 16 not in args.tests and b.reachable(b.pi):
+        try:
+            b.save_state(identity=b.identity())
+        except Failed:
+            pass
     b.laptop_log("done: %d pass, %d fail" % (len(b.results) - len(failed), len(failed)))
     print("%d pass, %d fail" % (len(b.results) - len(failed), len(failed)))
     return 1 if failed else 0

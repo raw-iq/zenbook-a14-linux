@@ -195,12 +195,22 @@ back.
 ## Running the tests
 
 The tests run from a computer (not the laptop or the Pi) that reaches the Pi and the laptop over
-SSH, with key login and passwordless sudo on both. From a checkout of this repository, with the
-image downloaded as in Flashing:
+SSH, with key login and passwordless sudo on both. Tests 10 to 13 update the Pi to two builds
+newer than the one on the card. Start them on GitHub and download both once they have finished:
 
 ```
-python3 pi/bench-test.py --pi <user>@a14-bench.local --laptop <laptop host> \
-    --image ~/pi-bench-image/*/pi-bench-*.img.xz --tests 2-14
+gh workflow run pi-image.yml --ref pi-bench     # twice, the second after the first has finished
+runs=$(gh run list --workflow pi-image.yml --branch pi-bench --status success --limit 2 \
+    --json databaseId --jq '.[].databaseId')
+rm -rf ~/pi-bench-updates
+for r in $runs; do gh run download "$r" --dir ~/pi-bench-updates; done
+```
+
+Then, from a checkout of this repository, with the older of the two first:
+
+```
+python3 pi/bench-test.py --pi <user>@a14-bench.local --laptop <laptop host> --tests 2-14 \
+    --images $(ls ~/pi-bench-updates/*/pi-bench-*.img.xz | sort -V)
 ```
 
 Test 1 (the image build) and test 15 (this guide) run on GitHub. What the script needs from you:
