@@ -27,7 +27,7 @@ import tty
 CONFIGFS = "/sys/kernel/config/usb_gadget"
 GADGET = CONFIGFS + "/bench"
 CONFIG = GADGET + "/configs/c.1"
-FUNCTIONS = ("hid.usb0", "mass_storage.usb0", "ecm.usb0", "acm.usb0")
+FUNCTIONS = ("hid.usb0", "mass_storage.usb0", "ncm.usb0", "acm.usb0")
 LUN = GADGET + "/functions/mass_storage.usb0/lun.0"
 UDC_CLASS = "/sys/class/udc"
 HIDG = "/dev/hidg0"
@@ -288,7 +288,7 @@ def gadget_create():
     write(GADGET + "/idProduct", PRODUCT_ID)
     write(GADGET + "/bcdDevice", "0x0100")
     write(GADGET + "/bcdUSB", "0x0200")
-    # Interface association descriptors (ECM and ACM use two interfaces each)
+    # Interface association descriptors (NCM and ACM use two interfaces each)
     write(GADGET + "/bDeviceClass", "0xef")
     write(GADGET + "/bDeviceSubClass", "0x02")
     write(GADGET + "/bDeviceProtocol", "0x01")
@@ -307,9 +307,6 @@ def gadget_create():
     write(hid + "/protocol", "1")
     write(hid + "/subclass", "1")
     write(hid + "/report_length", "8")
-    # Keyboard LEDs arrive as SET_REPORT on endpoint 0; an interrupt OUT
-    # endpoint would only take one of the controller's endpoints.
-    write(hid + "/no_out_endpoint", "1")
     with open(hid + "/report_desc", "wb") as f:
         f.write(KEYBOARD_REPORT_DESC)
 
@@ -318,13 +315,10 @@ def gadget_create():
     write(LUN + "/ro", "0")
     write(LUN + "/cdrom", "0")
 
-    # CDC ECM: one Ethernet frame per USB transfer. CDC NCM's 16 KiB
-    # transfer blocks from the host stalled on the Pi's dwc2 controller
-    # (host TX watchdog, then a bus reset, every 40 to 60 s).
-    ecm = GADGET + "/functions/ecm.usb0"
-    os.mkdir(ecm)
-    write(ecm + "/host_addr", mac(serial, "a1"))
-    write(ecm + "/dev_addr", mac(serial, "a0"))
+    ncm = GADGET + "/functions/ncm.usb0"
+    os.mkdir(ncm)
+    write(ncm + "/host_addr", mac(serial, "a1"))
+    write(ncm + "/dev_addr", mac(serial, "a0"))
 
     os.mkdir(GADGET + "/functions/acm.usb0")
 
@@ -342,6 +336,10 @@ def gadget_up():
         gadget_create()
     if udc_name():
         return
+    bind_udc()
+
+
+def bind_udc():
     deadline = time.monotonic() + 15
     while True:
         udcs = sorted(os.listdir(UDC_CLASS)) if os.path.isdir(UDC_CLASS) else []
@@ -351,27 +349,30 @@ def gadget_up():
             raise BenchError("no USB device controller in %s (dtoverlay=dwc2,dr_mode=peripheral?)" % UDC_CLASS)
         time.sleep(0.2)
     write(GADGET + "/UDC", udcs[0])
+    # The serial holder must keep ttyGS0 read (see serial_hold).
+    subprocess.run(["systemctl", "start", "--no-block", "bench-serial.service"], capture_output=True)
 
 
 def gadget_down():
+    """Unbinds and removes the gadget, whatever functions it holds."""
     need_root()
     if not os.path.isdir(GADGET):
         return
+    # Removing the serial function waits until ttyGS0 is closed.
+    subprocess.run(["systemctl", "stop", "bench-serial.service"], capture_output=True)
     if udc_name():
         write(GADGET + "/UDC", "")
-    for function in FUNCTIONS:
-        link = CONFIG + "/" + function
-        if os.path.islink(link):
-            os.unlink(link)
-    for path in (CONFIG + "/strings/0x409", CONFIG):
-        if os.path.isdir(path):
-            os.rmdir(path)
-    for function in FUNCTIONS:
-        path = GADGET + "/functions/" + function
-        if os.path.isdir(path):
-            os.rmdir(path)
-    if os.path.isdir(GADGET + "/strings/0x409"):
-        os.rmdir(GADGET + "/strings/0x409")
+    for config in glob.glob(GADGET + "/configs/*"):
+        for link in os.listdir(config):
+            if os.path.islink(os.path.join(config, link)):
+                os.unlink(os.path.join(config, link))
+        for strings in glob.glob(config + "/strings/*"):
+            os.rmdir(strings)
+        os.rmdir(config)
+    for function in glob.glob(GADGET + "/functions/*"):
+        os.rmdir(function)
+    for strings in glob.glob(GADGET + "/strings/*"):
+        os.rmdir(strings)
     os.rmdir(GADGET)
 
 
@@ -528,35 +529,82 @@ def serial_send(text):
         os.close(fd)
 
 
+SERIAL_LOG = "/run/bench-serial.log"
+SERIAL_LOG_MAX = 1 << 20
+
+
+def append_bounded(path, data, limit=SERIAL_LOG_MAX):
+    """Appends data to path; past limit bytes, keeps only the newer half."""
+    with open(path, "ab") as f:
+        f.write(data)
+        size = f.tell()
+    if size > limit:
+        with open(path, "rb") as f:
+            f.seek(size - limit // 2)
+            tail = f.read()
+        tmp = path + ".new"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, path)
+
+
+def serial_hold():
+    """Run by bench-serial.service: keeps /dev/ttyGS0 open and read, so the
+    serial function's OUT endpoint always has requests queued. Without a
+    reader, bytes the host writes (ModemManager probes a new ttyACM with AT
+    commands) stall in the dwc2 controller's shared receive FIFO and hold up
+    every OUT endpoint, the network's included. What arrives goes to
+    SERIAL_LOG for bench serial read."""
+    need_root()
+    while True:
+        try:
+            fd = os.open(TTYGS, os.O_RDWR | os.O_NOCTTY)
+        except OSError:
+            time.sleep(1)  # no gadget yet, or it is being re-created
+            continue
+        try:
+            tty.setraw(fd)
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                append_bounded(SERIAL_LOG, chunk)
+        finally:
+            # A hang-up (host reset, gadget re-created) ends the reads: open
+            # the port again, so the new one has a reader too.
+            os.close(fd)
+        time.sleep(0.5)
+
+
 def serial_read(timeout):
+    """Prints the lines that arrive within timeout seconds, from the log
+    bench-serial.service keeps."""
     need_root()
     need_gadget()
-    fd = serial_open(os.O_RDONLY)
+    if not os.path.exists(SERIAL_LOG):
+        open(SERIAL_LOG, "ab").close()
+    with open(SERIAL_LOG, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
     buf = b""
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            readable, _, _ = select.select([fd], [], [], remaining)
-            if not readable:
-                continue
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            except OSError as e:
-                if e.errno == errno.EIO:  # host side closed; keep waiting
-                    time.sleep(0.1)
-                    continue
-                raise
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        size = os.path.getsize(SERIAL_LOG)
+        if size < pos:  # the holder trimmed the log: continue from its new end
+            pos = size
+        if size > pos:
+            with open(SERIAL_LOG, "rb") as f:
+                f.seek(pos)
+                chunk = f.read()
+            pos += len(chunk)
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 print(line.rstrip(b"\r").decode(errors="replace"), flush=True)
-    finally:
-        os.close(fd)
+        time.sleep(0.1)
     if buf:
         print(buf.rstrip(b"\r").decode(errors="replace"), flush=True)
 
@@ -882,6 +930,21 @@ def health_decision(checks):
     return True, "all checks passed"
 
 
+def ipv4_address(ifname):
+    """The interface's IPv4 address (SIOCGIFADDR), or None. The image has no
+    ip command."""
+    import fcntl
+    import socket
+    import struct
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            res = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", ifname.encode()[:15]))
+        except OSError:
+            return None
+    return socket.inet_ntoa(res[20:24])
+
+
 def sshd_listening():
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -896,11 +959,10 @@ def sshd_listening():
 
 
 def health_checks():
-    wifi = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", "wlan0"], capture_output=True, text=True).stdout
     st = subprocess.run([sys.executable, os.path.abspath(__file__), "status"], capture_output=True, text=True)
     return [
         ("gadget", bool(udc_name()), "not bound to a USB controller"),
-        ("wifi", " inet " in wifi, "no IPv4 address on wlan0"),
+        ("wifi", ipv4_address("wlan0") is not None, "no IPv4 address on wlan0"),
         ("sshd", sshd_listening(), "nothing listening on port 22"),
         ("bench status", st.returncode == 0, "exit %d: %s" % (st.returncode, st.stderr.strip())),
     ]
@@ -1230,6 +1292,7 @@ def main(argv=None):
     send.add_argument("text", nargs="+")
     rd = ssub.add_parser("read", help="print lines until the timeout")
     rd.add_argument("--timeout", type=float, default=5.0, metavar="S", help="seconds (default 5)")
+    ssub.add_parser("hold", help="keep /dev/ttyGS0 open and log it (bench-serial.service)")
 
     sub.add_parser("status", help="gadget, host, drive, lease, power and space")
 
@@ -1273,6 +1336,8 @@ def main(argv=None):
     elif args.cmd == "serial":
         if args.action == "send":
             serial_send(" ".join(args.text))
+        elif args.action == "hold":
+            serial_hold()
         else:
             serial_read(args.timeout)
     elif args.cmd == "settings":

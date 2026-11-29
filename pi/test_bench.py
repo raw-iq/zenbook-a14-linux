@@ -237,5 +237,21 @@ class SettingsTests(unittest.TestCase):
             bench.parse_public_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")
 
 
+class SerialLog(unittest.TestCase):
+    def test_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "serial.log")
+            bench.append_bounded(log, b"first line\n", limit=1000)
+            bench.append_bounded(log, b"x" * 300 + b"\n", limit=1000)
+            self.assertEqual(os.path.getsize(log), 11 + 301)
+            bench.append_bounded(log, b"y" * 800 + b"\nlast\n", limit=1000)
+            with open(log, "rb") as f:
+                data = f.read()
+            self.assertEqual(len(data), 500)
+            self.assertTrue(data.endswith(b"y\nlast\n"))
+            self.assertNotIn(b"first line", data)
+            self.assertEqual([f for f in os.listdir(d)], ["serial.log"])
+
+
 if __name__ == "__main__":
     unittest.main()

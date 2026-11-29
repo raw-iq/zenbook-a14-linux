@@ -1,0 +1,11 @@
+[Unit]
+Description=A14 bench serial line: keep /dev/ttyGS0 open and log what arrives
+After=bench-gadget.service
+
+[Service]
+ExecStart=/usr/local/bin/bench serial hold
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

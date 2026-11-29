@@ -27,6 +27,7 @@ KEY_HEADER = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 WIFI_KEY = re.compile(r"^\s*(psk|wpa-psk|sae_password|password|Passphrase|PreSharedKey)\s*=", re.M)
 ENABLED_UNITS = (
     "sysinit.target.wants/bench-gadget.service",
+    "multi-user.target.wants/bench-serial.service",
     "multi-user.target.wants/bench-firstboot.service",
     "multi-user.target.wants/bench-settings.service",
     "multi-user.target.wants/bench-update-check.service",

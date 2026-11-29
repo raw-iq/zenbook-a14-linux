@@ -17,6 +17,6 @@ mkdir -p "$root/etc/bench-settings" "$root/srv/bench"
 # a key generator in the overlay.
 chroot "$root" systemctl mask ssh-hostkeys-generate.service
 
-chroot "$root" systemctl enable bench-gadget.service bench-firstboot.service \
+chroot "$root" systemctl enable bench-gadget.service bench-serial.service bench-firstboot.service \
    bench-settings.service bench-update-check.service wpa_supplicant@wlan0.service
 chroot "$root" systemctl disable wpa_supplicant.service
