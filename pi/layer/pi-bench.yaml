@@ -29,6 +29,8 @@ mmdebstrap:
     - avahi-daemon
     # bench net share: forwarding and masquerading from usb0 out through wlan0
     - nftables
+    # the setup test install checks the git bundles of its laptop backup here
+    - git
     # vcgencmd, for the undervoltage and throttling flags
     - raspi-utils-core
     # growing /srv/bench on the first boot, checking /boot
