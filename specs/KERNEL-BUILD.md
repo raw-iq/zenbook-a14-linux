@@ -66,7 +66,11 @@ itself.
   7. On `main` only: publish a GitHub Release whose tag and title are the release name, with the
      `linux-image` package, the A14 device tree (`glymur-asus-zenbook-a14-ux3407na.dtb`) and a
      `SHA256SUMS` file as assets, so a laptop can download the kernel without a GitHub token
-     (the setup script in [SETUP.md](SETUP.md) does). Other branches publish no release.
+     (the setup script in [SETUP.md](SETUP.md) does). Other branches publish no release. The
+     release notes give the tree hash of `kernel/` (`git rev-parse HEAD:kernel`); a run whose
+     `kernel/` tree hash equals the newest release's publishes no release and says so in its
+     summary, so a change to the workflow alone or a manual start with nothing changed adds no
+     duplicate kernel.
 - **Release name:** `<kernelversion>-a14-<branch>-<run number>`, for example
   `7.4.0-rc4-a14-main-3` or `7.4.0-rc4-a14-suspend-s1-4`. `<branch>` is the branch name lowercased,
   with every character outside `a-z0-9.` replaced by `-` and cut to 24 characters, so it is valid
