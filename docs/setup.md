@@ -69,7 +69,9 @@ sudo python3 setup/a14-setup.py install
 ```
 
 It asks for your Wi-Fi country (two letters, such as `DE` or `US`) unless you give
-`--wifi-country CC`. With no network, add the three files:
+`--wifi-country CC`; a later run keeps the country of the first. Run over SSH without a terminal
+(no `ssh -t`), it cannot ask, so give `--wifi-country` there. With no network, add the three
+files:
 
 ```
 sudo python3 setup/a14-setup.py install --wifi-country DE --kernel linux-image-...deb \
