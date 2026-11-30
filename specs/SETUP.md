@@ -48,12 +48,11 @@ firmware script.
    kernel workflow (see Kernel releases), or take `--kernel`; check its SHA-256 against the
    release's; install it with `dpkg -i`. Copy the release's A14 device tree to
    `/boot/dtb-<release>`.
-3. **Boot entry:** Ubuntu's `10_linux` lists the A14 kernel and adds its `devicetree` line
-   from `/boot/dtb-<release>`; the A14 kernel needs no parameters beyond the Concept's own. Install
-   `/etc/default/grub.d/90-a14.cfg` (from `setup/grub/`), which sets `GRUB_TOP_LEVEL` to the newest
-   installed A14 kernel (release name ending in `-a14` or containing `-a14-`) that has its initrd
-   and device tree, so it is the default entry even after a newer Concept kernel is installed. The
-   Concept kernel stays in "Advanced options for Ubuntu".
+3. **Boot entry:** nothing to install. Ubuntu's `10_linux` lists the A14 kernel and adds its
+   `devicetree` line from `/boot/dtb-<release>`; the A14 kernel needs no parameters beyond the
+   Concept's own. `10_linux` makes the highest kernel version the default, and the A14 kernel
+   (7.4 or later) sorts above the Concept 26.10 kernel (7.3). The Concept kernel stays in
+   "Advanced options for Ubuntu".
 4. **Firmware:** `a14-firmware.py install` (with `--package` if given).
 5. **Sound:** build the A14 topology `GLYMUR-ASUS-Zenbook-A14-UX3407NA-tplg.bin` from
    [linux-msm/audioreach-topology](https://github.com/linux-msm/audioreach-topology) at a commit
@@ -212,8 +211,7 @@ Tests run in their numbered order. All of them are unattended: none needs the ow
 
 1. Unit tests in the workflow (`setup/test_a14_setup.py`, made-up data, no
    firmware, no network beyond a local test server): the checks refuse a wrong model, BIOS and
-   distribution; the GRUB setting picks the newest A14 kernel that has its initrd and device
-   tree, against made-up `/boot` contents; the manifest records and `uninstall` restores the previous state; a second
+   distribution; the manifest records and `uninstall` restores the previous state; a second
    `install` changes nothing.
 2. On the lab A14 (already set up by hand): `install --dry-run` reports every step
    as in place or names the difference; nothing is written.
