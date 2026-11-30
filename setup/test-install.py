@@ -700,10 +700,14 @@ def step2_boot_image(settings, image):
 
 
 def typed_commands():
+    """Typed on the live session's text console. The image's sshd_config is locally modified,
+    so the package keeps it without asking; the result goes back over the bench's serial line."""
     key = PI_KEY.with_suffix(".pub").read_text().strip()
-    return ("sudo apt-get update && sudo apt-get install -y openssh-server && "
-            f"mkdir -p ~/.ssh && echo '{key}' >> ~/.ssh/authorized_keys && "
-            "sudo systemctl start ssh")
+    apt = "sudo DEBIAN_FRONTEND=noninteractive apt-get"
+    return (f"{apt} update && {apt} install -y -o Dpkg::Options::=--force-confold "
+            f"openssh-server && mkdir -p ~/.ssh && echo '{key}' >> ~/.ssh/authorized_keys && "
+            "sudo systemctl start ssh; echo a14-test-install ssh $(systemctl is-active ssh) | "
+            "sudo tee /dev/ttyACM0")
 
 
 def step3_live_ssh(via):
@@ -715,10 +719,15 @@ def step3_live_ssh(via):
                  "SSH in the live session (started by the image's early commands)")
         say("3 SSH answers in the live session")
         return
-    time.sleep(60)  # the desktop and the installer window come up after the network
+    time.sleep(60)  # the desktop comes up after the network
     for attempt in range(1, TYPE_ATTEMPTS + 1):
-        bench("key", "ctrl+alt+t")
+        # A text console: keys typed into the desktop can land in the installer's window. The
+        # live user has no password.
+        bench("key", "ctrl+alt+f3")
         time.sleep(5)
+        bench("type", LIVE_USER)
+        bench("key", "enter")
+        time.sleep(10)
         bench("type", typed_commands())
         bench("key", "enter")
         try:
@@ -779,6 +788,17 @@ def call(method, path, body=None, **query):
 data = json.load(sys.stdin)
 auto, deleted = data["autoinstall"], set(data.get("deleted", []))
 print("installer state:", call("GET", "/meta/status")["state"], flush=True)
+
+call("POST", "/locale", auto["locale"])
+if auto.get("keyboard"):
+    call("POST", "/keyboard", {k: auto["keyboard"].get(k) or "" for k in ("layout", "variant")}
+         | {"toggle": auto["keyboard"].get("toggle")})
+if auto.get("timezone"):
+    call("POST", "/timezone", tz=auto["timezone"])
+# The source comes before the storage view: the installer examines the disks for it only once
+# a source is chosen, and a waiting storage request never returns before that.
+call("POST", "/source", source_id=auto["source"]["id"],
+     search_drivers=bool(auto["source"].get("search_drivers")))
 # The installer probes the disks again on udev events: wait until its view lacks the deleted
 # partitions.
 for attempt in range(60):
@@ -791,15 +811,6 @@ for attempt in range(60):
 else:
     sys.exit("the installer still sees partitions %s" % sorted(numbers & deleted))
 print("installer probe: deleted partitions gone", flush=True)
-call("POST", "/locale", auto["locale"])
-if auto.get("keyboard"):
-    call("POST", "/keyboard", {k: auto["keyboard"].get(k) or "" for k in ("layout", "variant")}
-         | {"toggle": auto["keyboard"].get("toggle")})
-if auto.get("timezone"):
-    call("POST", "/timezone", tz=auto["timezone"])
-call("POST", "/source", source_id=auto["source"]["id"],
-     search_drivers=bool(auto["source"].get("search_drivers")))
-call("GET", "/storage", wait=True)
 call("POST", "/storage", auto["storage"]["config"])
 i = auto["identity"]
 call("POST", "/identity", {"realname": i["realname"], "username": i["username"],
@@ -841,6 +852,7 @@ def step5_install(settings, via):
     if via == "image":
         ssh(LIVE_USER, "sudo touch /run/a14-test-install-go")
         say("5 the image's installer goes on with the configuration on the image")
+        leave_live_session(INSTALL_WAIT)
         return
     ssh(LIVE_USER, "cat > /tmp/a14-installer-client.py", INSTALLER_CLIENT.encode())
     result = ssh(LIVE_USER, "sudo python3 /tmp/a14-installer-client.py", data, check=False,
@@ -857,6 +869,18 @@ def step5_install(settings, via):
         ssh(LIVE_USER, "sudo sh -c " + shlex.quote(command))
     say(f"5 installed; {len(config['autoinstall']['late-commands'])} late commands run")
     ssh(LIVE_USER, "sudo systemctl reboot", check=False, timeout=30)
+    leave_live_session()
+
+
+def leave_live_session(seconds=300):
+    """A live session stops its reboot at "Please remove the installation medium, then press
+    ENTER": once the laptop is off the network, eject the bench drive and press Enter."""
+    wait_for(lambda: not pings(), seconds, "the live session shutting down")
+    time.sleep(20)
+    bench("drive", "eject")
+    bench("key", "enter")
+    say("5 the live session asked for the installation medium to be removed: bench drive "
+        "ejected, Enter pressed")
 
 
 def image_config(settings):
