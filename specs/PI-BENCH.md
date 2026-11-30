@@ -56,6 +56,7 @@ not appear with the supply, a data wire is cut.
   on the USB link, `wpa_supplicant@wlan0` on Wi-Fi, and `avahi-daemon` for mDNS on Wi-Fi so the
   Pi answers `<host name>.local`; systemd-resolved's own mDNS is off, because it took its own
   echoed announcement for a name conflict and renamed the Pi. `nftables` for network sharing.
+  `git`, so the setup test install can check the git bundles of its laptop backup on the Pi.
   Nothing else from Raspberry Pi OS Desktop.
 - **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect. The
   DHCP client identifies itself by its MAC address (`ClientIdentifier=mac`): the read-only root
