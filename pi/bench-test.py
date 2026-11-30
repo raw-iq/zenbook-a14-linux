@@ -616,13 +616,22 @@ class Bench:
             if time.monotonic() - t0 > 60:
                 raise Failed("the Pi still answers SSH 60 s after bench update try")
             time.sleep(1)
+        down = time.monotonic() - t0
+        seen = None
         while time.monotonic() - t0 < limit:
             if self.reachable(self.pi, timeout=3):
+                if seen is None:
+                    seen = time.monotonic() - t0
+                    print("  update: Pi down %.0f s after try, on SSH again at %.0f s" % (down, seen), flush=True)
                 # Committed: the Pi stays in the boot it tried (tryboot stays
                 # yes); abandoned: it is back in the old slot. Either way
                 # nothing is pending any more.
                 status = self.update_status()
-                if status.get("pending") == "none":
+                # The state is on /srv/bench, and the check runs after SSH is
+                # up: settled once this boot's check has exited.
+                done = self.on_pi("findmnt -n /srv/bench > /dev/null && systemctl show -P "
+                                  "ExecMainExitTimestampMonotonic bench-update-check.service", check=False).stdout.strip()
+                if status.get("pending") == "none" and done not in ("", "0"):
                     return time.monotonic() - t0, status
             time.sleep(5)
         raise Failed("no committed or abandoned update %d s after bench update try" % limit)
@@ -679,7 +688,13 @@ class Bench:
             try:
                 subprocess.run(["sudo", "sh", "-c", edit % shlex.quote(mnt)], check=True)
             finally:
-                subprocess.run(["sudo", "umount", mnt], check=True)
+                # A desktop may probe a new mount for a moment.
+                for _ in range(10):
+                    if subprocess.run(["sudo", "umount", mnt], capture_output=True).returncode == 0:
+                        break
+                    time.sleep(1)
+                else:
+                    raise Failed("cannot unmount %s" % mnt)
         with open(out, "wb") as f:
             subprocess.run(["xz", "-T0", "-1", "-c", raw], stdout=f, check=True)
         os.remove(raw)

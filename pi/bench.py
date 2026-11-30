@@ -1209,6 +1209,12 @@ def update_status():
         path = os.path.join(BOOT, slot, "bench-version")
         version = open(path).read().strip() if os.path.exists(path) else "empty"
         print("slot %s: %s%s" % (slot, version, " (current)" if slot == cur else ""))
+    if not os.path.ismount(BENCH_DIR):
+        # The update state lives on /srv/bench; early in a boot it may not be
+        # mounted yet.
+        print("pending: unknown (%s not mounted)" % BENCH_DIR)
+        print("last update: unknown (%s not mounted)" % BENCH_DIR)
+        return
     if os.path.exists(PENDING):
         with open(PENDING) as f:
             p = json.load(f)
