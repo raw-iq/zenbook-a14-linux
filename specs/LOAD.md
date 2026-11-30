@@ -19,14 +19,16 @@ the same way (#10). Setup installs no cap.
 
 ## Interface
 
-`load/load-test.py`, Python 3 standard library only, runs on the Pi bench and reaches the laptop
-over SSH at `10.42.0.2` (the bench's USB network). The laptop needs `stress-ng` and, for the GPU
-phase, `vkmark` (Vulkan) or `glmark2-es2-drm`; the script installs missing packages through the
-bench's network sharing and says so.
+`load/load-test.py`, Python 3 standard library only, runs on the Pi bench as root and reaches the
+laptop over SSH at `10.42.0.2` (the bench's USB network) as the bench user, with the Pi's own SSH
+key (`/srv/bench/test-install/id_ed25519`, made by the test install and already in the laptop's
+`authorized_keys`). The laptop needs `stress-ng` and, for the GPU phase, `vkmark`; the script
+installs missing packages with network sharing on (it turns sharing on for the install if it was
+off, and off again afterwards) and records the install in `events.log`.
 
 | Command | Action |
 |---|---|
-| `load-test.py run [--phase P] [--minutes N]` | Run the phases (all by default) and write the run directory |
+| `load-test.py run [--phase P] [--minutes N] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered) |
 | `load-test.py report DIR` | Print the summary of a run directory again |
 
 Each run writes `/srv/bench/load/<UTC time>/` on the Pi: `samples.csv`, `kernel.log`,
@@ -50,8 +52,10 @@ Each phase runs for `--minutes` (default 30), then 2 minutes idle.
 1. **CPU sustained:** `stress-ng --cpu 0 --cpu-method matrixprod` on all 18 cores.
 2. **CPU bursts:** full load on all cores for 2 s, idle for 2 s, repeated. Transient current spikes
    are the community image's suspected trigger, and a burst pattern makes the most of them.
-3. **GPU:** the GPU benchmark in a loop, alone. If the GPU does not render on this kernel, the
-   phase is skipped and the summary says so.
+3. **GPU:** `vkmark --winsys headless --run-forever` on the Adreno, alone, as root (the SSH user
+   has no seat, so only root opens the render node). The device is the first one `vkmark -L` lists
+   that is not llvmpipe; if there is none, the GPU does not render on this kernel, the phase is
+   skipped and the summary says so.
 4. **CPU and GPU together:** phases 1 and 3 at once.
 
 ## Tests
@@ -70,8 +74,3 @@ Tests run in their numbered order.
 
 USB-C plug events (#10) are left to their own issue; if the load test resets the laptop, the two
 probably share a cause and #10 gets a note.
-
-## Open questions
-
-- Whether the GPU renders on this kernel, and which benchmark runs (`vkmark` or
-  `glmark2-es2-drm`), is found in the first run.
