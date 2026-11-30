@@ -44,6 +44,15 @@ Each run writes `/srv/bench/load/<UTC time>/` on the Pi: `samples.csv`, `kernel.
 - **A reset** is when both streams stop and the laptop answers SSH again with a new boot ID. The
   run records the time of the last sample, the boot ID before and after, and waits for SSH (up to
   5 minutes; the watchdog reboots a hang within 3) before the next phase.
+- **PMIC reasons:** at the start of the run and after every reset, the run reads the power
+  management chip's power-on, power-off, warm reset and fault reason registers over SPMI
+  (`/sys/kernel/debug/spmi-*`, read only, as root) and writes them to `events.log`, raw and
+  decoded (for example "undervoltage", "overtemperature", "watchdog", "power key"). The PMIC
+  records why it last powered the board off or reset it, so this separates a power fault from a
+  thermal one. The register addresses come from the PMIC's Linux driver and device tree
+  (`qcom-pon` and the A14 device tree's PMIC nodes) and are named in `load/load-test.py` with
+  their source. `load-test.py pmic` prints the same reading on its own, for use after a reset
+  outside a run (such as one the owner ends with the power button).
 
 ## Phases
 
@@ -63,10 +72,12 @@ Each phase runs for `--minutes` (default 30), then 2 minutes idle.
 Tests run in their numbered order.
 
 1. **Unattended.** Unit tests (`load/test_load_test.py`, made-up data, no SSH): parsing samples,
-   detecting a reset from a stream that stops and a new boot ID, and the summary.
+   detecting a reset from a stream that stops and a new boot ID, decoding PMIC reason bytes,
+   and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
-   highest power, and any reset with its last 10 samples and last 50 kernel log lines.
+   highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
+   reasons read after it.
 3. **Owner.** On battery (charger unplugged, battery above 60 %): the same run. The Pi cannot
    disconnect the charger, so the owner unplugs it before the run and plugs it back afterwards.
 
