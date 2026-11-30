@@ -297,6 +297,7 @@ class Context:
         self.manifest = read_manifest() or empty_manifest()
         self.changed = False
         self.release = None
+        self.country = None
         self.fw = None
         self.fw_entry = None
 
@@ -446,10 +447,16 @@ def step_checks(ctx):
             reasons.append(f"{args.topology_source} has SHA-256 {digest}, not the "
                            f"audioreach-topology {TOPOLOGY_COMMIT[:12]} source archive "
                            f"({TOPOLOGY_SHA256})")
+    if not reasons:
+        # Asked only once everything else has passed, so a refused run asks nothing.
+        try:
+            ctx.country = wifi_country(ctx)
+        except Failure as error:
+            reasons.append(str(error))
     if reasons:
         raise Failure("; ".join(reasons))
     say(f"1 checks: {MODEL}, arm64, Ubuntu {DISTRIBUTION[1]}, BIOS {bios_text} (at least "
-        f"{ctx.fw_entry['min_bios']})")
+        f"{ctx.fw_entry['min_bios']}), Wi-Fi country {ctx.country}")
 
 
 def read_text(path):
@@ -627,6 +634,8 @@ def regdom_text(country):
 
 
 def wifi_country(ctx):
+    """The Wi-Fi country: --wifi-country, else the one an earlier run set, else asked on a
+    terminal. Settled in step 1, before anything is written."""
     country = ctx.args.wifi_country
     if not country:
         found = re.search(r"ieee80211_regdom=([A-Z]{2})", read_text(host(REGDOM_TARGET)))
@@ -635,7 +644,7 @@ def wifi_country(ctx):
     if not country and sys.stdin.isatty():
         country = input("Wi-Fi country, two letters (for example DE, NO, US): ").strip()
     if not country:
-        raise Failure("no Wi-Fi country: give --wifi-country CC")
+        raise Failure("no Wi-Fi country and no terminal to ask on: give --wifi-country CC")
     country = country.upper()
     if not re.fullmatch(r"[A-Z]{2}", country):
         raise Failure(f"Wi-Fi country {country!r} is not two letters")
@@ -643,7 +652,7 @@ def wifi_country(ctx):
 
 
 def step_wifi(ctx):
-    country = wifi_country(ctx)
+    country = ctx.country
     notes = [put_file(ctx, 6, REGDOM_TARGET, regdom_text(country), 0o644)]
     step_line(6, notes, f"Wi-Fi country {country}")
 

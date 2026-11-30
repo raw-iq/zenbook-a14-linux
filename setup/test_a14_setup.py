@@ -406,6 +406,28 @@ class CheckTests(Case):
         with mock.patch.object(setup, "machine", lambda: "x86_64"):
             self.refused("this is x86_64, not arm64")
 
+    def test_no_wifi_country_and_no_terminal_is_refused_before_anything_is_written(self):
+        before = snapshot(self.root)
+        with mock.patch("sys.stdin.isatty", lambda: False):
+            code, out = self.setup_cmd("install", "--kernel", str(self.deb), "--topology-source",
+                                       str(self.topology), "--cache", str(self.cache))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.strip().splitlines(),
+                         ["error: no Wi-Fi country and no terminal to ask on: give "
+                          "--wifi-country CC"])
+        self.assertEqual(snapshot(self.root), before)
+        self.assertNotIn("dpkg", self.log.read_text())
+
+    def test_wifi_country_is_asked_on_a_terminal_in_step_1(self):
+        with mock.patch("sys.stdin.isatty", lambda: True), \
+                mock.patch("builtins.input", lambda prompt: "de"):
+            code, out = self.setup_cmd("install", "--kernel", str(self.deb), "--topology-source",
+                                       str(self.topology), "--cache", str(self.cache))
+        self.assertEqual(code, 0, out)
+        self.assertIn("Wi-Fi country DE", out.splitlines()[0])
+        self.assertEqual((self.root / "etc/modprobe.d/a14-regdom.conf").read_text()
+                         .splitlines()[-1], "options cfg80211 ieee80211_regdom=DE")
+
     def test_firmware_package_not_in_the_table_is_refused(self):
         package = write(self.tmp / "other.exe", b"not a tested package")
         code, out = self.install("--firmware-package", str(package))
@@ -483,10 +505,14 @@ class InstallTests(Case):
         self.assertIn(f"kernel releases installed: {RELEASE}; running {CONCEPT}", out)
         self.assertEqual(out.count(": in place"), 5)
 
-        # A second install changes nothing and says so per step.
+        # A second install changes nothing and says so per step; without --wifi-country and
+        # with no terminal it keeps the country of the first run.
         after_first = snapshot(r)
         commands = self.log.read_text()
-        code, out = self.install()
+        with mock.patch("sys.stdin.isatty", lambda: False):
+            code, out = self.setup_cmd("install", "--kernel", str(self.deb), "--topology-source",
+                                       str(self.topology), "--cache", str(self.cache))
+        self.assertIn("6 Wi-Fi: in place (Wi-Fi country NO)", out)
         self.assertEqual(code, 0, out)
         for n in range(2, 8):
             self.assertIn(f"{n} {setup.STEPS[n]}: in place", out)
