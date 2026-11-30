@@ -4,13 +4,11 @@ This guide gets you Ubuntu on the ASUS Zenbook A14 (UX3407NA) with the display, 
 cameras, Wi-Fi, Bluetooth and USB-C working. You install Ubuntu Concept 26.10 Snapdragon Edition
 as it comes, then run one command from this repository: `setup/a14-setup.py install`. It adds the
 A14 kernel built by this repository, its device tree and boot entry, the firmware, the sound
-topology and mixer settings, a CPU clock cap and a battery charge limit. The Concept kernel stays
-in the boot menu as a fallback, and the script never touches Windows, the disk layout or disk
-encryption.
+topology and mixer settings and the Wi-Fi country. The Concept kernel stays in the boot menu as a
+fallback, and the script never touches Windows, the disk layout or disk encryption.
 
 Without the script the Concept image boots, but the display, USB-C, the cameras, the headset,
-sound and the Wi-Fi and Bluetooth board data are missing or wrong, and the laptop can reset under
-full load.
+sound and the Wi-Fi and Bluetooth board data are missing or wrong.
 
 ## Installing the Concept image
 
@@ -84,21 +82,22 @@ It prints one line per step:
    firmware; anything else is refused with the reason,
 2. **kernel:** the A14 kernel package of the newest release, checked against the release's
    `SHA256SUMS`, installed with `dpkg`, and its device tree in `/boot/dtb-<release>`,
-3. **boot entry:** the GRUB script `/etc/grub.d/09_a14-kernel` and `/etc/default/grub.d/90-a14.cfg`,
-   which list the A14 kernels at the top of the menu, newest first, make the newest the default
-   and keep the Concept kernel as the "Ubuntu" entry below them, with the menu shown for 3 s,
+3. **boot entry:** `/etc/default/grub.d/90-a14.cfg`, which makes the top "Ubuntu" entry, the
+   default, boot the newest A14 kernel; Ubuntu's own GRUB script adds its device tree. The
+   Concept kernel stays under "Advanced options for Ubuntu",
 4. **firmware:** `firmware/a14-firmware.py install` (see [firmware.md](firmware.md)),
 5. **sound:** the A14 topology built from audioreach-topology, and the A14 UCM files beside
    alsa-ucm-conf's,
-6. **CPU cap:** 2.2 GHz with the schedutil governor, set by a systemd unit and, earlier in the
-   boot, by a dracut hook,
-7. **battery and Wi-Fi:** charging stops at 80 % and resumes at 75 %; the Wi-Fi country,
-8. **initramfs and GRUB:** the new kernel's initramfs (checked to hold the DSP firmware and the CPU
-   cap hook) and `update-grub`, checked for the new entry and the Concept entry,
-9. **manifest:** `/var/lib/a14-setup/manifest.json`, the list of everything it installed.
+6. **Wi-Fi:** the Wi-Fi country,
+7. **initramfs and GRUB:** the new kernel's initramfs (checked to hold the DSP firmware) and
+   `update-grub`, checked for the new entry and the Concept entry,
+8. **manifest:** `/var/lib/a14-setup/manifest.json`, the list of everything it installed.
 
 It ends with `done: reboot to start <release>`. Reboot; GRUB boots the A14 kernel, and the Concept
-kernel is a few key presses away in the menu.
+kernel is under "Advanced options for Ubuntu" in the menu.
+
+To keep the battery from charging to 100 %, turn on "Preserve Battery Health" in Settings, Power;
+the script leaves that choice to you.
 
 Running `install` again changes nothing that is in place and says so per step. To see what it
 would do without writing anything outside its cache, run `install --dry-run`.
@@ -117,6 +116,7 @@ sudo python3 setup/a14-setup.py uninstall
 ```
 
 removes what the script installed (from its manifest), puts back any file it replaced, removes the
-firmware with `a14-firmware.py uninstall`, makes the Concept kernel the default entry again and
-rebuilds GRUB. Kernel packages it installed are removed too, except the one that is running: that
-one stays until you have rebooted into the Concept kernel and run `uninstall` once more.
+firmware with `a14-firmware.py uninstall`, removes the kernel packages it installed and rebuilds
+GRUB, which makes the Concept kernel the default entry again. Run it on the Concept kernel: it
+refuses while an A14 kernel is running. To boot the Concept kernel once, pick it under "Advanced
+options for Ubuntu" in the menu, or run `sudo grub-reboot` with its entry and reboot.

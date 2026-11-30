@@ -3,9 +3,9 @@
 
 Run once after a normal install of the Concept image. It installs the A14 kernel built by this
 repository's kernel workflow with its device tree and boot entry, the firmware (through
-firmware/a14-firmware.py), the sound topology and UCM files, the CPU cap, the battery charge limit
-and the Wi-Fi regulatory domain, then rebuilds the initramfs and GRUB. The Concept kernel stays as
-a fallback entry; Windows, the disk layout and disk encryption are never touched.
+firmware/a14-firmware.py), the sound topology and UCM files and the Wi-Fi regulatory domain,
+then rebuilds the initramfs and GRUB. The Concept kernel stays in GRUB's advanced options as a
+fallback; Windows, the disk layout and disk encryption are never touched.
 
 Commands: install [--dry-run], status, uninstall. Run with --help for the options.
 """
@@ -53,38 +53,20 @@ UCM = "/usr/share/alsa/ucm2"
 UCM_CARD = "GLYMUR-ASUS-Zenbook-A14-UX3407NA.conf"
 UCM_LONG_NAME = "ASUSTeKCOMPUTERINC.-ZenbookA14UX3407NA-1.0-UX3407NA"
 
-# What the initramfs of the A14 kernel must hold besides the DSP firmware.
-CPU_CAP_HOOK = "a14-cpu-cap-early"
-
-STEPS = {1: "checks", 2: "kernel", 3: "boot entry", 4: "firmware", 5: "sound", 6: "CPU cap",
-         7: "battery and Wi-Fi", 8: "initramfs and GRUB", 9: "manifest"}
+STEPS = {1: "checks", 2: "kernel", 3: "boot entry", 4: "firmware", 5: "sound", 6: "Wi-Fi",
+         7: "initramfs and GRUB", 8: "manifest"}
 
 # Files from setup/ per step: (source under setup/, target, mode).
 FILES = {
-    3: [("grub/09_a14-kernel", "/etc/grub.d/09_a14-kernel", 0o755),
-        ("grub/90-a14.cfg", "/etc/default/grub.d/90-a14.cfg", 0o644)],
+    3: [("grub/90-a14.cfg", "/etc/default/grub.d/90-a14.cfg", 0o644)],
     5: [(f"ucm/{UCM_CARD}", f"{UCM}/Qualcomm/glymur/{UCM_CARD}", 0o644),
         ("ucm/A14-UX3407NA-HiFi.conf", f"{UCM}/Qualcomm/glymur/A14-UX3407NA-HiFi.conf", 0o644)],
-    6: [("cpu-cap/a14-cpu-cap", "/usr/local/sbin/a14-cpu-cap", 0o755),
-        ("cpu-cap/a14-cpu-cap.service", "/etc/systemd/system/a14-cpu-cap.service", 0o644),
-        ("cpu-cap/dracut/module-setup.sh",
-         "/usr/lib/dracut/modules.d/90a14-cpu-cap/module-setup.sh", 0o755),
-        ("cpu-cap/dracut/a14-cpu-cap-early.sh",
-         "/usr/lib/dracut/modules.d/90a14-cpu-cap/a14-cpu-cap-early.sh", 0o755),
-        ("cpu-cap/90-a14-cpu-cap.conf", "/etc/dracut.conf.d/90-a14-cpu-cap.conf", 0o644)],
-    7: [("udev/90-a14-charge-limit.rules", "/etc/udev/rules.d/90-a14-charge-limit.rules",
-         0o644)],
 }
 LINKS = {
     5: [(f"{UCM}/conf.d/glymur/{UCM_LONG_NAME}.conf", f"../../Qualcomm/glymur/{UCM_CARD}")],
-    6: [("/etc/systemd/system/sysinit.target.wants/a14-cpu-cap.service",
-         "/etc/systemd/system/a14-cpu-cap.service")],
 }
 TOPOLOGY_TARGET = f"/lib/firmware/updates/qcom/glymur/{TOPOLOGY_NAME}"
 REGDOM_TARGET = "/etc/modprobe.d/a14-regdom.conf"
-GRUB_CFG_TARGET = "/etc/default/grub.d/90-a14.cfg"
-# Written by uninstall in place of 90-a14.cfg while an A14 kernel it cannot remove still runs.
-GRUB_KEPT_SOURCE = "grub/90-a14-kept.cfg"
 
 # File system root. None for a normal run; the unit tests set a temporary directory with
 # set_root(), and then root is not needed and no unit or GRUB state of the host is touched.
@@ -558,7 +540,7 @@ def step_boot_entry(ctx):
     notes = [put_file(ctx, 3, target, ctx.setup_file(source), mode)
              for source, target, mode in FILES[3]]
     concept = concept_kernels()
-    fallback = f"Concept kernel {concept[0]} as fallback" if concept else \
+    fallback = f"Concept kernel {concept[0]} in the advanced options" if concept else \
         "no Concept kernel installed, so no fallback entry"
     if any(notes):
         notes.append(fallback)
@@ -637,15 +619,6 @@ def step_sound(ctx):
                         f"(SHA-256 {sha256_bytes(topology)[:16]}...), UCM files")
 
 
-def step_cpu_cap(ctx):
-    notes = [put_file(ctx, 6, target, ctx.setup_file(source), mode)
-             for source, target, mode in FILES[6]]
-    notes += [put_link(ctx, 6, path, target) for path, target in LINKS[6]]
-    if any(notes) and not ctx.dry_run and ROOT is None:
-        run(["systemctl", "daemon-reload"])
-    step_line(6, notes, "a14-cpu-cap.service enabled, dracut hook")
-
-
 def regdom_text(country):
     return (f"# ASUS Zenbook A14, installed by setup/a14-setup.py: the Wi-Fi regulatory domain.\n"
             f"options cfg80211 ieee80211_regdom={country}\n").encode()
@@ -667,12 +640,10 @@ def wifi_country(ctx):
     return country
 
 
-def step_battery_wifi(ctx):
+def step_wifi(ctx):
     country = wifi_country(ctx)
-    notes = [put_file(ctx, 7, target, ctx.setup_file(source), mode)
-             for source, target, mode in FILES[7]]
-    notes.append(put_file(ctx, 7, REGDOM_TARGET, regdom_text(country), 0o644))
-    step_line(7, notes, f"charge limit 75 to 80 %, Wi-Fi country {country}")
+    notes = [put_file(ctx, 6, REGDOM_TARGET, regdom_text(country), 0o644)]
+    step_line(6, notes, f"Wi-Fi country {country}")
 
 
 def initramfs_lacks(ctx, release):
@@ -682,14 +653,12 @@ def initramfs_lacks(ctx, release):
     listing = run(["lsinitrd", initrd], "lsinitrd")
     names = [line.split()[-1] for line in listing.splitlines() if line.split()]
     wanted = sorted(ctx.fw.DSP_FILES)
-    lacks = [n for n in wanted if not any(p.endswith("/" + n) for p in names)]
-    if not any(CPU_CAP_HOOK in p for p in names):
-        lacks.append(CPU_CAP_HOOK)
-    return lacks
+    return [n for n in wanted if not any(p.endswith("/" + n) for p in names)]
 
 
-def grub_entries(text):
-    return re.findall(r"^\s*menuentry\s+'[^']*'.*?\$menuentry_id_option\s+'([^']+)'", text, re.M)
+def grub_blocks(text):
+    """The top-level menu entries of grub.cfg in menu order: (title, body)."""
+    return re.findall(r"^menuentry\s+'([^']*)'[^\n]*\{\n(.*?)^\}", text, re.M | re.S)
 
 
 def grub_default(text):
@@ -706,29 +675,24 @@ def grub_default(text):
 
 
 def grub_problems(release):
-    """What is wrong with grub.cfg for the newest A14 kernel and the Concept fallback."""
+    """What is wrong with grub.cfg: the first entry, the default, must boot the newest A14 kernel
+    with its device tree, and the Concept kernel must still have an entry."""
     try:
         text = host("/boot/grub/grub.cfg").read_text()
     except OSError as error:
         return [f"cannot read /boot/grub/grub.cfg: {error.strerror}"]
     problems = []
-    entries = grub_entries(text)
-    a14 = [e for e in entries if e.startswith("a14-")]
-    want = f"a14-{release}"
-    if want not in entries:
-        problems.append(f"no GRUB entry {want}")
-    elif a14[0] != want:
-        problems.append(f"the newest A14 entry is {a14[0]}, not {want}")
-    elif entries[0] != want:
-        problems.append(f"the first GRUB entry is {entries[0]}, not {want}")
-    block = re.search(r"\$menuentry_id_option\s+'" + re.escape(want) + r"'\s*\{(.*?)^\}",
-                      text, re.M | re.S)
-    if block and not re.search(r"^\s*devicetree\s+\S*/dtb-" + re.escape(release) + r"\s*$",
-                               block.group(1), re.M):
-        problems.append(f"entry {want} has no devicetree line")
+    blocks = grub_blocks(text)
+    if not blocks:
+        return ["grub.cfg has no menu entries"]
+    title, body = blocks[0]
+    if not re.search(r"^\s*linux\s+\S*/vmlinuz-" + re.escape(release) + r"\s", body, re.M):
+        problems.append(f"the first GRUB entry ({title}) does not boot vmlinuz-{release}")
+    elif not re.search(r"^\s*devicetree\s+\S*/dtb-" + re.escape(release) + r"\s*$", body, re.M):
+        problems.append(f"the first GRUB entry ({title}) has no devicetree line for dtb-{release}")
     default, how = grub_default(text)
-    if default != want:
-        problems.append(f"the default entry is {default or 'the first one'}{how}, not {want}")
+    if default not in ("0", "", title):
+        problems.append(f"the default entry is {default}{how}, not the first one")
     concept = concept_kernels()
     if not concept:
         problems.append("no Concept kernel entry (no Concept kernel installed)")
@@ -742,15 +706,15 @@ def step_initramfs_grub(ctx):
     lacks = initramfs_lacks(ctx, release)
     problems = grub_problems(release)
     if not ctx.changed and not lacks and not problems:
-        step_line(8, [], f"initrd.img-{release} holds the DSP firmware and the CPU cap hook; "
-                         f"GRUB boots a14-{release}, Concept entry present")
+        step_line(7, [], f"initrd.img-{release} holds the DSP firmware; the first GRUB entry "
+                         f"boots {release}, Concept entry present")
         return
     if ctx.dry_run:
         notes = []
         if lacks:
             notes.append(f"initrd.img-{release} lacks {', '.join(lacks)}")
         notes += problems
-        step_line(8, notes or [f"would rebuild initrd.img-{release} and grub.cfg"])
+        step_line(7, notes or [f"would rebuild initrd.img-{release} and grub.cfg"])
         return
     run(["dracut", "--force", "--kver", release, host(f"/boot/initrd.img-{release}")], "dracut")
     lacks = initramfs_lacks(ctx, release)
@@ -760,10 +724,10 @@ def step_initramfs_grub(ctx):
     problems = grub_problems(release)
     for problem in problems:
         say(f"  warning: {problem}")
-    if any(p.startswith(("no GRUB entry a14-", "entry a14-")) for p in problems):
-        raise Failure("GRUB has no working entry for the new kernel; do not reboot: "
+    if any(p.startswith("the first GRUB entry") for p in problems):
+        raise Failure("GRUB does not boot the new kernel first; do not reboot: "
                       + "; ".join(problems))
-    step_line(8, [f"rebuilt initrd.img-{release} (DSP firmware, CPU cap hook), ran update-grub"]
+    step_line(7, [f"rebuilt initrd.img-{release} (DSP firmware), ran update-grub"]
               + ([f"{len(problems)} warnings above"] if problems else []))
 
 
@@ -771,10 +735,10 @@ def step_manifest(ctx):
     files = len(ctx.manifest["files"])
     packages = len(ctx.manifest["packages"])
     if ctx.dry_run:
-        say(f"9 manifest: would list the installed files in {MANIFEST}")
+        say(f"8 manifest: would list the installed files in {MANIFEST}")
         return
     save_manifest(ctx.manifest)
-    say(f"9 manifest: {MANIFEST} lists {files} files, {packages} packages"
+    say(f"8 manifest: {MANIFEST} lists {files} files, {packages} packages"
         + (", the firmware" if ctx.manifest.get("firmware") else ""))
 
 
@@ -799,8 +763,7 @@ def cmd_install(args):
 
 def install(ctx):
     step_checks(ctx)
-    for step in (step_kernel, step_boot_entry, step_firmware, step_sound, step_cpu_cap,
-                 step_battery_wifi):
+    for step in (step_kernel, step_boot_entry, step_firmware, step_sound, step_wifi):
         step(ctx)
         if not ctx.dry_run and ctx.changed:
             save_manifest(ctx.manifest)
@@ -821,7 +784,7 @@ def cmd_status(args):
         say(f"no manifest at {MANIFEST}: nothing installed by this script")
         return 1
     ok = True
-    for number in range(2, 8):
+    for number in range(2, 7):
         notes = []
         for item in manifest["files"]:
             if item["step"] != number:
@@ -887,62 +850,29 @@ def cmd_uninstall(args):
         say(f"no manifest at {MANIFEST}: nothing installed by this script")
         return 0
     running = running_release()
-    kept_releases = {p["release"] for p in manifest["packages"] if p["release"] == running}
-    kept_paths = {f"/boot/dtb-{r}" for r in kept_releases}
-    if kept_releases:
-        kept_paths.add(GRUB_CFG_TARGET)
-    left = []
+    if is_a14(running):
+        raise Failure(f"the running kernel {running} is an A14 kernel; boot the Concept kernel "
+                      f"first (grub-reboot to its entry under Advanced options), then run "
+                      f"uninstall again")
     for item in reversed(manifest["files"]):
-        if item["path"] in kept_paths:
-            left.append(item)
-            continue
         note = restore(item)
         if note:
             say(note)
     for package in manifest["packages"]:
-        if package["release"] in kept_releases:
-            say(f"kept {package['name']}: it is the running kernel")
-            continue
         if installed_version(package["name"]):
             run(["dpkg", "--purge", package["name"]], f"dpkg --purge {package['name']}")
             say(f"removed {package['name']}")
-    if kept_releases:
-        # The running A14 kernel's package stays, but not its entry at the top of the menu; the
-        # Concept kernel becomes the first entry, the default, through a 90-a14.cfg that sets
-        # only the top-level entry.
-        item = entry_for(manifest, GRUB_CFG_TARGET)
-        data = (HERE / GRUB_KEPT_SOURCE).read_bytes()
-        if item is not None:
-            write_atomic(host(GRUB_CFG_TARGET), data, 0o644)
-            item.update({"kind": "file", "sha256": sha256_bytes(data), "mode": 0o644})
-            say(f"wrote {GRUB_CFG_TARGET}: the Concept kernel is the default again")
     if manifest.get("firmware"):
         run([sys.executable, FIRMWARE_SCRIPT, "uninstall"], "a14-firmware.py uninstall")
         say("a14-firmware.py uninstalled the firmware")
-    concept = concept_kernels()
-    if concept and concept[0] != running and host(f"/boot/initrd.img-{concept[0]}").exists():
-        run(["dracut", "--force", "--kver", concept[0], host(f"/boot/initrd.img-{concept[0]}")],
-            "dracut")
-        say(f"rebuilt initrd.img-{concept[0]}")
     run(["update-grub"])
     say("ran update-grub")
-    dirs = []
     for directory in sorted(manifest["dirs"], key=lambda d: len(Path(d).parts), reverse=True):
         try:
             host(directory).rmdir()
             say(f"removed empty directory {directory}")
-        except FileNotFoundError:
-            pass
         except OSError:
-            dirs.append(directory)
-    if left:
-        manifest = dict(empty_manifest(), files=list(reversed(left)), dirs=dirs,
-                        packages=[p for p in manifest["packages"]
-                                  if p["release"] in kept_releases])
-        save_manifest(manifest)
-        say(f"kept {', '.join(sorted(kept_releases))} while it runs; boot the Concept kernel and "
-            f"run uninstall again to remove it")
-        return 0
+            pass
     host(MANIFEST).unlink()
     shutil.rmtree(host(STATE), ignore_errors=True)
     say(f"removed {STATE}")
@@ -953,8 +883,7 @@ def cmd_uninstall(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Set up Ubuntu Concept 26.10 on the ASUS Zenbook A14 (UX3407NA): the A14 "
-                    "kernel, its boot entry, firmware, sound, CPU cap, charge limit and Wi-Fi "
-                    "country.")
+                    "kernel, its boot entry, firmware, sound and Wi-Fi country.")
     commands = parser.add_subparsers(dest="command", required=True)
     install = commands.add_parser("install", help="install everything; needs root")
     install.add_argument("--dry-run", action="store_true",

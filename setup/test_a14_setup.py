@@ -155,9 +155,6 @@ for d, _, names in os.walk(updates):
     for n in sorted(names):
         lines.append("-rw-r--r-- 1 root root 1 Jan 1 00:00 " +
                      os.path.relpath(os.path.join(d, n), root))
-if os.path.exists(os.path.join(root, "etc/dracut.conf.d/90-a14-cpu-cap.conf")) and \
-        os.path.exists(os.path.join(root, "usr/lib/dracut/modules.d/90a14-cpu-cap/a14-cpu-cap-early.sh")):
-    lines.append("-rwxr-xr-x 1 root root 1 Jan 1 00:00 var/lib/dracut/hooks/cmdline/00-a14-cpu-cap-early.sh")
 with open(os.path.join(os.environ["A14_FAKE_LOG"]), "a") as log:
     log.write("dracut " + " ".join(sys.argv[1:]) + "\n")
 open(image, "w").write("\n".join(lines) + "\n")
@@ -165,36 +162,39 @@ open(image, "w").write("\n".join(lines) + "\n")
 
 FAKE_LSINITRD = '#!/bin/sh\ncat "$1"\n'
 
-# update-grub: the default and a top-level entry as grub-mkconfig makes them, then the real
-# 09_a14-kernel from the root, with a stub grub-mkconfig_lib.
+# update-grub as Ubuntu's 10_linux makes the menu: the top-level "Ubuntu" entry boots
+# GRUB_TOP_LEVEL (else the newest kernel) with the devicetree line of /boot/dtb-<release>, and
+# "Advanced options" lists every kernel.
 FAKE_UPDATE_GRUB = r'''#!/bin/sh
 set -e
 R=$A14_FAKE_ROOT
 export A14_GRUB_BOOT="$R/boot"
 . "$R/etc/default/grub"
 for x in "$R"/etc/default/grub.d/*.cfg; do [ -e "$x" ] && . "$x"; done
-export GRUB_CMDLINE_LINUX GRUB_CMDLINE_LINUX_DEFAULT
-export GRUB_DEVICE=/dev/fake-root pkgdatadir="$A14_FAKE_LIB" grub_probe="$A14_FAKE_LIB/grub-probe"
-top=$(ls -d "$R"/boot/vmlinuz-* 2>/dev/null | sort -V -r | head -n 1)
-top=/boot/${top#"$R"/boot/}
-[ -n "$GRUB_TOP_LEVEL" ] && [ -e "$R$GRUB_TOP_LEVEL" ] && top=$GRUB_TOP_LEVEL
+entry() {
+  v=${1#vmlinuz-}
+  echo "$2menuentry '$3' --class ubuntu \$menuentry_id_option '$4' {"
+  echo "$2	linux	/vmlinuz-$v root=/dev/fake-root ro $GRUB_CMDLINE_LINUX $GRUB_CMDLINE_LINUX_DEFAULT"
+  echo "$2	initrd	/initrd.img-$v"
+  [ -e "$R/boot/dtb-$v" ] && echo "$2	devicetree	/dtb-$v"
+  echo "$2}"
+}
+top=$(cd "$R/boot" && ls -d vmlinuz-* 2>/dev/null | sort -V -r | head -n 1)
+[ -n "$GRUB_TOP_LEVEL" ] && [ -e "$R$GRUB_TOP_LEVEL" ] && top=${GRUB_TOP_LEVEL#/boot/}
 {
-  for x in "$R"/etc/grub.d/0*; do [ -x "$x" ] && sh "$x"; done
   if [ "$GRUB_DEFAULT" = saved ]; then
     echo '   set default="${saved_entry}"'
   else
     echo "   set default=\"$GRUB_DEFAULT\""
   fi
-  echo "menuentry 'Ubuntu' --class ubuntu \$menuentry_id_option 'gnulinux-simple-fake' {"
-  echo "	linux	${top#/boot} root=/dev/fake-root ro $GRUB_CMDLINE_LINUX_DEFAULT"
+  entry "$top" "" "Ubuntu" "gnulinux-simple-fake"
+  echo "submenu 'Advanced options for Ubuntu' \$menuentry_id_option 'gnulinux-advanced-fake' {"
+  for k in $(cd "$R/boot" && ls -d vmlinuz-* | sort -V -r); do
+    entry "$k" "	" "Ubuntu, with Linux ${k#vmlinuz-}" "gnulinux-${k#vmlinuz-}-advanced-fake"
+  done
   echo "}"
-  for x in "$R"/etc/grub.d/[1-9]*; do [ -x "$x" ] && sh "$x"; done
 } > "$R/boot/grub/grub.cfg"
 echo "update-grub" >> "$A14_FAKE_LOG"
-'''
-
-STUB_GRUB_LIB = '''prepare_grub_to_access_device() { echo "search --no-floppy --fs-uuid --set=root fake"; }
-make_system_path_relative_to_its_root() { echo "/"; }
 '''
 
 FAKE_M4 = '#!/bin/sh\n# m4 -I DIR FILE\necho "# built from"; cat "$3"\n'
@@ -311,17 +311,15 @@ class Case(unittest.TestCase):
         self.cache = self.tmp / "cache"
         self.log = self.tmp / "commands.log"
         self.log.write_text("")
-        bin_dir, lib = self.tmp / "bin", self.tmp / "lib"
+        bin_dir = self.tmp / "bin"
         for name, text in (("dpkg", FAKE_DPKG), ("dpkg-query", FAKE_DPKG_QUERY),
                            ("dracut", FAKE_DRACUT), ("lsinitrd", FAKE_LSINITRD),
                            ("update-grub", FAKE_UPDATE_GRUB), ("m4", FAKE_M4),
                            ("alsatplg", FAKE_ALSATPLG), ("7z", "#!/bin/sh\nexit 0\n")):
             write(bin_dir / name, text, 0o755)
-        write(lib / "grub-mkconfig_lib", STUB_GRUB_LIB)
-        write(lib / "grub-probe", "#!/bin/sh\necho /dev/fake-boot\n", 0o755)
         self.firmware = write(self.tmp / "a14-firmware.py", FAKE_FIRMWARE, 0o755)
         env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "A14_FAKE_ROOT": str(self.root),
-               "A14_FAKE_LOG": str(self.log), "A14_FAKE_LIB": str(lib)}
+               "A14_FAKE_LOG": str(self.log)}
         for patcher in (mock.patch.dict(os.environ, env),
                         mock.patch.object(setup, "FIRMWARE_SCRIPT", self.firmware),
                         mock.patch.object(setup, "machine", lambda: "aarch64"),
@@ -426,49 +424,16 @@ class GrubTests(Case):
                 write(boot / f"dtb-{release}", b"d")
         return boot
 
-    def test_grub_script_lists_a14_kernels_newest_first_with_dtb_and_parameters(self):
-        boot = self.boot_with([(CONCEPT, True), ("7.4.0-rc4-a14-main-3", True),
-                               ("7.4.0-rc4-a14-main-12", True), ("7.4.0-rc4-a14-main-20", False),
-                               ("7.4.0-rc2-a14", True)])
-        env = dict(os.environ, A14_GRUB_BOOT=str(boot), pkgdatadir=os.environ["A14_FAKE_LIB"],
-                   grub_probe=os.environ["A14_FAKE_LIB"] + "/grub-probe",
-                   GRUB_DEVICE="/dev/fake-root",
-                   GRUB_CMDLINE_LINUX="clk_ignore_unused pd_ignore_unused "
-                                      "regulator_ignore_unused",
-                   GRUB_CMDLINE_LINUX_DEFAULT="quiet splash console=tty0")
-        result = subprocess.run(["sh", str(HERE / "grub/09_a14-kernel")], env=env,
-                                capture_output=True, text=True, check=True)
-        ids = setup.grub_entries(result.stdout)
-        self.assertEqual(ids, ["a14-7.4.0-rc4-a14-main-12", "a14-7.4.0-rc4-a14-main-3",
-                               "a14-7.4.0-rc2-a14"])
-        self.assertIn("Skipping A14 kernel 7.4.0-rc4-a14-main-20", result.stderr)
-        for release in ("7.4.0-rc4-a14-main-12", "7.4.0-rc4-a14-main-3", "7.4.0-rc2-a14"):
-            self.assertIn(f"\tdevicetree\t/dtb-{release}\n", result.stdout)
-            self.assertIn(f"\tinitrd\t/initrd.img-{release}\n", result.stdout)
-        linux = [l for l in result.stdout.splitlines() if l.startswith("\tlinux\t")]
-        self.assertEqual(len(linux), 3)
-        for line in linux:
-            words = line.split()
-            for parameter in ("clk_ignore_unused", "pd_ignore_unused", "regulator_ignore_unused",
-                              "arm64.nopauth", "quiet", "splash", "console=tty0"):
-                self.assertEqual(words.count(parameter), 1, line)
-            self.assertIn("root=/dev/fake-root", words)
-        self.assertNotIn(CONCEPT, result.stdout)
-
-    def test_grub_config_picks_the_newest_complete_a14_kernel_and_the_concept_top_level(self):
-        boot = self.boot_with([(CONCEPT, True), ("7.2.0-1001-qcom-x1e", True),
+    def test_grub_config_makes_the_newest_complete_a14_kernel_the_top_entry(self):
+        boot = self.boot_with([(CONCEPT, True), ("7.5.0-1001-qcom-x1e", True),
                                ("7.4.0-rc4-a14-main-3", True), ("7.4.0-rc4-a14-main-12", True),
                                ("7.4.0-rc4-a14-main-20", False)])
         script = (f'GRUB_DEFAULT=0\n. "{HERE}/grub/90-a14.cfg"\n'
-                  'echo "$GRUB_DEFAULT|$GRUB_TOP_LEVEL|$GRUB_TIMEOUT_STYLE|$GRUB_TIMEOUT"\n')
+                  'echo "$GRUB_DEFAULT|$GRUB_TOP_LEVEL|${GRUB_TIMEOUT-unset}"\n')
         out = subprocess.run(["sh", "-c", script], env=dict(os.environ, A14_GRUB_BOOT=str(boot)),
                              capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual(out, f"a14-7.4.0-rc4-a14-main-12|/boot/vmlinuz-{CONCEPT}|menu|3")
-        script = (f'GRUB_DEFAULT=0\n. "{HERE}/grub/90-a14-kept.cfg"\n'
-                  'echo "$GRUB_DEFAULT|$GRUB_TOP_LEVEL"\n')
-        out = subprocess.run(["sh", "-c", script], env=dict(os.environ, A14_GRUB_BOOT=str(boot)),
-                             capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual(out, f"0|/boot/vmlinuz-{CONCEPT}")
+        self.assertEqual(out, "0|/boot/vmlinuz-7.4.0-rc4-a14-main-12|unset")
+        self.assertNotIn("arm64.nopauth", (HERE / "grub/90-a14.cfg").read_text())
 
 
 class InstallTests(Case):
@@ -480,7 +445,7 @@ class InstallTests(Case):
         self.assertIn(f"2 kernel: would install linux-image-{RELEASE} 7.4.0-rc4-3", out)
         self.assertIn("4 firmware: not installed; a14-firmware.py would install 5 files", out)
         self.assertIn(f"would write {setup.TOPOLOGY_TARGET} (missing)", out)
-        self.assertIn(f"8 initramfs and GRUB: initrd.img-{RELEASE} lacks", out)
+        self.assertIn(f"7 initramfs and GRUB: initrd.img-{RELEASE} lacks", out)
         self.assertIn("dry run: nothing written outside", out)
         self.assertNotIn("dpkg", self.log.read_text())
         self.assertEqual(sorted(p.name for p in self.cache.iterdir()), [])
@@ -493,8 +458,8 @@ class InstallTests(Case):
         code, out = self.install()
         self.assertEqual(code, 0, out)
         lines = out.splitlines()
-        self.assertEqual([l.split(":")[0] for l in lines[:9]],
-                         [f"{n} {setup.STEPS[n]}" for n in range(1, 10)])
+        self.assertEqual([l.split(":")[0] for l in lines[:8]],
+                         [f"{n} {setup.STEPS[n]}" for n in range(1, 9)])
         self.assertEqual(lines[-1], f"done: reboot to start {RELEASE}")
         r = self.root
         self.assertEqual((r / f"boot/dtb-{RELEASE}").read_bytes(), self.dtb)
@@ -502,19 +467,18 @@ class InstallTests(Case):
                          RELEASE.encode())
         self.assertEqual((r / "etc/modprobe.d/a14-regdom.conf").read_text().splitlines()[-1],
                          "options cfg80211 ieee80211_regdom=NO")
-        self.assertTrue(os.access(r / "etc/grub.d/09_a14-kernel", os.X_OK))
-        self.assertEqual(os.readlink(r / "etc/systemd/system/sysinit.target.wants/"
-                                         "a14-cpu-cap.service"),
-                         "/etc/systemd/system/a14-cpu-cap.service")
         self.assertEqual(os.readlink(r / f"usr/share/alsa/ucm2/conf.d/glymur/"
                                          f"{setup.UCM_LONG_NAME}.conf"),
                          f"../../Qualcomm/glymur/{setup.UCM_CARD}")
         self.assertTrue((r / setup.TOPOLOGY_TARGET.lstrip("/")).read_bytes().startswith(b"TPLG"))
         initrd = (r / f"boot/initrd.img-{RELEASE}").read_text()
-        for name in DSP + ("00-a14-cpu-cap-early.sh",):
+        for name in DSP:
             self.assertIn(name, initrd)
         grub = (r / "boot/grub/grub.cfg").read_text()
-        self.assertIn(f'set default="a14-{RELEASE}"', grub)
+        first = grub.split("menuentry ", 2)[1]
+        self.assertIn(f"\tlinux\t/vmlinuz-{RELEASE} ", first)
+        self.assertIn(f"\tdevicetree\t/dtb-{RELEASE}\n", first)
+        self.assertNotIn("arm64.nopauth", grub)
         self.assertIn(f"\tlinux\t/vmlinuz-{CONCEPT} ", grub)
         self.assertEqual(setup.grub_problems(RELEASE), [])
 
@@ -524,36 +488,30 @@ class InstallTests(Case):
                                                  "version": "7.4.0-rc4-3"}])
         paths = {item["path"]: item for item in manifest["files"]}
         self.assertEqual(set(paths), {
-            f"/boot/dtb-{RELEASE}", "/etc/grub.d/09_a14-kernel", "/etc/default/grub.d/90-a14.cfg",
+            f"/boot/dtb-{RELEASE}", "/etc/default/grub.d/90-a14.cfg",
             setup.TOPOLOGY_TARGET, f"{setup.UCM}/Qualcomm/glymur/{setup.UCM_CARD}",
             f"{setup.UCM}/Qualcomm/glymur/A14-UX3407NA-HiFi.conf",
             f"{setup.UCM}/conf.d/glymur/{setup.UCM_LONG_NAME}.conf",
-            "/usr/local/sbin/a14-cpu-cap", "/etc/systemd/system/a14-cpu-cap.service",
-            "/usr/lib/dracut/modules.d/90a14-cpu-cap/module-setup.sh",
-            "/usr/lib/dracut/modules.d/90a14-cpu-cap/a14-cpu-cap-early.sh",
-            "/etc/dracut.conf.d/90-a14-cpu-cap.conf",
-            "/etc/systemd/system/sysinit.target.wants/a14-cpu-cap.service",
-            "/etc/udev/rules.d/90-a14-charge-limit.rules", "/etc/modprobe.d/a14-regdom.conf"})
+            "/etc/modprobe.d/a14-regdom.conf"})
         regdom = paths["/etc/modprobe.d/a14-regdom.conf"]
         self.assertEqual(regdom["before"]["kind"], "file")
         self.assertEqual((r / regdom["before"]["backup"].lstrip("/")).read_text(),
                          "options cfg80211 ieee80211_regdom=DE\n")
-        self.assertIsNone(paths["/usr/local/sbin/a14-cpu-cap"]["before"])
-        self.assertIn("/usr/lib/dracut/modules.d/90a14-cpu-cap", manifest["dirs"])
+        self.assertIsNone(paths["/etc/default/grub.d/90-a14.cfg"]["before"])
         self.assertEqual(manifest["firmware"], {"before": "not installed",
                                                 "package": "V1.1.0.0"})
 
         code, out = self.setup_cmd("status")
         self.assertEqual(code, 0, out)
         self.assertIn(f"kernel releases installed: {RELEASE}; running {CONCEPT}", out)
-        self.assertEqual(out.count(": in place"), 6)
+        self.assertEqual(out.count(": in place"), 5)
 
         # A second install changes nothing and says so per step.
         after_first = snapshot(r)
         commands = self.log.read_text()
         code, out = self.install()
         self.assertEqual(code, 0, out)
-        for n in range(2, 9):
+        for n in range(2, 8):
             self.assertIn(f"{n} {setup.STEPS[n]}: in place", out)
         self.assertEqual(out.splitlines()[-1], "done: everything was in place, nothing changed")
         self.assertEqual(snapshot(r), after_first)
@@ -569,42 +527,29 @@ class InstallTests(Case):
 
     def test_status_names_a_changed_file(self):
         self.assertEqual(self.install()[0], 0)
-        write(self.root / "etc/udev/rules.d/90-a14-charge-limit.rules", "changed\n")
+        write(self.root / "etc/modprobe.d/a14-regdom.conf", "changed\n")
         code, out = self.setup_cmd("status")
         self.assertEqual(code, 1)
-        self.assertIn("7 battery and Wi-Fi: /etc/udev/rules.d/90-a14-charge-limit.rules changed",
-                      out)
+        self.assertIn("6 Wi-Fi: /etc/modprobe.d/a14-regdom.conf changed", out)
         code, out = self.setup_cmd("uninstall")
-        self.assertIn("90-a14-charge-limit.rules changed since install; left in place", out)
+        self.assertIn("a14-regdom.conf changed since install; left in place", out)
 
-    def test_uninstall_keeps_the_running_a14_kernel_until_the_concept_kernel_runs(self):
+    def test_uninstall_refuses_while_an_a14_kernel_runs(self):
         before = snapshot(self.root)
         self.assertEqual(self.install()[0], 0)
+        installed = snapshot(self.root)
         self.running = RELEASE
         code, out = self.setup_cmd("uninstall")
-        self.assertEqual(code, 0, out)
-        self.assertIn(f"kept linux-image-{RELEASE}: it is the running kernel", out)
-        r = self.root
-        self.assertTrue((r / f"boot/vmlinuz-{RELEASE}").exists())
-        self.assertTrue((r / f"boot/dtb-{RELEASE}").exists())
-        self.assertFalse((r / "usr/local/sbin/a14-cpu-cap").exists())
-        grub = (r / "boot/grub/grub.cfg").read_text()
-        self.assertIn('set default="0"', grub)
-        first = grub.split("menuentry ", 2)[1]
-        self.assertIn(f"/vmlinuz-{CONCEPT} ", first)
-        manifest = json.loads((r / "var/lib/a14-setup/manifest.json").read_text())
-        self.assertEqual([p["release"] for p in manifest["packages"]], [RELEASE])
-        # The Concept kernel's initramfs was rebuilt without the A14 files.
-        rebuilt = (r / f"boot/initrd.img-{CONCEPT}").read_text()
-        for name in DSP + ("a14-cpu-cap",):
-            self.assertNotIn(name, rebuilt)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"the running kernel {RELEASE} is an A14 kernel; boot the Concept kernel "
+                      f"first", out)
+        self.assertEqual(len([l for l in out.splitlines() if l.startswith("error:")]), 1)
+        self.assertEqual(snapshot(self.root), installed)
         self.running = CONCEPT
         code, out = self.setup_cmd("uninstall")
         self.assertEqual(code, 0, out)
-        after = snapshot(r)
-        initrd = f"boot/initrd.img-{CONCEPT}"
-        self.assertNotEqual(after.pop(initrd), before.pop(initrd))
-        self.assertEqual(after, before)
+        self.assertIn(f"removed linux-image-{RELEASE}", out)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_package_file_is_never_changed(self):
         target = setup.FILES[5][0][1]
