@@ -383,5 +383,29 @@ class ConfigTests(Case):
         self.assertIn("key-mgmt=wpa-psk\npsk=" + "ab" * 32 + "\n", profile)
 
 
+class BackupTests(Case):
+    def test_bundle_prerequisites_are_read_from_its_header(self):
+        repo = self.tmp / "repo"
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        base = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "local"], check=True)
+        bundle = self.tmp / "local.bundle"
+        subprocess.run(git + ["bundle", "create", "-q", str(bundle), "HEAD", "^" + base],
+                       check=True)
+        self.assertEqual(ti.bundle_prerequisites(bundle), [base])
+        (self.tmp / "not.bundle").write_bytes(b"PK\3\4")
+        with self.assertRaises(ti.Failure):
+            ti.bundle_prerequisites(self.tmp / "not.bundle")
+
+    def test_restore_takes_only_the_given_paths(self):
+        names = ["home/u/notes", "home/u/notes/log.md", "home/u/notes2/x", "home/u/a14/f",
+                 "home/u/.config/y"]
+        self.assertEqual(ti.restore_members(names, ["home/u/notes", "home/u/a14"]),
+                         ["home/u/notes", "home/u/notes/log.md", "home/u/a14/f"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

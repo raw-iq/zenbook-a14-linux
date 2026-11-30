@@ -14,8 +14,9 @@ standard input and are never printed or logged.
 
 Commands:
   run [--from-step N] [--to-step N] [--via api|image] [--backup PATH]... [--bundle REPO]...
-                                          the test install (steps 1 to 6); step 1 backs the
-                                          laptop up to /srv/bench/backup/<date>/
+      [--restore PATH]...                 the test install (steps 1 to 7); step 1 backs the
+                                          laptop up to /srv/bench/backup/<date>/, step 7 puts
+                                          the --restore paths back
   key                                     make the Pi's SSH key and print its public key
   settings                                what the Pi's settings give, without secrets
   check-table RECORDED CURRENT [LSBLK]    compare two partition tables (sfdisk --json) and
@@ -31,7 +32,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import tarfile
 import sys
 import time
 import urllib.request
@@ -576,6 +579,7 @@ done
 git bundle create -q "$1" --branches $neg
 git bundle verify -q "$1" >&2
 sha256sum "$1" | cut -d " " -f 1
+git remote get-url "$(git remote | head -n 1)"
 git bundle list-heads "$1"
 '''
 
@@ -587,16 +591,59 @@ def save_bundle(user, folder, repo):
     remote_file = f"/tmp/a14-test-install-{name}"
     out = ssh(user, f"sh -s {shlex.quote(remote_file)} {shlex.quote(repo)}",
               BUNDLE_SCRIPT.encode()).stdout.decode().split("\n")
-    digest, heads = out[0].strip(), [l for l in out[1:] if l.strip()]
+    digest, url = out[0].strip(), out[1].strip()
+    heads = [l for l in out[2:] if l.strip()]
     target = folder / name
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(ssh(user, f"cat {remote_file} && rm -f {remote_file}").stdout)
     if sha256_file(target) != digest:
         raise Failure(f"{target} differs from the bundle verified on the laptop")
+    prerequisites = verify_bundle_on_pi(target, url)
     say(f"1 saved {name}: {len(heads)} branches ({', '.join(h.split('/')[-1] for h in heads)}), "
-        f"{target.stat().st_size} bytes; git bundle verify passed in {repo}, SHA-256 matches "
-        f"on the Pi")
+        f"{target.stat().st_size} bytes; git bundle verify passed on the Pi with its "
+        f"{len(prerequisites)} prerequisite commits fetched from {url}")
+
+
+def bundle_prerequisites(path):
+    """The commits a git bundle (v2 or v3) needs: its header's lines starting with '-'."""
+    found = []
+    with open(path, "rb") as stream:
+        if not stream.readline().startswith(b"# v"):
+            raise Failure(f"{path} is not a git bundle")
+        for line in iter(stream.readline, b""):
+            if line in (b"\n", b""):
+                break
+            if line.startswith(b"-"):
+                found.append(line[1:].split()[0].decode())
+    return found
+
+
+def verify_bundle_on_pi(bundle, url):
+    """git bundle verify on the Pi, in a scratch repository that holds the bundle's
+    prerequisite commits, fetched one commit deep from the repository's remote."""
+    if not shutil.which("git"):
+        raise Failure("git is not on the Pi (the bench image carries it, see PI-BENCH.md)")
+    scratch = WORK / "bundle-check"
+    shutil.rmtree(scratch, ignore_errors=True)
+    prerequisites = bundle_prerequisites(bundle)
+    try:
+        subprocess.run(["git", "init", "-q", str(scratch)], check=True)
+        for commit in prerequisites:
+            result = subprocess.run(["git", "-C", str(scratch), "fetch", "-q", "--depth", "1",
+                                     url, commit], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            if result.returncode != 0:
+                raise Failure(f"cannot fetch {commit} from {url} to check {bundle.name}: "
+                              f"{result.stdout.strip()[-300:]}")
+        result = subprocess.run(["git", "-C", str(scratch), "bundle", "verify", str(bundle)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode != 0:
+            raise Failure(f"git bundle verify of {bundle} failed on the Pi: "
+                          f"{result.stdout.strip()[-300:]}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return prerequisites
 
 
 def step1_save(settings, backups, bundles):
@@ -612,6 +659,9 @@ def step1_save(settings, backups, bundles):
         save_tar(user, folder, "files.tar", laptop_paths(user, backups), sudo=True)
     for repo in bundles:
         save_bundle(user, folder, repo)
+    keys = ssh(user, "ls /etc/ssh/ssh_host_*").stdout.decode().split()
+    save_tar(user, folder, "ssh-host-keys.tar", [k.lstrip("/") for k in keys], sudo=True)
+    save_state(backups=list(backups))
     present = ssh(user, " ".join(f"[ -e {p} ] || [ -L {p} ] && echo {p};" for p in LAB_FILES)
                   + " true").stdout.decode().split()
     save_tar(user, folder, "lab-settings.tar", [p.lstrip("/") for p in present], sudo=True)
@@ -682,6 +732,11 @@ def boot_entries(user):
 
 def step2_boot_image(settings, image):
     user = settings["user"]
+    backups = state().get("backups")
+    if backups:
+        save_tar(user, Path(state()["backup"]), "files.tar", laptop_paths(user, backups),
+                 sudo=True)
+        say("2 made the --backup archive again: the laptop kept working after step 1")
     bench("drive", "load", str(image))
     time.sleep(5)
     disk, esp = bench_disk(user)
@@ -926,6 +981,9 @@ def nm_profile(network):
 def step6_check(settings):
     user, paths, saved = settings["user"], recorded_paths(), state()
     wait_for(lambda: ssh_answers(user), INSTALL_WAIT, "SSH on the new install")
+    keys = Path(saved["backup"]) / "ssh-host-keys.tar"
+    ssh(user, "sudo tar -C / -xpf - && sudo systemctl restart ssh", keys.read_bytes())
+    say("6 put back the SSH host keys from step 1")
     for network in settings["networks"]:
         name = shlex.quote(f"/etc/NetworkManager/system-connections/{network['ssid']}"
                            f".nmconnection")
@@ -956,6 +1014,41 @@ def step6_check(settings):
         f"profiles written; Windows Boot Manager listed; partitions {sorted(kept)} unchanged")
 
 
+def restore_members(names, paths):
+    """The archive members at or under the given paths (relative to /)."""
+    return [n for n in names
+            if any(n.rstrip("/") == p or n.startswith(p + "/") for p in paths)]
+
+
+def step7_restore(settings, restores):
+    """Put back --restore paths from the --backup archive, owned by the user."""
+    user = settings["user"]
+    if not restores:
+        say("7 nothing to restore (no --restore)")
+        return
+    saved = state()
+    wanted = laptop_paths(user, restores)
+    backed = laptop_paths(user, saved.get("backups", []))
+    stray = [p for p in wanted if not any(p == b or p.startswith(b + "/") for b in backed)]
+    if stray:
+        raise Failure(f"--restore {', '.join(stray)}: not among the --backup paths")
+    archive = Path(saved["backup"]) / "files.tar"
+    process = subprocess.Popen(ssh_argv(user, "sudo tar -C / -xpf -"), stdin=subprocess.PIPE)
+    count = 0
+    with tarfile.open(archive) as source, tarfile.open(fileobj=process.stdin, mode="w|") as out:
+        members = {m.name: m for m in source.getmembers()}
+        for name in restore_members(members, wanted):
+            member = members[name]
+            out.addfile(member, source.extractfile(member) if member.isfile() else None)
+            count += 1
+    process.stdin.close()
+    if process.wait() != 0:
+        raise Failure("tar on the new install failed while restoring")
+    quoted = " ".join(shlex.quote("/" + p) for p in wanted)
+    ssh(user, f"sudo chown -R {user}: {quoted}")
+    say(f"7 restored {count} entries of {', '.join(restores)} from {archive}")
+
+
 def cmd_run(args):
     if os.geteuid() != 0:
         raise Failure("run needs root (the bench and the Pi's settings); run it with sudo")
@@ -975,10 +1068,11 @@ def cmd_run(args):
              3: lambda: step3_live_ssh(args.via),
              4: lambda: step4_delete(settings),
              5: lambda: step5_install(settings, args.via),
-             6: lambda: step6_check(settings)}
+             6: lambda: step6_check(settings),
+             7: lambda: step7_restore(settings, args.restore)}
     for number in range(step, args.to_step + 1):
         steps[number]()
-    if args.to_step < 6:
+    if args.to_step < 7:
         say(f"stopped after step {args.to_step}; go on with --from-step {args.to_step + 1}")
     else:
         say("done: the laptop runs a fresh Concept install")
@@ -1036,12 +1130,15 @@ def main(argv=None):
                                                  "Zenbook A14, run from the Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="the whole test install; needs root")
-    run.add_argument("--from-step", type=int, default=1, choices=range(1, 7),
+    run.add_argument("--from-step", type=int, default=1, choices=range(1, 8),
                      help="resume at this step (the saved state in /srv/bench/test-install)")
-    run.add_argument("--to-step", type=int, default=6, choices=range(1, 7),
+    run.add_argument("--to-step", type=int, default=7, choices=range(1, 8),
                      help="stop after this step")
     run.add_argument("--backup", action="append", default=[], metavar="PATH",
                      help="a laptop path to back up in step 1 (~/... or /...); repeatable")
+    run.add_argument("--restore", action="append", default=[], metavar="PATH",
+                     help="a --backup path to put back on the new install in step 7; "
+                          "repeatable")
     run.add_argument("--bundle", action="append", default=[], metavar="REPO",
                      help="a git repository on the laptop whose branches that no remote has "
                           "are saved as a bundle in step 1; repeatable")

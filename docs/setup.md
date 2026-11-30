@@ -47,7 +47,9 @@ port, or bring the files with you:
   - the ASUS driver package: the URL is in the `PACKAGES` table of `firmware/a14-firmware.py`
     (`--firmware-package FILE`),
   - the sound topology source: `TOPOLOGY_URL` in `setup/a14-setup.py`
-    (`--topology-source FILE`).
+    (`--topology-source FILE`),
+  - the `m4` and `7zip` packages for arm64 from Ubuntu 26.10's archive, which the Concept image
+    lacks; install them first with `sudo apt install ./m4_*.deb ./7zip_*.deb`.
 
 You also need this repository on the laptop: clone it once the network is up, or copy it over on
 the USB stick.
