@@ -509,30 +509,42 @@ def summary(folder):
             power = extreme(load, "bat_power_w", lambda values: max(values, key=abs))
             lines.append(f"  highest battery power: {fmt(power, 'W', 1)}"
                          f", battery {fmt(extreme(load, 'bat_capacity', min), '%')} at the lowest")
+        stopped = {}
         for event in events:
+            if event["kind"] == "streams-stopped":
+                stopped = event
             if event.get("phase") not in (name, name + " idle"):
                 continue
             if event["kind"] == "load" and "exited" in event.get("text", ""):
                 lines.append(f"  load: {event['text']}")
-            elif event["kind"] in ("link-lost", "no-answer"):
-                lines.append(f"  {event['kind']} at {event['time']}")
+            elif event["kind"] == "link-lost":
+                lines.append(f"  link lost at {event['time']}, same boot ID")
             elif event["kind"] == "reset":
                 lines += reset_lines(event, rows, kernel)
-        if not any(e["kind"] == "reset" and e.get("phase") in (name, name + " idle")
+            elif event["kind"] == "no-answer":
+                lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
+                                          boot_before=stopped.get("boot_id")), rows, kernel)
+        if not any(e["kind"] in ("reset", "no-answer") and e.get("phase") in (name, name + " idle")
                    for e in events):
             lines.append("  no reset")
     resets = sum(e["kind"] == "reset" for e in events)
-    lines += ["", f"{resets} reset{'s' if resets != 1 else ''}"
-              if resets else "no reset in the load test"]
+    lost = sum(e["kind"] == "no-answer" for e in events)
+    totals = [f"{resets} reset{'s' if resets != 1 else ''}"] if resets else []
+    totals += [f"no SSH answer after {lost} stop{'s' if lost != 1 else ''}"] if lost else []
+    lines += ["", ", ".join(totals) if totals else "no reset in the load test"]
     return "\n".join(lines) + "\n"
 
 
 def reset_lines(event, rows, kernel):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
-    out = [f"  RESET in {event['phase']}: last sample {event['last_sample']}, boot ID "
-           f"{before} -> {event['boot_after']}, SSH back after {event['ssh_back_after_s']} s",
-           "  last 10 samples:"]
+    if event["kind"] == "reset":
+        head = (f"  RESET in {event['phase']}: last sample {event['last_sample']}, boot ID "
+                f"{before} -> {event['boot_after']}, SSH back after {event['ssh_back_after_s']} s")
+    else:
+        head = (f"  NO ANSWER in {event['phase']}: last sample {event['last_sample']}, boot ID "
+                f"{before}, no SSH within {event['waited_s']} s (off or hung)")
+    out = [head, "  last 10 samples:"]
     if last:
         out.append("    " + ",".join(last[0]))
         out += ["    " + ",".join(r.values()) for r in last]

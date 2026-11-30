@@ -223,6 +223,26 @@ class Summary(Folder):
             sys.stdout = old
         self.assertEqual(out.getvalue(), lt.summary(self.dir))
 
+    def test_no_answer(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["gpu", "cpu+gpu"], minutes=30, kernel="k", boot_id=BOOT_A)
+        run.phase = "gpu"
+        for i in range(3):
+            run.take_sample(sample(mhz=2000 + i))
+        run.kernel.write(f"2026-11-30T19:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.write("2026-11-30T19:00:01Z [1.0] last words\n")
+        run.close()
+        run.event("streams-stopped", phase="gpu", last_sample=run.last_time, boot_id=BOOT_A)
+        run.event("no-answer", phase="gpu", waited_s=300)
+        text = lt.summary(self.dir)
+        gpu = text.split("gpu: GPU")[1].split("cpu+gpu:")[0]
+        self.assertIn(f"NO ANSWER in gpu: last sample {run.last_time}, boot ID {BOOT_A}, no SSH "
+                      f"within 300 s", gpu)
+        self.assertIn("last words", gpu)
+        self.assertIn(",2002", gpu)
+        self.assertNotIn("no reset", gpu)
+        self.assertTrue(text.endswith("no SSH answer after 1 stop\n"))
+
     def test_no_reset(self):
         run = lt.Run(self.dir, "tester")
         run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
