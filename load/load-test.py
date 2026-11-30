@@ -465,7 +465,7 @@ def extreme(rows, key, pick):
 
 
 def fmt(number, unit, digits=0):
-    return "none" if number is None else f"{number:.{digits}f} {unit}"
+    return "none" if number is None else f"{number:.{digits}f} {unit}".rstrip()
 
 
 def summary(folder):
@@ -506,7 +506,8 @@ def summary(folder):
                 for g in ("cpu", "gpu", "other")))
             lines.append(f"  lowest battery voltage: "
                          f"{fmt(extreme(load, 'bat_voltage_v', min), 'V', 3)}")
-            lines.append(f"  highest battery power: {fmt(extreme(load, 'bat_power_w', max), 'W', 1)}"
+            power = extreme(load, "bat_power_w", lambda values: max(values, key=abs))
+            lines.append(f"  highest battery power: {fmt(power, 'W', 1)}"
                          f", battery {fmt(extreme(load, 'bat_capacity', min), '%')} at the lowest")
         for event in events:
             if event.get("phase") not in (name, name + " idle"):

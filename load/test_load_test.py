@@ -156,7 +156,7 @@ class Summary(Folder):
         run.event("start", phases=["cpu", "bursts", "gpu"], minutes=30, note="bench on its own "
                   "supply", kernel="7.4.0-test", boot_id=BOOT_A)
         run.phase = "cpu"
-        for mhz, temp, volts, power in ((3000, 60, 13.2, 10), (3417.6, 81.5, 12.9, 30.5),
+        for mhz, temp, volts, power in ((3000, 60, 13.2, 10), (3417.6, 81.5, 12.9, -30.5),
                                         (3200, 75, 13.0, 20)):
             run.take_sample(sample(mhz=mhz, temp=temp, volts=volts, power=power))
         run.phase = "cpu idle"
@@ -186,7 +186,8 @@ class Summary(Folder):
         self.assertIn("policy0 3418 MHz", cpu)
         self.assertIn("cpu 81.5 C", cpu)
         self.assertIn("lowest battery voltage: 12.900 V", cpu)
-        self.assertIn("highest battery power: 30.5 W", cpu)
+        self.assertIn("highest battery power: -30.5 W", cpu)
+        self.assertIn("highest load average: 17.5\n", cpu)
         self.assertIn("no reset", cpu)
         self.assertIn("note: bench on its own supply", text)
         self.assertIn("gpu: GPU\n  skipped: no Vulkan GPU device", text)
