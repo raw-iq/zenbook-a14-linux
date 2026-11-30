@@ -47,7 +47,7 @@ LIVE_USER = "ubuntu"
 # pin comes from the first download and changes only with the image name.
 IMAGE_NAME = "stonking-desktop-arm64+x1e-20261113.iso"
 IMAGE_URL = "https://people.canonical.com/~platform/images/ubuntu-concept/" + IMAGE_NAME
-IMAGE_SHA256 = None
+IMAGE_SHA256 = "f80f9ab8a191e8c1947d372a4237ec40a8949798e03e4ebca92654c10a067618"
 IMAGE_LOADER = r"\EFI\BOOT\BOOTAA64.EFI"
 
 GPT_LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
