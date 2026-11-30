@@ -1,0 +1,12 @@
+[Unit]
+Description=A14 bench update check: commit or abandon a tryboot
+After=bench-gadget.service ssh.service network.target
+Wants=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bench update check
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,3 @@
+# The USB data port is a device (gadget) port, not a host port.
+dtoverlay=dwc2,dr_mode=peripheral
+dtoverlay=

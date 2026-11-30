@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Runs on every boot and does what is missing, so it acts on the first boot
+of a new card: makes the SSH host keys on the settings partition (so the
+Pi's private host keys never exist on another computer) and grows /srv/bench
+to the end of the card. It writes nothing to the root."""
+
+import grp
+import os
+import subprocess
+import sys
+
+SETTINGS = "/etc/bench-settings"
+KEY_DIR = SETTINGS + "/ssh"
+KEY_TYPES = ("ed25519", "ecdsa", "rsa")
+BENCH = "/srv/bench"
+
+
+def run(*cmd, **kw):
+    print("bench-firstboot: " + " ".join(cmd), flush=True)
+    return subprocess.run(cmd, check=True, text=True, **kw)
+
+
+def output(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def host_keys():
+    missing = [t for t in KEY_TYPES if not os.path.exists("%s/ssh_host_%s_key" % (KEY_DIR, t))]
+    if not missing:
+        return
+    run("mount", "-o", "remount,rw", SETTINGS)
+    try:
+        os.makedirs(KEY_DIR, mode=0o700, exist_ok=True)
+        for t in missing:
+            key = "%s/ssh_host_%s_key" % (KEY_DIR, t)
+            for f in (key, key + ".pub"):
+                if os.path.exists(f):
+                    os.remove(f)
+            run("ssh-keygen", "-q", "-t", t, "-N", "", "-C", "", "-f", key)
+            os.chmod(key, 0o600)
+            os.chmod(key + ".pub", 0o600)
+        fd = os.open(KEY_DIR, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+    finally:
+        os.sync()
+        run("mount", "-o", "remount,ro", SETTINGS)
+
+
+def grow_bench():
+    if not os.path.ismount(BENCH):
+        print("bench-firstboot: %s is not mounted; not growing it" % BENCH, flush=True)
+        return
+    part = output("findmnt", "-n", "-o", "SOURCE", BENCH)
+    name = os.path.basename(part)
+    disk_name = output("lsblk", "-n", "-o", "PKNAME", part)
+    disk = "/dev/" + disk_name
+    num = open("/sys/class/block/%s/partition" % name).read().strip()
+    start = int(open("/sys/class/block/%s/start" % name).read())
+    size = int(open("/sys/class/block/%s/size" % name).read())
+    disk_size = int(open("/sys/class/block/%s/size" % disk_name).read())
+    # Already reaching the end of the card (within 4 MiB of alignment): done.
+    if disk_size - (start + size) >= 8192:
+        run("sfdisk", "--no-reread", "--no-tell-kernel", "-N", "3", disk, input=", +\n")
+        run("sfdisk", "--no-reread", "--no-tell-kernel", "-N", num, disk, input=", +\n")
+        run("partx", "-u", disk)
+    blocks = int(output("dumpe2fs", "-h", part).split("Block count:")[1].split()[0])
+    bsize = int(output("dumpe2fs", "-h", part).split("Block size:")[1].split()[0])
+    if blocks * bsize < int(open("/sys/class/block/%s/size" % name).read()) * 512 - (8 << 20):
+        run("resize2fs", part)
+    # Group sudo may copy drive images and updates in over scp.
+    sudo_gid = grp.getgrnam("sudo").gr_gid
+    for d in ("drives", "update"):
+        path = os.path.join(BENCH, d)
+        os.makedirs(path, exist_ok=True)
+        os.chown(path, 0, sudo_gid)
+        os.chmod(path, 0o2775)
+
+
+def main():
+    host_keys()
+    grow_bench()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

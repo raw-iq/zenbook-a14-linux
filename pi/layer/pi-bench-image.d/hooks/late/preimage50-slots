@@ -1,0 +1,29 @@
+#!/bin/bash
+# Runs after config.txt and cmdline.txt are assembled: moves the slot's boot
+# files (kernel, initramfs, device trees, overlays, cmdline.txt) into a/ on the
+# boot partition, keeps the firmware at the top, points config.txt at a/
+# (os_prefix), and records the image name and build in a/bench-version.
+
+set -eu
+
+fw=$1/boot/firmware
+slot=$fw/a
+
+mkdir -p "$slot"
+shopt -s nullglob
+for f in "$fw"/kernel*.img "$fw"/initramfs* "$fw"/*.dtb "$fw"/cmdline.txt; do
+   mv "$f" "$slot/"
+done
+mv "$fw/overlays" "$slot/overlays"
+[ -f "$slot/cmdline.txt" ] || die "no cmdline.txt in $fw"
+ls "$slot"/kernel*.img > /dev/null || die "no kernel in $fw"
+
+cat >> "$fw/config.txt" << EOF2
+
+[all]
+# Slot A: kernel, initramfs, device trees, overlays and cmdline.txt from a/
+os_prefix=a/
+EOF2
+
+echo "$IGconf_bench_version" > "$slot/bench-version"
+msg "slots: a/ holds $(ls "$slot" | grep -v overlays | tr '\n' ' ')"

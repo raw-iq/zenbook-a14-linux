@@ -1,0 +1,3 @@
+# bench-firstboot puts the flashed user in group sudo. The user has no
+# password, login is by SSH key only, and bench needs root.
+%sudo ALL=(ALL:ALL) NOPASSWD: ALL

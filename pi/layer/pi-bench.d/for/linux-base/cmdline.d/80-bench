@@ -1,0 +1,1 @@
+-rw ro init=/usr/local/sbin/bench-overlay-init panic=10

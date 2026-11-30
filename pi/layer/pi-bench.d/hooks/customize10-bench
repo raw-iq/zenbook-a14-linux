@@ -1,0 +1,28 @@
+#!/bin/bash
+# Installs the bench command and enables the bench services.
+
+set -eu
+
+root=$1
+
+install -D -m 0755 "$LAYER_DIR/../bench.py" "$root/usr/local/bin/bench"
+chmod 0755 "$root"/usr/local/sbin/bench-*
+chmod 0440 "$root/etc/sudoers.d/010_bench"
+
+# Mount points: the settings partition (read-only, see the image layer's
+# fstab) and /srv/bench, which flash.py makes on the card.
+mkdir -p "$root/etc/bench-settings" "$root/srv/bench"
+
+# mDNS: avahi publishes the host name on Wi-Fi only, without the workstation
+# record.
+sed -i -e 's/^#\?allow-interfaces=.*/allow-interfaces=wlan0/' \
+   -e 's/^#\?publish-workstation=.*/publish-workstation=no/' "$root/etc/avahi/avahi-daemon.conf"
+grep -q '^allow-interfaces=wlan0$' "$root/etc/avahi/avahi-daemon.conf"
+
+# Host keys come from the settings partition (bench settings apply), not from
+# a key generator in the overlay.
+chroot "$root" systemctl mask ssh-hostkeys-generate.service
+
+chroot "$root" systemctl enable bench-gadget.service bench-serial.service bench-firstboot.service \
+   bench-settings.service bench-update-check.service wpa_supplicant@wlan0.service
+chroot "$root" systemctl disable wpa_supplicant.service

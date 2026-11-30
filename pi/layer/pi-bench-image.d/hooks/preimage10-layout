@@ -1,0 +1,29 @@
+#!/bin/bash
+# Writes the genimage layout, the fstab and the root= argument (slot A,
+# partition 5) for one MBR disk signature. flash.py copies the signature to
+# the card; bench update names the other slot's root with the card's own.
+
+set -eu
+
+fs=$1
+genimg_in=$2
+
+sig=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
+[[ $sig =~ ^[0-9a-f]{8}$ && $sig != 00000000 ]] || die "bad disk signature '$sig'"
+
+mkdir -p "$LAYER_WORKDIR/for/linux-base/cmdline.d"
+echo "-root=* root=PARTUUID=${sig}-05" > "$LAYER_WORKDIR/for/linux-base/cmdline.d/50-root"
+
+# By label, so the same fstab serves both slots on any card. The root is not
+# listed: the kernel mounts it read-only and bench-overlay-init puts the RAM
+# overlay over it.
+cat > "$fs/etc/fstab" << EOF2
+LABEL=BENCH-BOOT      /boot                vfat  defaults,noatime                0  2
+LABEL=bench-settings  /etc/bench-settings  ext4  ro,nosuid,nodev,noexec,noatime  0  2
+LABEL=bench           /srv/bench           ext4  defaults,noatime,nofail         0  2
+EOF2
+
+sed -e "s|<IMAGE_NAME>|$IGconf_image_name|g" \
+    -e "s|<IMAGE_SUFFIX>|$IGconf_image_suffix|g" \
+    -e "s|<DISK_SIGNATURE>|0x$sig|g" \
+    "$LAYER_DOTD/genimage.cfg.in" > "$genimg_in/genimage.cfg"

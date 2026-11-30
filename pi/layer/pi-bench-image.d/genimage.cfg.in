@@ -1,0 +1,61 @@
+# The card layout of specs/PI-BENCH.md as far as the image carries it. Offsets
+# are fixed: flash.py and bench update rely on them.
+#   1 boot      4 MiB +  512 MiB
+#   2 settings  516 MiB + 32 MiB, label bench-settings, empty
+#   3 extended  from 548 MiB (the EBR of partition 5)
+#   5 root A    549 MiB, only as large as its contents
+image <IMAGE_NAME>.<IMAGE_SUFFIX> {
+   hdimage {
+      align = 1M
+      partition-table-type = "mbr"
+      extended-partition = 3
+      disk-signature = <DISK_SIGNATURE>
+   }
+
+   partition boot {
+      partition-type = 0xC
+      image = boot.vfat
+      bootable = true
+      offset = 4M
+      size = 512M
+   }
+
+   partition settings {
+      partition-type = 0x83
+      image = settings.ext4
+      offset = 516M
+      size = 32M
+   }
+
+   partition root {
+      partition-type = 0x83
+      image = root.ext4
+      offset = 549M
+   }
+}
+
+image boot.vfat {
+   vfat {
+      label = "BENCH-BOOT"
+   }
+   size = 512M
+   mountpoint = "/boot/firmware"
+}
+
+image settings.ext4 {
+   ext4 {
+      label = "bench-settings"
+      use-mke2fs = true
+   }
+   size = 32M
+   mountpoint = "/etc/bench-settings"
+}
+
+image root.ext4 {
+   ext4 {
+      label = "bench-root"
+      use-mke2fs = true
+   }
+   size = 120%
+   mountpoint = "/"
+}
