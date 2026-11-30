@@ -1,0 +1,46 @@
+#!/bin/sh
+# Menu entries for the ASUS Zenbook A14 (UX3407NA) kernels, installed by setup/a14-setup.py.
+# Lists every installed A14 kernel (release names ending in -a14 or containing -a14-), newest
+# first, each with its device tree (/boot/dtb-<release>) and the kernel parameters the A14
+# needs. /etc/default/grub.d/90-a14.cfg makes the newest of them the default entry.
+set -e
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+. "$pkgdatadir/grub-mkconfig_lib"
+
+# The unit tests point this at a made-up /boot.
+boot="${A14_GRUB_BOOT:-/boot}"
+
+# The distribution's options, plus the parameters the A14 needs, each once.
+opts=""
+for o in ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT} \
+    clk_ignore_unused pd_ignore_unused regulator_ignore_unused arm64.nopauth; do
+  case " $opts " in *" $o "*) ;; *) opts="$opts $o" ;; esac
+done
+opts="${opts# }"
+
+boot_device="$(${grub_probe} --target=device "$boot")"
+rel_boot="$(make_system_path_relative_to_its_root "$boot")"
+rel_boot="${rel_boot%/}"
+
+for linux in $(ls -d "$boot"/vmlinuz-*-a14 "$boot"/vmlinuz-*-a14-* 2>/dev/null | sort -V -r); do
+  version="${linux#"$boot"/vmlinuz-}"
+  if [ ! -f "$boot/initrd.img-$version" ] || [ ! -f "$boot/dtb-$version" ]; then
+    echo "Skipping A14 kernel $version: initrd or dtb missing" >&2
+    continue
+  fi
+  echo "Found A14 kernel: $linux (dtb-$version)" >&2
+  cat <<EOT
+menuentry 'Ubuntu, with Linux $version (A14)' --class ubuntu --class gnu-linux --class os \$menuentry_id_option 'a14-$version' {
+	insmod gzio
+$(prepare_grub_to_access_device "$boot_device" | sed -e "s/^/\t/")
+	echo	'Loading Linux $version ...'
+	linux	$rel_boot/vmlinuz-$version root=${GRUB_DEVICE} ro $opts
+	echo	'Loading initial ramdisk ...'
+	initrd	$rel_boot/initrd.img-$version
+	echo	'Loading device tree ...'
+	devicetree	$rel_boot/dtb-$version
+}
+EOT
+done

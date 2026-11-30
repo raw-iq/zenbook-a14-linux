@@ -1,0 +1,3 @@
+# ASUS Zenbook A14 (UX3407NA), installed by setup/a14-setup.py: stop charging at 80 % and
+# resume at 75 %.
+SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", ACTION=="add", ATTR{charge_control_end_threshold}="80", ATTR{charge_control_start_threshold}="75"
