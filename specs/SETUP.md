@@ -4,10 +4,9 @@
 
 1. One command, run once after a normal install of Ubuntu Concept 26.10 Snapdragon Edition on the
    ASUS Zenbook A14 (UX3407NA), turns it into a working A14 system: the A14 kernel from this
-   repository, its device tree and boot entry, the firmware, sound, the CPU cap and the battery
-   charge limit. Without it the Concept image boots, but the display, USB-C, cameras, headset,
-   sound, Wi-Fi board data and Bluetooth board data are missing or wrong, and the laptop can reset
-   under full load.
+   repository, its device tree and boot entry, the firmware and sound. Without it the Concept
+   image boots, but the display, USB-C, cameras, headset, sound, Wi-Fi board data and Bluetooth
+   board data are missing or wrong.
 2. It changes only what it installs, keeps the Concept kernel as a fallback boot entry, and never
    touches Windows, the disk layout or disk encryption.
 3. It works with no network on the laptop: every download can be replaced by a file given on the
@@ -33,7 +32,7 @@ does not copy its code.
 | `a14-setup.py install` | Do everything in Steps; needs root. Running it again on a set-up laptop changes nothing that is already in place and says so per step. |
 | `a14-setup.py install --dry-run` | Check, download and build, then print what would be installed where; write nothing outside its cache. |
 | `a14-setup.py status` | Per step: in place or not, and the installed kernel releases. |
-| `a14-setup.py uninstall` | Remove what this script installed (from its manifest), uninstall the firmware with `a14-firmware.py uninstall`, make the Concept kernel the default entry again and rebuild GRUB. Kernel packages installed by this script are removed too, except the running kernel. |
+| `a14-setup.py uninstall` | Remove what this script installed (from its manifest), uninstall the firmware with `a14-firmware.py uninstall`, rebuild GRUB, which makes the Concept kernel the default entry again. Kernel packages installed by this script are removed too. Refuses with one line of reason while an A14 kernel is running: boot the Concept kernel first. |
 
 Options for a laptop without network: `--kernel FILE` (a `linux-image` package built by this
 repository's kernel workflow), `--firmware-package FILE` (passed to `a14-firmware.py` as
@@ -49,13 +48,12 @@ firmware script.
    kernel workflow (see Kernel releases), or take `--kernel`; check its SHA-256 against the
    release's; install it with `dpkg -i`. Copy the release's A14 device tree to
    `/boot/dtb-<release>`.
-3. **Boot entry:** install `/etc/grub.d/09_a14-kernel` (from `setup/grub/`), which lists every
-   installed A14 kernel (release names ending in `-a14` or containing `-a14-`) with its `devicetree`
-   line and the kernel parameters the A14 needs (`clk_ignore_unused pd_ignore_unused
-   regulator_ignore_unused arm64.nopauth`), newest first. The name `09_` puts these entries at the
-   top of the menu, before the Concept kernel (`10_linux`) and Windows. Set
-   `GRUB_DEFAULT` to the newest A14 entry and show the menu for 3 s
-   (`/etc/default/grub.d/90-a14.cfg`), so the Concept kernel stays one key press away.
+3. **Boot entry:** Ubuntu's `10_linux` lists the A14 kernel and adds its `devicetree` line
+   from `/boot/dtb-<release>`; the A14 kernel needs no parameters beyond the Concept's own. Install
+   `/etc/default/grub.d/90-a14.cfg` (from `setup/grub/`), which sets `GRUB_TOP_LEVEL` to the newest
+   installed A14 kernel (release name ending in `-a14` or containing `-a14-`) that has its initrd
+   and device tree, so it is the default entry even after a newer Concept kernel is installed. The
+   Concept kernel stays in "Advanced options for Ubuntu".
 4. **Firmware:** `a14-firmware.py install` (with `--package` if given).
 5. **Sound:** build the A14 topology `GLYMUR-ASUS-Zenbook-A14-UX3407NA-tplg.bin` from
    [linux-msm/audioreach-topology](https://github.com/linux-msm/audioreach-topology) at a commit
@@ -63,16 +61,11 @@ firmware script.
    `--topology-source`), with `m4` and `alsatplg`, into `/lib/firmware/updates/qcom/glymur/`.
    Install the A14 UCM files (from `setup/ucm/`) beside `alsa-ucm-conf`'s files without changing
    any package file. The speaker gain ceiling is in the kernel, not here.
-6. **CPU cap:** the cap to 2.2 GHz with the schedutil governor, applied by a systemd unit and,
-   earlier, by a dracut hook that runs before udev (files from `setup/cpu-cap/`). The laptop reset
-   twice under full load at higher clocks.
-7. **Battery and Wi-Fi:** a udev rule that stops charging at 80 % and resumes at 75 %
-   (`charge_control_end_threshold`, `charge_control_start_threshold` on `qcom-battmgr-bat`); the
-   Wi-Fi regulatory domain (`options cfg80211 ieee80211_regdom=<CC>`).
-8. **Initramfs and GRUB:** rebuild the initramfs of the new kernel with dracut (it must hold the
-   DSP firmware and the CPU cap hook; checked with `lsinitrd`), then `update-grub`, then check that
+6. **Wi-Fi:** the regulatory domain (`options cfg80211 ieee80211_regdom=<CC>`).
+7. **Initramfs and GRUB:** rebuild the initramfs of the new kernel with dracut (it must hold the
+   DSP firmware; checked with `lsinitrd`), then `update-grub`, then check that
    the first entry is the new A14 kernel and the Concept entry is still there.
-9. **Manifest:** `/var/lib/a14-setup/manifest.json` lists every file installed, every package
+8. **Manifest:** `/var/lib/a14-setup/manifest.json` lists every file installed, every package
    installed and every setting changed, with what was there before; `status` and `uninstall` use
    only it.
 
@@ -186,6 +179,18 @@ masked suspend. The test install puts these back. The lab's GRUB setting (`GRUB_
 is not put back: the new install boots setup's default, the newest A14 kernel, as a user's
 laptop would, and test kernels are booted once with `grub-reboot`.
 
+The battery charge limit is the user's choice, made in GNOME Settings (Power, "Preserve Battery
+Health"), which sets `charge_control_start_threshold` and `charge_control_end_threshold` through
+UPower.
+
+## Later
+
+- **CPU clock under full load.** The community image
+  [kernelzeroday/zenbook-a14-x2-debian](https://github.com/kernelzeroday/zenbook-a14-x2-debian)
+  reports instant resets under full load at full clocks, cause unknown, and caps the CPU at
+  2.2 GHz. Nothing has been seen on this laptop, and setup installs no cap. To be tested with
+  sustained CPU and GPU load on AC and on battery, the watchdog recovering a hang.
+
 ## Documentation
 
 `docs/setup.md`, titled "Setting up Linux on the Zenbook A14", addresses the reader directly:
@@ -207,8 +212,8 @@ Tests run in their numbered order. All of them are unattended: none needs the ow
 
 1. Unit tests in the workflow (`setup/test_a14_setup.py`, made-up data, no
    firmware, no network beyond a local test server): the checks refuse a wrong model, BIOS and
-   distribution; the GRUB script lists A14 kernels newest first with the device tree and
-   parameters; the manifest records and `uninstall` restores the previous state; a second
+   distribution; the GRUB setting picks the newest A14 kernel that has its initrd and device
+   tree, against made-up `/boot` contents; the manifest records and `uninstall` restores the previous state; a second
    `install` changes nothing.
 2. On the lab A14 (already set up by hand): `install --dry-run` reports every step
    as in place or names the difference; nothing is written.
@@ -218,10 +223,11 @@ Tests run in their numbered order. All of them are unattended: none needs the ow
 4. With the Pi bench providing the network (or a USB Ethernet adapter),
    `a14-setup.py install` runs to the end; after the reboot the A14 kernel is running and display,
    USB-C data, Wi-Fi, Bluetooth, both cameras, the sound card with the speaker gain ceiling, the
-   keyboard backlight, the CPU cap and the charge limit work; the Concept kernel still boots from
-   the menu.
-5. `status` reports every step in place. `uninstall` and a reboot bring back the
-   Concept kernel as the default with nothing of this script left except the running state; a
+   keyboard backlight work; the A14 entry has the `devicetree` line and no `arm64.nopauth`; the
+   Concept kernel still boots from the menu.
+5. `status` reports every step in place. `uninstall` refuses on the A14 kernel; booted once
+   into the Concept kernel with `grub-reboot`, `uninstall` and a reboot leave the Concept kernel
+   as the default with nothing of this script left except the running state; a
    second `install` sets it up again.
 6. The same run with no network and the three files given on the command line
    reaches the same state.
