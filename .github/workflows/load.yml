@@ -1,0 +1,41 @@
+# Runs the unit tests of the load test (load/test_load_test.py) with the system python3. The tests
+# use made-up data only and need no SSH; they run in a network namespace that has only the
+# loopback interface.
+name: load
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'load/**'
+      - '.github/workflows/load.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: load-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Tools
+        run: /usr/bin/python3 --version
+
+      - name: Run the unit tests with no network but loopback
+        run: |
+          sudo unshare --net -- sh -c '
+            ip link set lo up
+            runuser -u "$SUDO_USER" -- /usr/bin/python3 -I load/test_load_test.py -v
+          '
