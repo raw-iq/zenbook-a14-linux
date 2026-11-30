@@ -162,9 +162,9 @@ open(image, "w").write("\n".join(lines) + "\n")
 
 FAKE_LSINITRD = '#!/bin/sh\ncat "$1"\n'
 
-# update-grub as Ubuntu's 10_linux makes the menu: the top-level "Ubuntu" entry boots
-# GRUB_TOP_LEVEL (else the newest kernel) with the devicetree line of /boot/dtb-<release>, and
-# "Advanced options" lists every kernel.
+# update-grub as Ubuntu's 10_linux makes the menu: the top-level "Ubuntu" entry boots the
+# highest kernel version with the devicetree line of /boot/dtb-<release>, and "Advanced options"
+# lists every kernel.
 FAKE_UPDATE_GRUB = r'''#!/bin/sh
 set -e
 R=$A14_FAKE_ROOT
@@ -180,7 +180,6 @@ entry() {
   echo "$2}"
 }
 top=$(cd "$R/boot" && ls -d vmlinuz-* 2>/dev/null | sort -V -r | head -n 1)
-[ -n "$GRUB_TOP_LEVEL" ] && [ -e "$R$GRUB_TOP_LEVEL" ] && top=${GRUB_TOP_LEVEL#/boot/}
 {
   if [ "$GRUB_DEFAULT" = saved ]; then
     echo '   set default="${saved_entry}"'
@@ -414,28 +413,6 @@ class CheckTests(Case):
         self.assertIn("is not a firmware package a14-firmware.py has tested", out)
 
 
-class GrubTests(Case):
-    def boot_with(self, kernels):
-        boot = self.tmp / "grubtest/boot"
-        for release, complete in kernels:
-            write(boot / f"vmlinuz-{release}", b"k")
-            if complete:
-                write(boot / f"initrd.img-{release}", b"i")
-                write(boot / f"dtb-{release}", b"d")
-        return boot
-
-    def test_grub_config_makes_the_newest_complete_a14_kernel_the_top_entry(self):
-        boot = self.boot_with([(CONCEPT, True), ("7.5.0-1001-qcom-x1e", True),
-                               ("7.4.0-rc4-a14-main-3", True), ("7.4.0-rc4-a14-main-12", True),
-                               ("7.4.0-rc4-a14-main-20", False)])
-        script = (f'GRUB_DEFAULT=0\n. "{HERE}/grub/90-a14.cfg"\n'
-                  'echo "$GRUB_DEFAULT|$GRUB_TOP_LEVEL|${GRUB_TIMEOUT-unset}"\n')
-        out = subprocess.run(["sh", "-c", script], env=dict(os.environ, A14_GRUB_BOOT=str(boot)),
-                             capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual(out, "0|/boot/vmlinuz-7.4.0-rc4-a14-main-12|unset")
-        self.assertNotIn("arm64.nopauth", (HERE / "grub/90-a14.cfg").read_text())
-
-
 class InstallTests(Case):
     def test_dry_run_writes_nothing_under_the_root(self):
         before = snapshot(self.root)
@@ -488,7 +465,7 @@ class InstallTests(Case):
                                                  "version": "7.4.0-rc4-3"}])
         paths = {item["path"]: item for item in manifest["files"]}
         self.assertEqual(set(paths), {
-            f"/boot/dtb-{RELEASE}", "/etc/default/grub.d/90-a14.cfg",
+            f"/boot/dtb-{RELEASE}",
             setup.TOPOLOGY_TARGET, f"{setup.UCM}/Qualcomm/glymur/{setup.UCM_CARD}",
             f"{setup.UCM}/Qualcomm/glymur/A14-UX3407NA-HiFi.conf",
             f"{setup.UCM}/conf.d/glymur/{setup.UCM_LONG_NAME}.conf",
@@ -497,7 +474,7 @@ class InstallTests(Case):
         self.assertEqual(regdom["before"]["kind"], "file")
         self.assertEqual((r / regdom["before"]["backup"].lstrip("/")).read_text(),
                          "options cfg80211 ieee80211_regdom=DE\n")
-        self.assertIsNone(paths["/etc/default/grub.d/90-a14.cfg"]["before"])
+        self.assertIsNone(paths[setup.TOPOLOGY_TARGET]["before"])
         self.assertEqual(manifest["firmware"], {"before": "not installed",
                                                 "package": "V1.1.0.0"})
 

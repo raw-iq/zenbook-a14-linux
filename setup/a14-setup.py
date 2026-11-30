@@ -58,7 +58,6 @@ STEPS = {1: "checks", 2: "kernel", 3: "boot entry", 4: "firmware", 5: "sound", 6
 
 # Files from setup/ per step: (source under setup/, target, mode).
 FILES = {
-    3: [("grub/90-a14.cfg", "/etc/default/grub.d/90-a14.cfg", 0o644)],
     5: [(f"ucm/{UCM_CARD}", f"{UCM}/Qualcomm/glymur/{UCM_CARD}", 0o644),
         ("ucm/A14-UX3407NA-HiFi.conf", f"{UCM}/Qualcomm/glymur/A14-UX3407NA-HiFi.conf", 0o644)],
 }
@@ -537,14 +536,17 @@ def concept_kernels():
 
 
 def step_boot_entry(ctx):
-    notes = [put_file(ctx, 3, target, ctx.setup_file(source), mode)
-             for source, target, mode in FILES[3]]
+    """Nothing to install: 10_linux lists the A14 kernel with its devicetree line and makes the
+    highest kernel version the default, so the A14 kernel must sort above the Concept kernel."""
     concept = concept_kernels()
-    fallback = f"Concept kernel {concept[0]} in the advanced options" if concept else \
-        "no Concept kernel installed, so no fallback entry"
-    if any(notes):
-        notes.append(fallback)
-    step_line(3, notes, fallback)
+    if not concept:
+        step_line(3, ["no Concept kernel installed, so no fallback entry"])
+    elif version_key(ctx.release) > version_key(concept[0]):
+        step_line(3, [], f"10_linux lists {ctx.release} above the Concept kernel {concept[0]}, "
+                         f"which stays in the advanced options")
+    else:
+        step_line(3, [f"{ctx.release} sorts below the Concept kernel {concept[0]}, so 10_linux "
+                      f"would not make it the default"])
 
 
 def firmware_state(ctx):

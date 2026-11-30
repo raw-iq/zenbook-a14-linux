@@ -82,9 +82,9 @@ It prints one line per step:
    firmware; anything else is refused with the reason,
 2. **kernel:** the A14 kernel package of the newest release, checked against the release's
    `SHA256SUMS`, installed with `dpkg`, and its device tree in `/boot/dtb-<release>`,
-3. **boot entry:** `/etc/default/grub.d/90-a14.cfg`, which makes the top "Ubuntu" entry, the
-   default, boot the newest A14 kernel; Ubuntu's own GRUB script adds its device tree. The
-   Concept kernel stays under "Advanced options for Ubuntu",
+3. **boot entry:** nothing to install: Ubuntu's own GRUB script lists the A14 kernel with its
+   device tree, and as the highest kernel version it is the top "Ubuntu" entry, the default.
+   The Concept kernel stays under "Advanced options for Ubuntu",
 4. **firmware:** `firmware/a14-firmware.py install` (see [firmware.md](firmware.md)),
 5. **sound:** the A14 topology built from audioreach-topology, and the A14 UCM files beside
    alsa-ucm-conf's,
