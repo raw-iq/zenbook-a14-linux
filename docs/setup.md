@@ -55,8 +55,14 @@ the USB stick.
 ## Running the setup
 
 The script needs Python 3, `m4`, `alsatplg` (package `alsa-utils`), 7-Zip (package `7zip`),
-`dracut` and GRUB. If one is missing, the first step names it; install it with `apt` while you
-have the wired network. Then run:
+`dracut` and GRUB. The Concept image has all of them except `m4` and 7-Zip, so install those two
+while you have the wired network:
+
+```
+sudo apt install m4 7zip
+```
+
+If a program is missing, the first step names it. Then run:
 
 ```
 sudo python3 setup/a14-setup.py install
