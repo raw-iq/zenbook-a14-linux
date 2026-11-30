@@ -621,7 +621,7 @@ def bundle_prerequisites(path):
 
 def verify_bundle_on_pi(bundle, url):
     """git bundle verify on the Pi, in a scratch repository that holds the bundle's
-    prerequisite commits, fetched one commit deep from the repository's remote."""
+    prerequisite commits, fetched without their trees from the repository's remote."""
     if not shutil.which("git"):
         raise Failure("git is not on the Pi (the bench image carries it, see PI-BENCH.md)")
     scratch = WORK / "bundle-check"
@@ -630,8 +630,9 @@ def verify_bundle_on_pi(bundle, url):
     try:
         subprocess.run(["git", "init", "-q", str(scratch)], check=True)
         for commit in prerequisites:
+            # The commit only: a whole kernel tree does not fit in the Pi's memory.
             result = subprocess.run(["git", "-C", str(scratch), "fetch", "-q", "--depth", "1",
-                                     url, commit], stdout=subprocess.PIPE,
+                                     "--filter=tree:0", url, commit], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True)
             if result.returncode != 0:
                 raise Failure(f"cannot fetch {commit} from {url} to check {bundle.name}: "
