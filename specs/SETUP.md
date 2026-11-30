@@ -49,10 +49,11 @@ firmware script.
    kernel workflow (see Kernel releases), or take `--kernel`; check its SHA-256 against the
    release's; install it with `dpkg -i`. Copy the release's A14 device tree to
    `/boot/dtb-<release>`.
-3. **Boot entry:** install `/etc/grub.d/42_a14-kernel` (from `setup/grub/`), which lists every
+3. **Boot entry:** install `/etc/grub.d/09_a14-kernel` (from `setup/grub/`), which lists every
    installed A14 kernel (release names ending in `-a14` or containing `-a14-`) with its `devicetree`
    line and the kernel parameters the A14 needs (`clk_ignore_unused pd_ignore_unused
-   regulator_ignore_unused arm64.nopauth`), newest first, before the Concept kernel. Set
+   regulator_ignore_unused arm64.nopauth`), newest first. The name `09_` puts these entries at the
+   top of the menu, before the Concept kernel (`10_linux`) and Windows. Set
    `GRUB_DEFAULT` to the newest A14 entry and show the menu for 3 s
    (`/etc/default/grub.d/90-a14.cfg`), so the Concept kernel stays one key press away.
 4. **Firmware:** `a14-firmware.py install` (with `--package` if given).
@@ -126,8 +127,13 @@ the Pi and the laptop already hold:
 Passwords and hashes go to the laptop on SSH's standard input, never in a command line, and are
 never printed or logged.
 
-1. Copy the laptop's `~/notes/log.md` and `/var/log/installer/autoinstall-user-data` to
-   `/srv/bench` (the wipe deletes them), record the partition table, and turn on network sharing.
+1. Back up the laptop to `/srv/bench/backup/<date>/` on the Pi, since the wipe deletes it: the
+   paths given with `--backup` (repeatable) as one tar archive; for each git repository given
+   with `--bundle`, the branches that exist on none of its remotes as a git bundle; the lab
+   settings files (see Not in setup); and `/var/log/installer/`, whose `autoinstall-user-data` is
+   the recorded configuration. The archive and the recorded configuration are mode 0600. The
+   script checks each archive and bundle (`tar -t`, `git bundle verify`) before it goes on. Then
+   record the partition table and turn on network sharing.
 2. Download the Concept image named in Starting point to `/srv/bench/drives/` and check it against
    the SHA-256 pinned in the script (the image directory publishes no checksums, so the pin is
    taken from the first download and changes only with the image name). Load it as the bench
@@ -143,13 +149,15 @@ never printed or logged.
 5. Run the Concept installer over SSH with an autoinstall configuration: the recorded one from
    step 1, with the storage changed to one ext4 root in the free space, no encryption, and the EFI
    system partition kept and not formatted. Every other partition is `preserve: true`. The
-   configuration goes to the running installer (its server listens on a local socket in the live
-   session). If this image's installer does not take a configuration once it is running, the
-   script instead adds the configuration as `autoinstall.yaml` to a copy of the image with
-   `xorriso` (then added to the Pi image) and boots that copy in step 2; the build report says
-   which way works.
-6. The configuration's late commands install the SSH server with the keys and put back the lab
-   settings (see Not in setup). After the installer's reboot, wait for SSH on the new install
+   running installer (its server listens on a local socket in the live session) takes the
+   configuration section by section and has no late commands, so the script posts each section,
+   starts the install, and once the installer reports it done, runs the late commands itself
+   over SSH in the new root before the reboot. If this does not work on the image, the script
+   instead adds the configuration as `autoinstall.yaml` to a copy of the image with `xorriso`
+   (then added to the Pi image) and boots that copy in step 2; the build report says which way
+   works.
+6. The late commands install the SSH server with the keys and put back the lab settings (see Not
+   in setup). After the installer's reboot, wait for SSH on the new install
    (default 60 min), write the Wi-Fi profiles, eject the bench drive, remove the one-time boot entry if it is still there,
    and check: the Concept kernel is running, Windows is still in the firmware's boot list and its
    partitions are unchanged.
@@ -157,7 +165,9 @@ never printed or logged.
 ## Not in setup
 
 The lab settings of the test laptop stay out: watchdog and panic parameters, passwordless sudo,
-masked suspend, the saved GRUB default for test kernels.
+masked suspend. The test install puts these back. The lab's GRUB setting (`GRUB_DEFAULT=saved`)
+is not put back: the new install boots setup's default, the newest A14 kernel, as a user's
+laptop would, and test kernels are booted once with `grub-reboot`.
 
 ## Documentation
 
