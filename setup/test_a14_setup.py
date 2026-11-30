@@ -166,7 +166,7 @@ open(image, "w").write("\n".join(lines) + "\n")
 FAKE_LSINITRD = '#!/bin/sh\ncat "$1"\n'
 
 # update-grub: the default and a top-level entry as grub-mkconfig makes them, then the real
-# 42_a14-kernel from the root, with a stub grub-mkconfig_lib.
+# 09_a14-kernel from the root, with a stub grub-mkconfig_lib.
 FAKE_UPDATE_GRUB = r'''#!/bin/sh
 set -e
 R=$A14_FAKE_ROOT
@@ -179,6 +179,7 @@ top=$(ls -d "$R"/boot/vmlinuz-* 2>/dev/null | sort -V -r | head -n 1)
 top=/boot/${top#"$R"/boot/}
 [ -n "$GRUB_TOP_LEVEL" ] && [ -e "$R$GRUB_TOP_LEVEL" ] && top=$GRUB_TOP_LEVEL
 {
+  for x in "$R"/etc/grub.d/0*; do [ -x "$x" ] && sh "$x"; done
   if [ "$GRUB_DEFAULT" = saved ]; then
     echo '   set default="${saved_entry}"'
   else
@@ -187,7 +188,7 @@ top=/boot/${top#"$R"/boot/}
   echo "menuentry 'Ubuntu' --class ubuntu \$menuentry_id_option 'gnulinux-simple-fake' {"
   echo "	linux	${top#/boot} root=/dev/fake-root ro $GRUB_CMDLINE_LINUX_DEFAULT"
   echo "}"
-  for x in "$R"/etc/grub.d/*; do [ -x "$x" ] && sh "$x"; done
+  for x in "$R"/etc/grub.d/[1-9]*; do [ -x "$x" ] && sh "$x"; done
 } > "$R/boot/grub/grub.cfg"
 echo "update-grub" >> "$A14_FAKE_LOG"
 '''
@@ -435,7 +436,7 @@ class GrubTests(Case):
                    GRUB_CMDLINE_LINUX="clk_ignore_unused pd_ignore_unused "
                                       "regulator_ignore_unused",
                    GRUB_CMDLINE_LINUX_DEFAULT="quiet splash console=tty0")
-        result = subprocess.run(["sh", str(HERE / "grub/42_a14-kernel")], env=env,
+        result = subprocess.run(["sh", str(HERE / "grub/09_a14-kernel")], env=env,
                                 capture_output=True, text=True, check=True)
         ids = setup.grub_entries(result.stdout)
         self.assertEqual(ids, ["a14-7.4.0-rc4-a14-main-12", "a14-7.4.0-rc4-a14-main-3",
@@ -501,7 +502,7 @@ class InstallTests(Case):
                          RELEASE.encode())
         self.assertEqual((r / "etc/modprobe.d/a14-regdom.conf").read_text().splitlines()[-1],
                          "options cfg80211 ieee80211_regdom=NO")
-        self.assertTrue(os.access(r / "etc/grub.d/42_a14-kernel", os.X_OK))
+        self.assertTrue(os.access(r / "etc/grub.d/09_a14-kernel", os.X_OK))
         self.assertEqual(os.readlink(r / "etc/systemd/system/sysinit.target.wants/"
                                          "a14-cpu-cap.service"),
                          "/etc/systemd/system/a14-cpu-cap.service")
@@ -523,7 +524,7 @@ class InstallTests(Case):
                                                  "version": "7.4.0-rc4-3"}])
         paths = {item["path"]: item for item in manifest["files"]}
         self.assertEqual(set(paths), {
-            f"/boot/dtb-{RELEASE}", "/etc/grub.d/42_a14-kernel", "/etc/default/grub.d/90-a14.cfg",
+            f"/boot/dtb-{RELEASE}", "/etc/grub.d/09_a14-kernel", "/etc/default/grub.d/90-a14.cfg",
             setup.TOPOLOGY_TARGET, f"{setup.UCM}/Qualcomm/glymur/{setup.UCM_CARD}",
             f"{setup.UCM}/Qualcomm/glymur/A14-UX3407NA-HiFi.conf",
             f"{setup.UCM}/conf.d/glymur/{setup.UCM_LONG_NAME}.conf",

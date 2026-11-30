@@ -345,7 +345,7 @@ class ConfigTests(Case):
         self.assertIn("RuntimeWatchdogSec=30", decoded[
             "/target/etc/systemd/system.conf.d/90-watchdog.conf"])
         self.assertIn("panic=10", decoded["/target/etc/default/grub.d/90-lab.cfg"])
-        self.assertIn("GRUB_DEFAULT=saved", decoded["/target/etc/default/grub.d/90-lab.cfg"])
+        self.assertNotIn("GRUB_DEFAULT", decoded["/target/etc/default/grub.d/90-lab.cfg"])
         for target in ti.MASKED:
             self.assertIn(f"ln -sfn /dev/null /target/etc/systemd/system/{target}.target",
                           commands)

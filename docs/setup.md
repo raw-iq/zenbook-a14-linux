@@ -76,9 +76,9 @@ It prints one line per step:
    firmware; anything else is refused with the reason,
 2. **kernel:** the A14 kernel package of the newest release, checked against the release's
    `SHA256SUMS`, installed with `dpkg`, and its device tree in `/boot/dtb-<release>`,
-3. **boot entry:** the GRUB script `/etc/grub.d/42_a14-kernel` and `/etc/default/grub.d/90-a14.cfg`,
-   which make the newest A14 kernel the default and keep the Concept kernel as the top "Ubuntu"
-   entry, with the menu shown for 3 s,
+3. **boot entry:** the GRUB script `/etc/grub.d/09_a14-kernel` and `/etc/default/grub.d/90-a14.cfg`,
+   which list the A14 kernels at the top of the menu, newest first, make the newest the default
+   and keep the Concept kernel as the "Ubuntu" entry below them, with the menu shown for 3 s,
 4. **firmware:** `firmware/a14-firmware.py install` (see [firmware.md](firmware.md)),
 5. **sound:** the A14 topology built from audioreach-topology, and the A14 UCM files beside
    alsa-ucm-conf's,
@@ -90,7 +90,7 @@ It prints one line per step:
 9. **manifest:** `/var/lib/a14-setup/manifest.json`, the list of everything it installed.
 
 It ends with `done: reboot to start <release>`. Reboot; GRUB boots the A14 kernel, and the Concept
-kernel is one key press away in the menu.
+kernel is a few key presses away in the menu.
 
 Running `install` again changes nothing that is in place and says so per step. To see what it
 would do without writing anything outside its cache, run `install --dry-run`.

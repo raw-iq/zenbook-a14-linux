@@ -61,7 +61,7 @@ STEPS = {1: "checks", 2: "kernel", 3: "boot entry", 4: "firmware", 5: "sound", 6
 
 # Files from setup/ per step: (source under setup/, target, mode).
 FILES = {
-    3: [("grub/42_a14-kernel", "/etc/grub.d/42_a14-kernel", 0o755),
+    3: [("grub/09_a14-kernel", "/etc/grub.d/09_a14-kernel", 0o755),
         ("grub/90-a14.cfg", "/etc/default/grub.d/90-a14.cfg", 0o644)],
     5: [(f"ucm/{UCM_CARD}", f"{UCM}/Qualcomm/glymur/{UCM_CARD}", 0o644),
         ("ucm/A14-UX3407NA-HiFi.conf", f"{UCM}/Qualcomm/glymur/A14-UX3407NA-HiFi.conf", 0o644)],
@@ -719,6 +719,8 @@ def grub_problems(release):
         problems.append(f"no GRUB entry {want}")
     elif a14[0] != want:
         problems.append(f"the newest A14 entry is {a14[0]}, not {want}")
+    elif entries[0] != want:
+        problems.append(f"the first GRUB entry is {entries[0]}, not {want}")
     block = re.search(r"\$menuentry_id_option\s+'" + re.escape(want) + r"'\s*\{(.*?)^\}",
                       text, re.M | re.S)
     if block and not re.search(r"^\s*devicetree\s+\S*/dtb-" + re.escape(release) + r"\s*$",
@@ -889,7 +891,6 @@ def cmd_uninstall(args):
     kept_paths = {f"/boot/dtb-{r}" for r in kept_releases}
     if kept_releases:
         kept_paths.add(GRUB_CFG_TARGET)
-        kept_paths.add("/etc/grub.d/42_a14-kernel")
     left = []
     for item in reversed(manifest["files"]):
         if item["path"] in kept_paths:
@@ -906,8 +907,9 @@ def cmd_uninstall(args):
             run(["dpkg", "--purge", package["name"]], f"dpkg --purge {package['name']}")
             say(f"removed {package['name']}")
     if kept_releases:
-        # The running A14 kernel stays, so its entry stays; the Concept kernel becomes the
-        # default again through a 90-a14.cfg that sets only the top-level entry.
+        # The running A14 kernel's package stays, but not its entry at the top of the menu; the
+        # Concept kernel becomes the first entry, the default, through a 90-a14.cfg that sets
+        # only the top-level entry.
         item = entry_for(manifest, GRUB_CFG_TARGET)
         data = (HERE / GRUB_KEPT_SOURCE).read_bytes()
         if item is not None:

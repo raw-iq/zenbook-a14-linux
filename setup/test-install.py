@@ -13,7 +13,10 @@ the Wi-Fi networks from the Pi's settings. Passwords and hashes go to the laptop
 standard input and are never printed or logged.
 
 Commands:
-  run [--from-step N] [--via api|image]   the whole test install (steps 1 to 6)
+  run [--from-step N] [--to-step N] [--via api|image] [--backup PATH]... [--bundle REPO]...
+                                          the test install (steps 1 to 6); step 1 backs the
+                                          laptop up to /srv/bench/backup/<date>/
+  key                                     make the Pi's SSH key and print its public key
   settings                                what the Pi's settings give, without secrets
   check-table RECORDED CURRENT [LSBLK]    compare two partition tables (sfdisk --json) and
                                           name the old Linux partitions step 4 would delete
@@ -38,6 +41,7 @@ from pathlib import Path
 BENCH = Path("/srv/bench")
 WORK = BENCH / "test-install"
 DRIVES = BENCH / "drives"
+BACKUP = BENCH / "backup"
 SETTINGS = Path("/etc/bench-settings")
 PI_KEY = WORK / "id_ed25519"
 LAPTOP = "10.42.0.2"
@@ -74,22 +78,35 @@ RemainAfterExit=yes
 [Install]
 WantedBy=sysinit.target
 """
-LAB_GRUB = """# Lab setup: boot the saved entry by default, show the menu for 3 s.
-GRUB_DEFAULT=saved
-GRUB_TIMEOUT_STYLE=menu
-GRUB_TIMEOUT=3
+# The panic parameters only: the lab's saved GRUB default is not put back, so the laptop boots
+# setup's default, and test kernels boot once with grub-reboot.
+LAB_GRUB = """# Lab setup: reboot after a soft lockup, a hung task or a panic.
 GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX} softlockup_panic=1 hung_task_panic=1 panic=10"
 GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX} mem_sleep_default=s2idle"
 """
 MASKED = ("sleep", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
+# The lab settings files saved in step 1 (those that exist).
+LAB_FILES = (["/etc/systemd/system.conf.d/90-watchdog.conf",
+              "/etc/systemd/system/qcom-wdt.service",
+              "/etc/systemd/system/sysinit.target.wants/qcom-wdt.service",
+              "/etc/default/grub.d/90-lab.cfg", "/etc/sudoers.d/90-lab"]
+             + [f"/etc/systemd/system/{t}.target" for t in MASKED])
 
 
 class Failure(Exception):
     """A step failed; the message is the reason."""
 
 
+# The run's log, on the Pi under /srv/bench/backup/ so it outlives the laptop's own log.
+LOG = None
+
+
 def say(*parts):
-    print(time.strftime("%H:%M:%S"), *parts, flush=True)
+    line = " ".join([time.strftime("%H:%M:%S")] + [str(p) for p in parts])
+    print(line, flush=True)
+    if LOG is not None:
+        with open(LOG, "a") as log:
+            log.write(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + line[9:] + "\n")
 
 
 # A reader for the YAML subset the installer writes (PyYAML block style): block mappings and
@@ -427,11 +444,15 @@ def redacted(config):
 
 # The laptop over SSH and the bench
 
-def ssh(user, command, data=None, check=True, timeout=600):
-    """Run command on the laptop; data (bytes) goes to its standard input."""
-    argv = ["ssh", "-i", str(PI_KEY), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+def ssh_argv(user, command):
+    return ["ssh", "-i", str(PI_KEY), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", f"{user}@{LAPTOP}", command]
+
+
+def ssh(user, command, data=None, check=True, timeout=600):
+    """Run command on the laptop; data (bytes) goes to its standard input."""
+    argv = ssh_argv(user, command)
     try:
         result = subprocess.run(argv, input=data, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=timeout)
@@ -488,10 +509,10 @@ def write_private(path, text, mode=0o600):
     os.chmod(path, mode)
 
 
-def recorded_paths():
-    return {"log": WORK / "log.md", "config": WORK / "autoinstall-user-data",
-            "table": WORK / "table.json", "lsblk": WORK / "lsblk.json",
-            "efi": WORK / "efibootmgr-before.txt"}
+def recorded_paths(folder=None):
+    folder = Path(folder or state()["backup"])
+    return {"config": folder / "autoinstall-user-data", "table": folder / "table.json",
+            "lsblk": folder / "lsblk.json", "efi": folder / "efibootmgr-before.txt"}
 
 
 def disk_path(config):
@@ -504,10 +525,97 @@ def disk_path(config):
 
 # Steps
 
-def step1_save(settings):
-    """Save the laptop's notes, recorded configuration and partition table; network sharing on."""
-    user, paths = settings["user"], recorded_paths()
-    write_private(paths["log"], ssh(user, "cat ~/notes/log.md").stdout, 0o644)
+def laptop_paths(user, paths):
+    """Absolute laptop paths, relative to / for tar; ~/ is the laptop user's home."""
+    home = ssh(user, 'printf %s "$HOME"').stdout.decode()
+    result = []
+    for path in paths:
+        path = home + path[1:] if path.startswith("~/") else path
+        if not path.startswith("/"):
+            raise Failure(f"backup path {path!r}: give it as ~/... or /...")
+        result.append(path.lstrip("/"))
+    return result
+
+
+def save_tar(user, folder, name, paths, sudo=False):
+    """Archive laptop paths into folder/name (mode 0600); check it with tar -t."""
+    target = folder / name
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    command = f"{'sudo ' if sudo else ''}tar -C / -cf - {quoted}"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        argv = ssh_argv(user, command)
+        result = subprocess.run(argv, stdout=out, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        raise Failure(f"tar of {', '.join(paths)} on the laptop failed: "
+                      f"{result.stderr.decode(errors='replace').strip()[-300:]}")
+    listing = subprocess.run(["tar", "-tf", str(target)], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    if listing.returncode != 0:
+        raise Failure(f"{target} does not read back: {listing.stderr.strip()}")
+    names = listing.stdout.splitlines()
+    missing = [p for p in paths if not any(n.rstrip("/") == p or n.startswith(p + "/")
+                                           for n in names)]
+    if missing:
+        raise Failure(f"{target} lacks {', '.join(missing)}")
+    say(f"1 saved {name}: {len(names)} entries, {target.stat().st_size} bytes, tar -t reads it")
+    return names
+
+
+# On the laptop: a bundle of the branches no remote has, verified in the repository it came
+# from; it prints the bundle's SHA-256 and heads and leaves the bundle at $1.
+BUNDLE_SCRIPT = r'''
+set -e
+cd "$2"
+neg=""
+for remote in $(git remote); do
+  for sha in $(git ls-remote "$remote" | cut -f 1 | sort -u); do
+    git cat-file -e "$sha^{commit}" 2>/dev/null && neg="$neg ^$sha"
+  done
+done
+git bundle create -q "$1" --branches $neg
+git bundle verify -q "$1" >&2
+sha256sum "$1" | cut -d " " -f 1
+git bundle list-heads "$1"
+'''
+
+
+def save_bundle(user, folder, repo):
+    """A git bundle of the branches of repo (on the laptop) that exist on none of its remotes,
+    verified with git bundle verify in the repository, copied and checked by SHA-256."""
+    name = Path(repo.rstrip("/")).name + ".bundle"
+    remote_file = f"/tmp/a14-test-install-{name}"
+    out = ssh(user, f"sh -s {shlex.quote(remote_file)} {shlex.quote(repo)}",
+              BUNDLE_SCRIPT.encode()).stdout.decode().split("\n")
+    digest, heads = out[0].strip(), [l for l in out[1:] if l.strip()]
+    target = folder / name
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(ssh(user, f"cat {remote_file} && rm -f {remote_file}").stdout)
+    if sha256_file(target) != digest:
+        raise Failure(f"{target} differs from the bundle verified on the laptop")
+    say(f"1 saved {name}: {len(heads)} branches ({', '.join(h.split('/')[-1] for h in heads)}), "
+        f"{target.stat().st_size} bytes; git bundle verify passed in {repo}, SHA-256 matches "
+        f"on the Pi")
+
+
+def step1_save(settings, backups, bundles):
+    """Back up the laptop to /srv/bench/backup/<date>/, record its partition table and the
+    firmware's boot entries; network sharing on."""
+    user = settings["user"]
+    folder = BACKUP / time.strftime("%Y-%m-%d", time.gmtime())
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(folder, 0o700)
+    save_state(backup=str(folder))
+    paths = recorded_paths(folder)
+    if backups:
+        save_tar(user, folder, "files.tar", laptop_paths(user, backups))
+    for repo in bundles:
+        save_bundle(user, folder, repo)
+    present = ssh(user, " ".join(f"[ -e {p} ] || [ -L {p} ] && echo {p};" for p in LAB_FILES)
+                  + " true").stdout.decode().split()
+    save_tar(user, folder, "lab-settings.tar", [p.lstrip("/") for p in present], sudo=True)
+    save_tar(user, folder, "installer.tar", ["var/log/installer"], sudo=True)
     write_private(paths["config"], ssh(user, "sudo cat /var/log/installer/autoinstall-user-data")
                   .stdout)
     config = parse_yaml(paths["config"].read_text())
@@ -520,8 +628,8 @@ def step1_save(settings):
                                    json.loads(paths["lsblk"].read_text()))
     save_state(disk=disk, deleted=deleted)
     bench("net", "share", "on")
-    say(f"1 saved the notes, the recorded configuration and the partition table of {disk} "
-        f"(old Linux partitions {deleted}); network sharing on")
+    say(f"1 backup verified in {folder}; partition table of {disk} recorded; old Linux "
+        f"partitions to delete: {deleted}; network sharing on")
 
 
 def download_image():
@@ -803,25 +911,37 @@ def step6_check(settings):
 def cmd_run(args):
     if os.geteuid() != 0:
         raise Failure("run needs root (the bench and the Pi's settings); run it with sudo")
+    global LOG
+    BACKUP.mkdir(parents=True, exist_ok=True)
+    LOG = BACKUP / "test-install.log"
     ensure_pi_key()
     settings = read_settings()
     step = args.from_step
-    if step <= 1:
-        step1_save(settings)
-    image = DRIVES / IMAGE_NAME
-    if step <= 2:
-        image = download_image()
-        if args.via == "image":
-            image = make_image_copy(settings, image)
-        step2_boot_image(settings, image)
-    if step <= 3:
-        step3_live_ssh(args.via)
-    if step <= 4:
-        step4_delete(settings)
-    if step <= 5:
-        step5_install(settings, args.via)
-    step6_check(settings)
-    say("done: the laptop runs a fresh Concept install")
+    say(f"run: steps {step} to {args.to_step}, via {args.via}")
+    def image():
+        path = download_image()
+        return make_image_copy(settings, path) if args.via == "image" else path
+
+    steps = {1: lambda: step1_save(settings, args.backup, args.bundle),
+             2: lambda: step2_boot_image(settings, image()),
+             3: lambda: step3_live_ssh(args.via),
+             4: lambda: step4_delete(settings),
+             5: lambda: step5_install(settings, args.via),
+             6: lambda: step6_check(settings)}
+    for number in range(step, args.to_step + 1):
+        steps[number]()
+    if args.to_step < 6:
+        say(f"stopped after step {args.to_step}; go on with --from-step {args.to_step + 1}")
+    else:
+        say("done: the laptop runs a fresh Concept install")
+    return 0
+
+
+def cmd_key(args):
+    if os.geteuid() != 0:
+        raise Failure("key needs root (/srv/bench/test-install); run it with sudo")
+    ensure_pi_key()
+    print(PI_KEY.with_suffix(".pub").read_text().strip())
     return 0
 
 
@@ -870,10 +990,20 @@ def main(argv=None):
     run = commands.add_parser("run", help="the whole test install; needs root")
     run.add_argument("--from-step", type=int, default=1, choices=range(1, 7),
                      help="resume at this step (the saved state in /srv/bench/test-install)")
+    run.add_argument("--to-step", type=int, default=6, choices=range(1, 7),
+                     help="stop after this step")
+    run.add_argument("--backup", action="append", default=[], metavar="PATH",
+                     help="a laptop path to back up in step 1 (~/... or /...); repeatable")
+    run.add_argument("--bundle", action="append", default=[], metavar="REPO",
+                     help="a git repository on the laptop whose branches that no remote has "
+                          "are saved as a bundle in step 1; repeatable")
     run.add_argument("--via", choices=("api", "image"), default="api",
                      help="give the configuration to the running installer (api) or add it to "
                           "a copy of the image (image)")
     run.set_defaults(run=cmd_run)
+    commands.add_parser("key", help="make the Pi's SSH key if needed and print its public key; "
+                                    "authorize it on the laptop before step 1"
+                        ).set_defaults(run=cmd_key)
     settings = commands.add_parser("settings", help="what the Pi's settings give, no secrets")
     settings.add_argument("--settings", metavar="DIR", help="settings directory (default "
                                                             "/etc/bench-settings)")
