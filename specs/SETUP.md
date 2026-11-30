@@ -112,9 +112,19 @@ sharing gives the laptop a network (see Network during setup), and SSH reaches t
 USB link at `10.42.0.2`. No other computer takes part.
 
 `setup/test-install.py`, one Python 3 file, standard library only, runs on the Pi from a copy of
-this repository under `/srv/bench`. The user password hash and the SSH public keys for the new
-install (the Pi's own, and any others the operator adds) are in files under `/srv/bench`, mode
-0600, given on the command line; they never enter the repository.
+this repository under `/srv/bench`. It takes no credential files; every credential comes from what
+the Pi and the laptop already hold:
+
+- **User name and SSH keys:** from the Pi's settings partition (the bench user's name and every SSH
+  key in the settings), plus the Pi's own SSH public key, so the Pi reaches the new install.
+- **Password:** the user password hash from the laptop's recorded installer configuration (step
+  1), so the laptop's login password stays the same.
+- **Wi-Fi:** the networks and passwords from the Pi's settings partition, written into the new
+  install as NetworkManager profiles (`/etc/NetworkManager/system-connections/`, mode 0600), so
+  the laptop joins Wi-Fi by itself once setup has installed the firmware.
+
+Passwords and hashes go to the laptop on SSH's standard input, never in a command line, and are
+never printed or logged.
 
 1. Copy the laptop's `~/notes/log.md` and `/var/log/installer/autoinstall-user-data` to
    `/srv/bench` (the wipe deletes them), record the partition table, and turn on network sharing.
@@ -140,7 +150,7 @@ install (the Pi's own, and any others the operator adds) are in files under `/sr
    which way works.
 6. The configuration's late commands install the SSH server with the keys and put back the lab
    settings (see Not in setup). After the installer's reboot, wait for SSH on the new install
-   (default 60 min), eject the bench drive, remove the one-time boot entry if it is still there,
+   (default 60 min), write the Wi-Fi profiles, eject the bench drive, remove the one-time boot entry if it is still there,
    and check: the Concept kernel is running, Windows is still in the firmware's boot list and its
    partitions are unchanged.
 
