@@ -609,7 +609,7 @@ def step1_save(settings, backups, bundles):
     save_state(backup=str(folder))
     paths = recorded_paths(folder)
     if backups:
-        save_tar(user, folder, "files.tar", laptop_paths(user, backups))
+        save_tar(user, folder, "files.tar", laptop_paths(user, backups), sudo=True)
     for repo in bundles:
         save_bundle(user, folder, repo)
     present = ssh(user, " ".join(f"[ -e {p} ] || [ -L {p} ] && echo {p};" for p in LAB_FILES)
@@ -776,8 +776,21 @@ def call(method, path, body=None, **query):
     if r.status != 200:
         sys.exit("%s %s: HTTP %d %s" % (method, path.split("?")[0], r.status, data[:300]))
     return json.loads(data) if data else None
-auto = json.load(sys.stdin)["autoinstall"]
+data = json.load(sys.stdin)
+auto, deleted = data["autoinstall"], set(data.get("deleted", []))
 print("installer state:", call("GET", "/meta/status")["state"], flush=True)
+# The installer probes the disks again on udev events: wait until its view lacks the deleted
+# partitions.
+for attempt in range(60):
+    view = call("GET", "/storage/v2", wait=True)
+    numbers = {p.get("number") for d in view["disks"] for p in d.get("partitions", [])
+               if p.get("$type") == "Partition"}
+    if not numbers & deleted:
+        break
+    time.sleep(5)
+else:
+    sys.exit("the installer still sees partitions %s" % sorted(numbers & deleted))
+print("installer probe: deleted partitions gone", flush=True)
 call("POST", "/locale", auto["locale"])
 if auto.get("keyboard"):
     call("POST", "/keyboard", {k: auto["keyboard"].get(k) or "" for k in ("layout", "variant")}
@@ -796,6 +809,12 @@ call("POST", "/ssh", {"install_server": s["install-server"], "allow_pw": s["allo
                       "authorized_keys": s["authorized-keys"]})
 call("POST", "/codecs", {"install": bool(auto.get("codecs", {}).get("install"))})
 call("POST", "/drivers", {"install": bool(auto.get("drivers", {}).get("install"))})
+if auto.get("updates"):
+    call("POST", "/updates", auto["updates"])
+call("POST", "/meta/mark_configured", endpoint_names=[
+    "locale", "keyboard", "source", "network", "proxy", "mirror", "storage", "identity", "ssh",
+    "snaplist", "timezone", "codecs", "drivers", "oem", "kernel", "updates", "ubuntu_pro", "ad",
+    "integrity", "zdev", "refresh", "shutdown"])
 call("POST", "/meta/confirm", tty="/dev/tty1")
 print("installer confirmed", flush=True)
 last = None
@@ -805,6 +824,8 @@ while True:
         print("installer state:", status["state"], flush=True)
         last = status["state"]
     if status["state"] in ("DONE", "ERROR", "EXITED"):
+        if status["state"] != "DONE":
+            print("installer error:", json.dumps(status.get("error"))[:500], flush=True)
         break
     time.sleep(10)
 sys.exit(0 if status["state"] == "DONE" else 1)
@@ -816,7 +837,7 @@ def step5_install(settings, via):
     recorded = parse_yaml(paths["config"].read_text())
     table = table_of(paths["table"].read_text())
     config = build_config(recorded, table, settings, saved["deleted"])
-    data = json.dumps(config).encode()
+    data = json.dumps(dict(config, deleted=saved["deleted"])).encode()
     if via == "image":
         ssh(LIVE_USER, "sudo touch /run/a14-test-install-go")
         say("5 the image's installer goes on with the configuration on the image")
@@ -829,6 +850,9 @@ def step5_install(settings, via):
     if result.returncode != 0:
         raise Failure("the installer did not finish: "
                       + result.stderr.decode(errors="replace").strip()[-500:])
+    if ssh(LIVE_USER, "findmnt -n /target", check=False).returncode != 0:
+        raise Failure("the installer is done but /target is not mounted; the late commands "
+                      "cannot run")
     for command in config["autoinstall"]["late-commands"]:
         ssh(LIVE_USER, "sudo sh -c " + shlex.quote(command))
     say(f"5 installed; {len(config['autoinstall']['late-commands'])} late commands run")
