@@ -11,8 +11,10 @@ Commands:
   run [--phase P]... [--minutes N] [--note TEXT]   run the phases (all by default) and write
                                                    /srv/bench/load/<UTC time>/
   report DIR                                       print the summary of a run directory again
+  pmic                                             print the PMIC's power-on and reset record
 
-The same file runs on the laptop (sent over SSH on standard input) as the sampler and the load.
+The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
+the PMIC reader.
 """
 
 import argparse
@@ -110,6 +112,42 @@ def laptop_sampler():
         time.sleep(1 - time.time() % 1)
 
 
+def laptop_pmic():
+    """Print the PON log SDAMs of the PMIC as JSON, read through its regmap in debugfs (root)."""
+    out = {"boot": read("/proc/sys/kernel/random/boot_id")}
+    compatible = (read(PMIC_COMPATIBLE) or "").split("\0")
+    if PMIC_NAME not in compatible:
+        out["error"] = f"{PMIC_COMPATIBLE} is {compatible}, not {PMIC_NAME}"
+    else:
+        try:
+            out["raw"] = read_regmap(PMIC_REGMAP, PON_LOG_SDAMS, PON_LOG_FIRST, PON_LOG_LAST)
+        except (OSError, ValueError) as error:
+            out["error"] = f"{PMIC_REGMAP}: {error}"
+    print(json.dumps(out), flush=True)
+    return 0
+
+
+def read_regmap(path, bases, first, last):
+    """{"0x<address>": "<hex bytes>"} of registers base + first to base + last for each base.
+
+    A regmap's debugfs `registers` file has one fixed-width line per register ("7445: 01"), so
+    register n starts at byte n * width; every line read is checked against its address.
+    """
+    raw = {}
+    with open(path, "rb") as registers:
+        width = len(registers.readline())
+        for base in bases:
+            registers.seek((base + first) * width)
+            values = []
+            for address in range(base + first, base + last + 1):
+                where, _, value = registers.readline().decode().partition(":")
+                if int(where, 16) != address:
+                    raise ValueError(f"line for 0x{address:04x} reads 0x{where}")
+                values.append(int(value, 16))
+            raw[f"0x{base + first:04x}"] = bytes(values).hex()
+    return raw
+
+
 def laptop_load(kind, seconds, device):
     """Run one phase's load for seconds; the bursts phase stops and continues stress-ng."""
     def stop(*_):
@@ -149,6 +187,225 @@ def laptop_load(kind, seconds, device):
                 child.wait(10)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
+
+
+# The PMIC's power-on (PON) event log
+#
+# The A14's main PMIC is a PMK8850 at SPMI bus 0, SID 0 (Linux arch/arm64/boot/dts/qcom/
+# pmk8850.dtsi: pmic@0, compatible "qcom,pmk8850"). Its PON block (pon@1300 "hlos" and 0x800
+# "pbs", compatible "qcom,pmk8350-pon") is Gen3: peripheral subtypes 0x09 and 0x08 (Linux
+# drivers/input/misc/pm8941-pwrkey.c, PON_SUBTYPE_GEN3_HLOS and _PBS). Gen3 keeps no power-on or
+# power-off reason registers (Qualcomm's downstream drivers/input/misc/qpnp-power-on.c: "PON_GEN3
+# does not have PON/POFF reason registers"). The PMIC instead logs every power-on and reset with
+# its trigger, type and fault reasons in a FIFO in SDAM memory, which Qualcomm's downstream
+# drivers/soc/qcom/pmic-pon-log.c (GPL-2.0, as in the SM8550 and SM8750 Android kernels) reads
+# and decodes. The register offsets, the entry format, the parse and every name below come from
+# pmic-pon-log.c unless noted. SDAM n is at 0x7000 + n * 0x100 (pmk8850.dtsi: SDAM 2 is
+# nvram@7100), and the PON log is in SDAM 5 and 6: Valve's U-Boot for its PMK8550 board
+# (board/qualcomm/deckard/pmk8550.c) reads it at SDAM05_BASE_ADDR 0x7400 and 0x7400 + 0x100.
+# The kernel has no SPMI debugfs, so the laptop reads the SDAMs through the PMIC's regmap.
+
+PMIC_NAME = "qcom,pmk8850"
+PMIC_COMPATIBLE = "/sys/bus/spmi/devices/0-00/of_node/compatible"     # SPMI bus 0, SID 0
+PMIC_REGMAP = "/sys/kernel/debug/regmap/0-00/registers"
+PON_LOG_SDAMS = (0x7400, 0x7500)    # SDAM 5 and 6 (Valve U-Boot pmk8550.c, SDAM05_BASE_ADDR)
+PON_LOG_FIRST, PON_LOG_LAST = 0x40, 0xBF    # SDAM MEM_000 to MEM_127, read as one block
+REG_SDAM_COUNT = 0x45       # number of SDAMs in the log, minus one (pmic-pon-log.c)
+REG_PUSH_PTR = 0x46         # offset of the next entry to write (pmic-pon-log.c)
+REG_PUSH_SDAM_NUM = 0x47    # SDAM holding the next entry to write (pmic-pon-log.c)
+REG_FIFO_DATA_START, REG_FIFO_DATA_END = 0x4B, 0xBF     # (pmic-pon-log.c)
+FIFO_SIZE = REG_FIFO_DATA_END - REG_FIFO_DATA_START + 1
+
+# pmic_pon_state_label
+PON_STATES = ["FAULT", "PON", "POFF", "ON", "RESET", "OFF", "FAULT", "WARM_RESET"]
+# enum pmic_pon_event
+EV_PON_TRIGGER, EV_RESET_TRIGGER, EV_RESET_TYPE = 0x01, 0x06, 0x07
+EV_WARM_RESET_COUNT, EV_FAULT_1_2, EV_FAULT_3 = 0x08, 0x09, 0x0A
+EV_FUNDAMENTAL_RESET, EV_PON_SUCCESS, EV_SID1_FAULT, EV_SID13_FAULT = 0x0C, 0x0E, 0x10, 0x1C
+# pmic_pon_pon_trigger_map, the SID 0 codes; the other codes there are other PMICs' charger
+# inputs. The words in parentheses are from qpnp-power-on.c's qpnp_pon_reason and
+# qpnp_poff_reason.
+PON_TRIGGERS = {0x0084: "PS_HOLD", 0x0085: "HARD_RESET", 0x0086: "RESIN_N (reset line)",
+                0x0087: "KPDPWR_N (power key)", 0x0621: "RTC_ALARM (RTC alarm expiry)",
+                0x0640: "SMPL (sudden momentary power loss)"}
+# pmic_pon_reset_trigger_map, the SID 0 codes; the BCL and OCP codes there name other PMICs
+RESET_TRIGGERS = {0x0080: "KPDPWR_N_S2 (power key held)", 0x0081: "RESIN_N_S2 (reset line held)",
+                  0x0082: "KPDPWR_N_AND_RESIN_N_S2", 0x0083: "PMIC_WATCHDOG_S2 (PMIC watchdog)",
+                  0x0084: "PS_HOLD (PS_HOLD/MSM controlled shutdown)", 0x0085: "SW_RESET",
+                  0x0086: "RESIN_N_DEBOUNCE", 0x0087: "KPDPWR_N_DEBOUNCE"}
+RESET_TYPES = {1: "WARM_RESET", 4: "SHUTDOWN", 7: "HARD_RESET"}     # pmic_pon_reset_type_label
+# pmic_pon_fault_reason1 to 3, pmic_pon_s3_reset_reason and pmic_pon_pon_pbl_status, bit 0
+# first; None is a bit the source calls UNKNOWN
+FAULT_REASON1 = ["GP_FAULT0", "GP_FAULT1", "GP_FAULT2", "GP_FAULT3", "MBG_FAULT",
+                 "OVLO (overvoltage lockout)", "UVLO (undervoltage lockout)", "AVDD_RB"]
+FAULT_REASON2 = [None, None, "PMIC_RB", "FAULT_N", "FAULT_WATCHDOG", "PBS_NACK", "RESTART_PON",
+                 "OVERTEMP_STAGE3 (overtemperature)"]
+FAULT_REASON3 = [f"GP_FAULT{n}" for n in range(4, 12)]
+S3_RESET_REASON = [None, None, None, None, "FAULT_N", "FAULT_WATCHDOG", "PBS_NACK",
+                   "KPDPWR_AND/OR_RESIN"]
+PON_PBL_STATUS = [None, None, None, None, None, None, "XVDD", "DVDD"]
+# pmic_pon_log_fault_panic: FAULT_REASON2 bits that are not a fault
+FAULT_REASON2_NOT_FAULT = 0x48      # FAULT_N (bit 3) and RESTART_PON (bit 6)
+
+
+def pon_log(raw):
+    """The PON log entries (state, event, data1, data0), oldest first, from the raw SDAM bytes."""
+    sdams = [bytes.fromhex(raw[f"0x{base + PON_LOG_FIRST:04x}"]) for base in PON_LOG_SDAMS]
+
+    def reg(sdam, offset):
+        return sdams[sdam][offset - PON_LOG_FIRST]
+    count = reg(0, REG_SDAM_COUNT) + 1
+    if count > len(sdams):
+        raise ValueError(f"the log spans {count} SDAMs; {len(sdams)} are known")
+    push, push_sdam = reg(0, REG_PUSH_PTR), reg(0, REG_PUSH_SDAM_NUM)
+    if not REG_FIFO_DATA_START <= push <= REG_FIFO_DATA_END or push_sdam >= count:
+        raise ValueError(f"unexpected log end: offset 0x{push:02x} in SDAM {push_sdam}")
+    fifo = b"".join(sdams[n][REG_FIFO_DATA_START - PON_LOG_FIRST:REG_FIFO_DATA_END + 1
+                             - PON_LOG_FIRST] for n in range(count))
+    entries = len(fifo) // 4
+    start = push_sdam * FIFO_SIZE + push - REG_FIFO_DATA_START - entries * 4
+    log = []
+    for n in range(entries):
+        entry = tuple(fifo[(start + n * 4 + k) % len(fifo)] for k in range(4))
+        if any(entry):
+            log.append(entry)
+    return log
+
+
+def bit_names(value, names):
+    if not value:
+        return "none"
+    return ", ".join(names[n] or f"unknown bit {n}" for n in range(8) if value >> n & 1)
+
+
+def trigger_name(data, names):
+    if data in names:
+        return f"{names[data]} [0x{data:04X}]"
+    return (f"SID {data >> 12} peripheral 0x{data >> 4 & 0xFF:02X} interrupt {data & 7}, "
+            f"unknown [0x{data:04X}]")
+
+
+def pon_entry_text(entry):
+    """One log entry in words, after pmic_pon_log_parse_entry."""
+    state, event, data1, data0 = entry
+    data = data1 << 8 | data0
+    where = PON_STATES[state] if state < len(PON_STATES) else f"unknown state 0x{state:02X}"
+    if event == EV_PON_TRIGGER:
+        text = "power-on trigger: " + trigger_name(data, PON_TRIGGERS)
+    elif event == 0x02:
+        text = f"OTP copy complete, last address 0x{data:04X}"
+    elif event == 0x03:
+        text = f"trim complete, {data} bytes"
+    elif event == 0x04:
+        text = "XVLO check complete"
+    elif event == 0x05:
+        text = f"PMICs detected, SID mask 0x{data:04X}"
+    elif event == EV_RESET_TRIGGER:
+        text = "reset trigger: " + trigger_name(data, RESET_TRIGGERS)
+    elif event == EV_RESET_TYPE:
+        text = "reset type: " + RESET_TYPES.get(data0, f"unknown ({data0})")
+    elif event == EV_WARM_RESET_COUNT:
+        text = f"warm reset count {data}"
+    elif event == EV_FAULT_1_2:
+        text = (f"FAULT_REASON1 {bit_names(data0, FAULT_REASON1)}; "
+                f"FAULT_REASON2 {bit_names(data1, FAULT_REASON2)}")
+    elif event == EV_FAULT_3:
+        text = f"FAULT_REASON3 {bit_names(data0, FAULT_REASON3)}"
+    elif event == 0x0B:
+        text = f"PBS PC at fault 0x{data:04X}"
+    elif event == EV_FUNDAMENTAL_RESET:
+        text = (f"fundamental reset: PON_PBL_STATUS {bit_names(data1, PON_PBL_STATUS)}; "
+                f"S3_RESET_REASON {bit_names(data0, S3_RESET_REASON)}")
+    elif event == 0x0D:
+        text = "power-on sequence start"
+    elif event == EV_PON_SUCCESS:
+        text = "power-on successful"
+    elif event == 0x0F:
+        text = "waiting on PS_HOLD"
+    elif EV_SID1_FAULT <= event <= EV_SID13_FAULT:
+        text = (f"PMIC SID {event - EV_SID1_FAULT + 1} FAULT_REASON1 "
+                f"{bit_names(data0, FAULT_REASON1)}; FAULT_REASON2 "
+                f"{bit_names(data1, FAULT_REASON2)}")
+    elif event == 0x20:
+        text = f"VREG check: {'VREG_FAULT' if data else 'no VREG_FAULT'}"
+    else:
+        text = f"unknown event 0x{event:02X}, data 0x{data:04X}"
+    return f"{where} {text}"
+
+
+def is_fault(entry):
+    """True for an entry pmic_pon_log_fault_panic counts as a PMIC fault."""
+    _, event, data1, data0 = entry
+    if event == EV_FAULT_1_2 or EV_SID1_FAULT <= event <= EV_SID13_FAULT:
+        return bool(data0 or data1 & ~FAULT_REASON2_NOT_FAULT)
+    return event == EV_FAULT_3 and bool(data0)
+
+
+def last_cycle(log):
+    """The entries from after the next-to-last successful power-on through the last one: the
+    power-off or reset that ended the boot before the current one, and the power-on after it."""
+    done = [n for n, entry in enumerate(log) if entry[1] == EV_PON_SUCCESS]
+    if not done:
+        return log
+    return log[done[-2] + 1 if len(done) > 1 else 0:done[-1] + 1]
+
+
+def pmic_reasons(cycle):
+    """The last power-off or reset in a few named lines."""
+    def texts(events):
+        found = [pon_entry_text(e).split(" ", 1)[1].split(": ", 1)[-1] for e in cycle
+                 if e[1] in events]
+        return "; ".join(found) if found else "none in the log"
+    faults = [pon_entry_text(e).split(" ", 1)[1] for e in cycle if is_fault(e)]
+    return {"reset trigger": texts((EV_RESET_TRIGGER,)), "reset type": texts((EV_RESET_TYPE,)),
+            "faults": "; ".join(faults) if faults else "none",
+            "power-on trigger": texts((EV_PON_TRIGGER,))}
+
+
+def decode_pmic(reading):
+    """A laptop PMIC reading as {"boot", "raw", "log", "last"} or {"boot", "error"}."""
+    out = {"boot": reading.get("boot")}
+    if "raw" not in reading:
+        out["error"] = reading.get("error", "no reading")
+        return out
+    out["raw"] = reading["raw"]
+    try:
+        log = pon_log(reading["raw"])
+    except ValueError as error:
+        out["error"] = f"PON log: {error}"
+        return out
+    out["log"] = [pon_entry_text(entry) for entry in log]
+    out["last"] = pmic_reasons(last_cycle(log))
+    return out
+
+
+def pmic_lines(reading, indent=""):
+    lines = [f"PMIC PON log (PMK8850 SDAM 0x7400 and 0x7500), boot ID {reading.get('boot')}"]
+    if "error" in reading:
+        return [indent + line for line in lines + [f"  not read: {reading['error']}"]]
+    lines += [f"  raw {address}: {data}" for address, data in reading["raw"].items()]
+    lines.append("  log, oldest first:")
+    lines += [f"    {text}" for text in reading["log"]]
+    lines.append("  last power-off or reset before this boot:")
+    lines += [f"    {key}: {value}" for key, value in reading["last"].items()]
+    return [indent + line for line in lines]
+
+
+def pmic_reading(user):
+    """The decoded PMIC reading from the laptop over SSH."""
+    with open(__file__, "rb") as script:
+        try:
+            result = subprocess.run(ssh_argv(user, "sudo python3 -I - _pmic"), stdin=script,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise Failure("PMIC reading on the laptop: no answer in 60 s")
+    for line in result.stdout.splitlines():
+        try:
+            return decode_pmic(json.loads(line))
+        except (ValueError, AttributeError):
+            continue
+    raise Failure(f"PMIC reading on the laptop failed: {result.stdout.strip()}")
 
 
 # Samples, devices and events
@@ -262,6 +519,17 @@ class Run:
             return None
         return boot or None
 
+    def pmic(self):
+        return pmic_reading(self.user)
+
+    def read_pmic(self):
+        """Read the PMIC's PON log into events.log."""
+        try:
+            reading = self.pmic()
+        except Failure as error:
+            reading = {"error": str(error)}
+        self.event("pmic", phase=self.phase, **reading)
+
     def remote(self, command):
         """Popen of this file run on the laptop with command's arguments."""
         with open(__file__, "rb") as script:
@@ -354,6 +622,8 @@ class Run:
         kind = "reset" if boot != before else "same"
         self.event("reset" if kind == "reset" else "link-lost", phase=phase, last_sample=last,
                    boot_before=before, boot_after=boot, ssh_back_after_s=back)
+        if kind == "reset":
+            self.read_pmic()
         self.start_streams(boot)
         return kind
 
@@ -427,6 +697,7 @@ def cmd_run(args):
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
+    run.read_pmic()
     install_packages(run)
     run.start_streams(boot)
     try:
@@ -520,7 +791,7 @@ def summary(folder):
             elif event["kind"] == "link-lost":
                 lines.append(f"  link lost at {event['time']}, same boot ID")
             elif event["kind"] == "reset":
-                lines += reset_lines(event, rows, kernel)
+                lines += reset_lines(event, rows, kernel, pmic_after(events, event))
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -535,7 +806,17 @@ def summary(folder):
     return "\n".join(lines) + "\n"
 
 
-def reset_lines(event, rows, kernel):
+def pmic_after(events, event):
+    """The PMIC reading taken after a reset event, before the next stop, or None."""
+    for later in events[events.index(event) + 1:]:
+        if later["kind"] == "pmic":
+            return later
+        if later["kind"] in ("streams-stopped", "reset"):
+            return None
+    return None
+
+
+def reset_lines(event, rows, kernel, pmic=None):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -550,6 +831,15 @@ def reset_lines(event, rows, kernel):
         out += ["    " + ",".join(r.values()) for r in last]
     out.append("  last 50 kernel log lines:")
     out += ["    " + line for line in kernel.get(before, [])[-50:]]
+    if event["kind"] == "reset":
+        if pmic is None:
+            out.append("  PMIC: no reading after this reset")
+        elif "error" in pmic:
+            out.append(f"  PMIC: not read: {pmic['error']}")
+        else:
+            out.append(f"  PMIC, last power-off or reset (read {pmic['time']}, full log in "
+                       f"events.log):")
+            out += [f"    {key}: {value}" for key, value in pmic["last"].items()]
     return out
 
 
@@ -558,12 +848,22 @@ def cmd_report(args):
     return 0
 
 
+def cmd_pmic(args):
+    if os.geteuid() != 0:
+        raise Failure("pmic needs root (the Pi's key); run it with sudo")
+    reading = pmic_reading(json.loads(SETTINGS.read_text())["user"])
+    print("\n".join(pmic_lines(reading)))
+    return 1 if "error" in reading else 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_sample"]:
         return laptop_sampler()
     if argv[:1] == ["_load"]:
         return laptop_load(argv[1], int(argv[2]), argv[3])
+    if argv[:1] == ["_pmic"]:
+        return laptop_pmic()
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -574,9 +874,10 @@ def main(argv=None):
     run.add_argument("--note", help="a line for events.log, such as how the bench is powered")
     report = commands.add_parser("report", help="print the summary of a run directory again")
     report.add_argument("dir")
+    commands.add_parser("pmic", help="print the PMIC's power-on and reset record; needs root")
     args = parser.parse_args(argv)
     try:
-        return {"run": cmd_run, "report": cmd_report}[args.command](args)
+        return {"run": cmd_run, "report": cmd_report, "pmic": cmd_pmic}[args.command](args)
     except Failure as error:
         print(f"load-test: {error}", file=sys.stderr)
         return 1

@@ -37,6 +37,32 @@ VKMARK_L = """=== Physical Device 0 ===
 """
 
 
+# PON log entries (state, event, data1, data0), as the PMIC writes them
+POWER_KEY_BOOT = [(1, 0x0D, 0, 0), (1, 0x0F, 0, 1), (1, 0x08, 0, 0), (3, 0x0E, 0, 0)]
+UVLO_OFF = [(4, 0x06, 0x00, 0x84), (4, 0x07, 0, 4), (0, 0x0C, 0xC0, 0x00),
+            (0, 0x09, 0x40, 0x40), (0, 0x0A, 0, 0), (5, 0x01, 0x00, 0x87)]
+
+
+def pon_raw(entries, start=0):
+    """Raw SDAM 5 and 6 bytes of a PON log holding entries, the first written at FIFO byte start."""
+    total = 2 * lt.FIFO_SIZE
+    fifo = bytearray(total)
+    for n, entry in enumerate(entries):
+        for k, byte in enumerate(entry):
+            fifo[(start + n * 4 + k) % total] = byte
+    end = (start + len(entries) * 4) % total
+    sdams = []
+    for n in range(2):
+        sdam = bytearray(lt.PON_LOG_LAST - lt.PON_LOG_FIRST + 1)
+        sdam[lt.REG_FIFO_DATA_START - lt.PON_LOG_FIRST:] = \
+            fifo[n * lt.FIFO_SIZE:(n + 1) * lt.FIFO_SIZE]
+        sdams.append(sdam)
+    sdams[0][lt.REG_SDAM_COUNT - lt.PON_LOG_FIRST] = 1
+    sdams[0][lt.REG_PUSH_PTR - lt.PON_LOG_FIRST] = lt.REG_FIFO_DATA_START + end % lt.FIFO_SIZE
+    sdams[0][lt.REG_PUSH_SDAM_NUM - lt.PON_LOG_FIRST] = end // lt.FIFO_SIZE
+    return {"0x7440": sdams[0].hex(), "0x7540": sdams[1].hex()}
+
+
 class Folder(unittest.TestCase):
     def setUp(self):
         self.dir = HERE / "test-work" / self.id().rsplit(".", 1)[-1]
@@ -81,6 +107,82 @@ class Samples(unittest.TestCase):
         self.assertIsNone(lt.gpu_device("MESA: error: Opening /dev/dri/renderD128 failed"))
 
 
+class PmicLog(Folder):
+    def test_decodes_entries_oldest_first(self):
+        log = lt.pon_log(pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT))
+        self.assertEqual(log, POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT)
+        texts = [lt.pon_entry_text(e) for e in log]
+        self.assertEqual(texts[4], "RESET reset trigger: PS_HOLD (PS_HOLD/MSM controlled "
+                                   "shutdown) [0x0084]")
+        self.assertEqual(texts[5], "RESET reset type: SHUTDOWN")
+        self.assertEqual(texts[6], "FAULT fundamental reset: PON_PBL_STATUS XVDD, DVDD; "
+                                   "S3_RESET_REASON none")
+        self.assertEqual(texts[7], "FAULT FAULT_REASON1 UVLO (undervoltage lockout); "
+                                   "FAULT_REASON2 RESTART_PON")
+        self.assertEqual(texts[9], "OFF power-on trigger: KPDPWR_N (power key) [0x0087]")
+        self.assertEqual(texts[-1], "ON power-on successful")
+
+    def test_log_that_wraps_between_the_sdams(self):
+        entries = (POWER_KEY_BOOT + UVLO_OFF) * 6     # 60 entries: more than the 58 that fit
+        for start in (0, 100, 230):
+            log = lt.pon_log(pon_raw(entries, start))
+            self.assertEqual(len(log), 58)
+            self.assertEqual(log, entries[-58:])
+
+    def test_unknown_codes_and_bits_are_raw(self):
+        text = [lt.pon_entry_text(e) for e in ((5, 0x01, 0x18, 0xC0), (4, 0x06, 0x21, 0xE3),
+                                               (4, 0x07, 0, 2), (0, 0x09, 0x03, 0),
+                                               (1, 0x2A, 0x12, 0x34), (9, 0x0E, 0, 0))]
+        self.assertEqual(text[0], "OFF power-on trigger: SID 1 peripheral 0x8C interrupt 0, "
+                                  "unknown [0x18C0]")
+        self.assertEqual(text[1], "RESET reset trigger: SID 2 peripheral 0x1E interrupt 3, "
+                                  "unknown [0x21E3]")
+        self.assertEqual(text[2], "RESET reset type: unknown (2)")
+        self.assertEqual(text[3], "FAULT FAULT_REASON1 none; FAULT_REASON2 unknown bit 0, "
+                                  "unknown bit 1")
+        self.assertEqual(text[4], "PON unknown event 0x2A, data 0x1234")
+        self.assertEqual(text[5], "unknown state 0x09 power-on successful")
+
+    def test_last_power_off(self):
+        log = lt.pon_log(pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT))
+        self.assertEqual(lt.pmic_reasons(lt.last_cycle(log)), {
+            "reset trigger": "PS_HOLD (PS_HOLD/MSM controlled shutdown) [0x0084]",
+            "reset type": "SHUTDOWN",
+            "faults": "FAULT_REASON1 UVLO (undervoltage lockout); FAULT_REASON2 RESTART_PON",
+            "power-on trigger": "KPDPWR_N (power key) [0x0087]"})
+
+    def test_restart_pon_alone_is_no_fault(self):
+        quiet = [(4, 0x06, 0x00, 0x84), (4, 0x07, 0, 7), (0, 0x09, 0x40, 0x00),
+                 (5, 0x01, 0x00, 0x85)]
+        log = lt.pon_log(pon_raw(POWER_KEY_BOOT + quiet + POWER_KEY_BOOT))
+        reasons = lt.pmic_reasons(lt.last_cycle(log))
+        self.assertEqual((reasons["reset type"], reasons["faults"]), ("HARD_RESET", "none"))
+        overtemp = (0, 0x09, 0x80, 0x00)
+        self.assertTrue(lt.is_fault(overtemp))
+        self.assertIn("OVERTEMP_STAGE3 (overtemperature)", lt.pon_entry_text(overtemp))
+
+    def test_bad_pointer_and_laptop_error(self):
+        raw = pon_raw(POWER_KEY_BOOT)
+        sdam = bytearray.fromhex(raw["0x7440"])
+        sdam[lt.REG_PUSH_PTR - lt.PON_LOG_FIRST] = 0x20
+        raw["0x7440"] = sdam.hex()
+        self.assertIn("unexpected log end", lt.decode_pmic({"boot": BOOT_A, "raw": raw})["error"])
+        reading = lt.decode_pmic({"boot": BOOT_A, "error": "no regmap"})
+        self.assertEqual(reading, {"boot": BOOT_A, "error": "no regmap"})
+        self.assertIn("  not read: no regmap", lt.pmic_lines(reading))
+
+    def test_read_regmap(self):
+        path = self.dir / "registers"
+        path.write_text("".join(f"{a:04x}: {a % 251:02x}\n" for a in range(0x10000)))
+        raw = lt.read_regmap(path, (0x7400, 0x7500), 0x40, 0xBF)
+        self.assertEqual(list(raw), ["0x7440", "0x7540"])
+        self.assertEqual(bytes.fromhex(raw["0x7540"]),
+                         bytes(a % 251 for a in range(0x7540, 0x75C0)))
+        path.write_text("".join(f"{a:x}: 00\n" for a in range(0x10000)))
+        with self.assertRaises(ValueError):
+            lt.read_regmap(path, (0x7400,), 0x40, 0xBF)
+
+
 class FakeRun(lt.Run):
     """A run whose laptop is a script: boot IDs answered in turn, no SSH."""
 
@@ -88,6 +190,10 @@ class FakeRun(lt.Run):
         super().__init__(folder, "tester")
         self.answers = list(answers)
         self.restarts = []
+
+    def pmic(self):
+        return lt.decode_pmic({"boot": self.answers[0],
+                               "raw": pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT)})
 
     def boot_id(self):
         return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
@@ -122,10 +228,12 @@ class ResetDetection(Folder):
         last = run.last_time
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
         events = lt.read_events(self.dir)
-        self.assertEqual([e["kind"] for e in events], ["streams-stopped", "reset"])
+        self.assertEqual([e["kind"] for e in events], ["streams-stopped", "reset", "pmic"])
         reset = events[1]
         self.assertEqual((reset["boot_before"], reset["boot_after"]), (BOOT_A, BOOT_B))
         self.assertEqual((reset["phase"], reset["last_sample"]), ("cpu", last))
+        self.assertEqual(events[2]["last"]["power-on trigger"], "KPDPWR_N (power key) [0x0087]")
+        self.assertEqual(events[2]["phase"], "cpu")
         self.assertEqual(run.restarts, [BOOT_B])
 
     def test_same_boot_id_is_not_a_reset(self):
@@ -136,6 +244,7 @@ class ResetDetection(Folder):
         kinds = [e["kind"] for e in lt.read_events(self.dir)]
         self.assertIn("link-lost", kinds)
         self.assertNotIn("reset", kinds)
+        self.assertNotIn("pmic", kinds)
 
     def test_no_answer_is_lost(self):
         run = self.run_of(FakeRun(self.dir, [None, None, None]))
@@ -172,6 +281,8 @@ class Summary(Folder):
         run.kernel.flush()
         run.event("reset", phase="bursts", last_sample=run.last_time, boot_before=BOOT_A,
                   boot_after=BOOT_B, ssh_back_after_s=95)
+        run.event("pmic", phase="bursts", **lt.decode_pmic(
+            {"boot": BOOT_B, "raw": pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT)}))
         run.phase = "bursts idle"
         run.take_sample(sample(boot=BOOT_B, mhz=800))
         run.event("phase-skipped", phase="gpu", reason="no Vulkan GPU device (vkmark -L)")
@@ -205,12 +316,29 @@ class Summary(Folder):
         self.assertEqual(len(rows), 11)
         self.assertTrue(all(r[2] == BOOT_A for r in rows[1:]))
         self.assertEqual(rows[-1][rows[0].index("freq_policy0_mhz")], "1011")
-        kernel = bursts.split("last 50 kernel log lines:\n")[1].splitlines()
+        kernel = bursts.split("last 50 kernel log lines:\n")[1].split("  PMIC")[0].splitlines()
         kernel = [k for k in kernel if k.startswith("    ")]
         self.assertEqual(len(kernel), 50)
         self.assertTrue(kernel[0].endswith("line a10"))
         self.assertTrue(kernel[-1].endswith("line a59"))
         self.assertNotIn("Booting Linux", bursts)
+        pmic = bursts.split("  PMIC, last power-off or reset (read ")[1].splitlines()
+        self.assertEqual(pmic[1:5], [
+            "    reset trigger: PS_HOLD (PS_HOLD/MSM controlled shutdown) [0x0084]",
+            "    reset type: SHUTDOWN",
+            "    faults: FAULT_REASON1 UVLO (undervoltage lockout); FAULT_REASON2 RESTART_PON",
+            "    power-on trigger: KPDPWR_N (power key) [0x0087]"])
+
+    def test_reset_with_no_pmic_reading(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.phase = "cpu"
+        run.take_sample(sample())
+        run.close()
+        run.event("reset", phase="cpu", last_sample=run.last_time, boot_before=BOOT_A,
+                  boot_after=BOOT_B, ssh_back_after_s=40)
+        run.event("pmic", phase="cpu", boot=BOOT_B, error="no regmap")
+        self.assertIn("  PMIC: not read: no regmap\n", lt.summary(self.dir))
 
     def test_report_command_prints_the_summary(self):
         self.write_run()
