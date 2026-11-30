@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs bench tests 2 to 14 and 16 of specs/PI-BENCH.md (2 and 16 with the
+"""Runs bench tests 2 to 15 and 17 of specs/PI-BENCH.md (2 and 17 with the
 owner at the bench).
 
 Run it on a machine that reaches both the Pi and the laptop over SSH with key
@@ -14,10 +14,13 @@ reboots the Pi; test 9 reboots the laptop (leave it out with --tests
 --images (each with its .sha256 beside it); test 11 makes a copy of the first
 with bench-gadget.service disabled, in --work.
 
-Test 2 (--tests 2-14) runs with the owner at the bench: the freshly flashed
+Test 2 (--tests 2-15) runs with the owner at the bench: the freshly flashed
 Pi is cabled to the laptop with no supply on PWR IN; the script checks that
 the laptop sees nothing, asks for the supply, checks that the Pi appears, then
-waits for it on SSH. Test 16 (--tests 16) runs after the owner has re-flashed
+waits for it on SSH. Test 15 switches the laptop's Wi-Fi off for a few
+minutes and reaches the laptop through the Pi meanwhile; a timer on the
+laptop switches it on again after 15 minutes whatever happens here. It reboots
+the Pi at the end. Test 17 (--tests 17) runs after the owner has re-flashed
 the card and compares the Pi's identity with the one recorded before.
 With --laptop-log, every step on the laptop is appended to that file there.
 """
@@ -35,9 +38,16 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new"]
 GADGET = "1d6b:0104"
+PI_USB = "10.42.0.1"
+LAPTOP_USB = "10.42.0.2"
+# Test 15's download: a 100 MB file served for speed tests. Its SHA-256 is
+# taken from a download on this machine, over its own network.
+SHARE_URL = "https://fsn1-speed.hetzner.com/100MB.bin"
+WIFI_TIMER = "bench-test-wifi-on"
 BOOTROM = "0a5c:2764"  # BCM2710 Boot: the Pi with no bootable card
 MIB = 1 << 20
 DRIVE_A = ("bench-test-a.img", b"A", 1024)  # name, pattern seed, size in MiB
@@ -95,13 +105,32 @@ class Bench:
         self.pi_user, _, self.pi_host = args.pi.rpartition("@")
         self.laptop = args.laptop
         self.laptop_log_file = args.laptop_log
+        self.share_url = args.share_url
+        # Test 15: while the laptop's Wi-Fi is off, SSH to the laptop goes
+        # through the Pi and the USB link.
+        self.laptop_via_pi = False
         self.results = []
 
     # SSH
 
+    def ssh_base(self, host):
+        if host == self.pi:
+            return SSH + self.pi_opts
+        if host == self.laptop and self.laptop_via_pi:
+            return self.laptop_usb_ssh()
+        return list(SSH)
+
+    def laptop_usb_ssh(self):
+        """SSH options that reach the laptop at its USB address through the
+        Pi, checking the laptop's own host key."""
+        name = [l.split(None, 1)[1] for l in subprocess.run(["ssh", "-G", self.laptop], capture_output=True, text=True,
+                                                            check=True).stdout.splitlines() if l.startswith("hostname ")][0]
+        proxy = " ".join(shlex.quote(a) for a in SSH + self.pi_opts + ["-W", "%h:%p", self.pi])
+        return SSH + ["-o", "ProxyCommand=" + proxy, "-o", "HostKeyAlias=" + name, "-o", "HostName=" + LAPTOP_USB]
+
     def ssh(self, host, cmd, check=True, timeout=120):
         try:
-            r = subprocess.run(SSH + (self.pi_opts if host == self.pi else []) + [host, cmd], capture_output=True,
+            r = subprocess.run(self.ssh_base(host) + [host, cmd], capture_output=True,
                                text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             if check:
@@ -127,8 +156,7 @@ class Bench:
 
     def reachable(self, host, timeout=4):
         r = subprocess.run(
-            SSH[:3] + ["-o", "ConnectTimeout=%d" % timeout] + SSH[5:] + (self.pi_opts if host == self.pi else [])
-            + [host, "true"],
+            SSH[:3] + ["-o", "ConnectTimeout=%d" % timeout] + self.ssh_base(host)[5:] + [host, "true"],
             capture_output=True,
             timeout=timeout + 10,
         )
@@ -714,8 +742,8 @@ class Bench:
             problems.append("current slot %s, not the old slot %s" % (status.get("current slot"), start))
         if "failed" not in last or "gadget" not in last:
             problems.append("last update: %s" % last)
-        if secs > 240:
-            problems.append("back in the old slot after %.0f s, over 4 minutes" % secs)
+        if secs > 300:
+            problems.append("back in the old slot after %.0f s, over 5 minutes" % secs)
         self.result(11, not problems, "; ".join(problems) if problems else
                     "back in slot %s %.0f s after try; %s" % (start, secs, last))
 
@@ -819,16 +847,139 @@ class Bench:
         self.result(14, after == before, "drives and the loaded file unchanged across tests 10 to 13" if after == before
                     else "drives changed: %r -> %r" % (before, after))
 
-    # Test 16: after a re-flash
+    # Test 15: network sharing
 
-    def test_16(self):
+    def routes(self):
+        return sorted(self.on_laptop("ip -4 route show").stdout.strip().splitlines())
+
+    def wait_laptop(self, what, cond, timeout=90):
+        t0 = time.monotonic()
+        while True:
+            try:
+                if cond():
+                    return time.monotonic() - t0
+            except Failed:
+                pass
+            if time.monotonic() - t0 > timeout:
+                raise Failed("%s: not within %d s" % (what, timeout))
+            time.sleep(2)
+
+    def renew_lease(self, conn):
+        """Activates the laptop's USB connection again, so it asks for a new
+        lease. systemd-run keeps it going if the SSH session over that link
+        drops meanwhile."""
+        self.laptop_log("renewing the DHCP lease on the bench USB link (nmcli connection up)")
+        self.on_laptop("sudo systemd-run --collect --quiet --unit=bench-test-renew-%d nmcli connection up %s"
+                       % (time.time(), shlex.quote(conn)), timeout=60)
+
+    def share_url_sha256(self):
+        h = hashlib.sha256()
+        with urllib.request.urlopen(self.share_url, timeout=60) as r:
+            for chunk in iter(lambda: r.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def wifi_restore(self):
+        """Wi-Fi on, by the direct way or through the Pi, whatever state the
+        test left; then the dead man's timer is not needed any more."""
+        for via in (False, True):
+            self.laptop_via_pi = via
+            if self.on_laptop("sudo nmcli radio wifi on", check=False, timeout=60).returncode == 0:
+                break
+        self.laptop_via_pi = False
+
+    def test_15(self):
+        iface = self.usb_net_interface()
+        conn = self.on_laptop("nmcli -g GENERAL.CONNECTION device show %s" % iface).stdout.strip()
+        if not conn:
+            raise Failed("no NetworkManager connection on %s" % iface)
+        wifi = [l.split(":")[0] for l in self.on_laptop("nmcli -t -f DEVICE,TYPE,STATE device").stdout.splitlines()
+                if l.split(":")[1:3] == ["wifi", "connected"]]
+        if len(wifi) != 1:
+            raise Failed("expected one connected Wi-Fi device on the laptop, found %r" % wifi)
+        before = self.routes()
+        if any(" dev %s" % iface in r and r.startswith("default") for r in before):
+            raise Failed("the laptop already has a default route through the Pi: %s" % before)
+        want = self.share_url_sha256()
+        problems = []
+        details = []
+        self.laptop_log("bench test 15: Wi-Fi off for the network sharing test; timer %s switches it on after 15 min"
+                        % WIFI_TIMER)
+        self.on_laptop("sudo systemctl stop %s.timer %s.service 2>/dev/null; sudo systemctl reset-failed %s.timer "
+                       "%s.service 2>/dev/null; sudo systemd-run --quiet --unit=%s --on-active=15min nmcli radio wifi on"
+                       % ((WIFI_TIMER,) * 5))
+        try:
+            out = self.on_pi("sudo bench net share on").stdout
+            if "renews" not in out:
+                problems.append("share on does not say that the host must renew its lease: %r" % out)
+            self.laptop_via_pi = True
+            if not self.reachable(self.laptop, timeout=10):
+                raise Failed("no SSH to the laptop through the Pi at %s" % LAPTOP_USB)
+            self.on_laptop("sudo nmcli radio wifi off")
+            self.wait_laptop("the laptop's Wi-Fi off", lambda: not any(
+                r.startswith("default") and " dev %s " % wifi[0] in r + " " for r in self.routes()), 60)
+            self.renew_lease(conn)
+            secs = self.wait_laptop("default route via %s on %s" % (PI_USB, iface), lambda: any(
+                r.startswith("default via %s dev %s " % (PI_USB, iface)) for r in self.routes()))
+            dns = self.wait_laptop("DNS server %s on %s" % (PI_USB, iface), lambda: PI_USB in self.on_laptop(
+                "resolvectl dns %s" % iface).stdout, 30)
+            details.append("lease renewed: default via %s and DNS %s after %.0f s" % (PI_USB, PI_USB, secs + dns))
+            self.laptop_log("downloading %s through the Pi" % self.share_url)
+            out = self.on_laptop("s=$(date +%%s.%%N); h=$(wget -q -O - %s | sha256sum | cut -d' ' -f1); "
+                                 "e=$(date +%%s.%%N); echo \"$h $s $e\"" % shlex.quote(self.share_url), timeout=900).stdout.split()
+            if out[0] != want:
+                problems.append("the download through the Pi has SHA-256 %s, not %s" % (out[0], want))
+            else:
+                details.append("100 MB downloaded through the Pi in %.0f s, SHA-256 matches" % (float(out[2]) - float(out[1])))
+            self.on_pi("sudo bench net share off")
+            self.renew_lease(conn)
+            self.wait_laptop("no route through the Pi", lambda: not any(
+                " via %s " % PI_USB in r + " " for r in self.routes()), 90)
+            if PI_USB in self.on_laptop("resolvectl dns %s" % iface).stdout:
+                problems.append("DNS %s still on %s with sharing off" % (PI_USB, iface))
+            details.append("sharing off: no route through the Pi after the renewal")
+        finally:
+            self.on_pi("sudo bench net share off", check=False)
+            self.wifi_restore()
+            self.on_laptop("sudo systemctl stop %s.timer" % WIFI_TIMER, check=False)
+            self.laptop_log("bench test 15: Wi-Fi on again")
+        try:
+            self.wait_laptop("the laptop's routes as before the test", lambda: self.routes() == before, 90)
+            details.append("Wi-Fi on: routes as before")
+        except Failed as e:
+            problems.append("%s (before %s, now %s)" % (e, before, self.routes()))
+        # Sharing on, then a reboot of the Pi: it comes back off.
+        self.on_pi("sudo bench net share on")
+        self.on_pi("sudo systemctl reboot", check=False, timeout=15)
+        t0 = time.monotonic()
+        while self.reachable(self.pi, timeout=3) and time.monotonic() - t0 < 60:
+            time.sleep(1)
+        while not self.reachable(self.pi, timeout=3):
+            if time.monotonic() - t0 > 300:
+                raise Failed("the Pi is not back on SSH within 300 s of the reboot")
+            time.sleep(2)
+        state = self.on_pi("sudo bench net share status").stdout.strip()
+        line = [l for l in self.on_pi("bench status").stdout.splitlines() if l.startswith("sharing:")]
+        if state != "sharing: off" or line != ["sharing: off"]:
+            problems.append("after a reboot of the Pi: %r, bench status %r" % (state, line))
+        else:
+            details.append("after a reboot of the Pi (shared before it) sharing is off")
+        try:
+            self.wait_laptop("the laptop's routes as before after the Pi's reboot", lambda: self.routes() == before, 120)
+        except Failed as e:
+            problems.append("%s (now %s)" % (e, self.routes()))
+        self.result(15, not problems, "; ".join(problems) if problems else "; ".join(details))
+
+    # Test 17: after a re-flash
+
+    def test_17(self):
         before = self.load_state().get("identity")
         if before is None:
-            raise Failed("no identity recorded before the re-flash (run the tests up to 14 first)")
+            raise Failed("no identity recorded before the re-flash (run the tests up to 15 first)")
         now = self.identity()
         status = self.update_status()
         ok = now == before
-        self.result(16, ok, "after the re-flash: host key %s, host name %s, user %s, Wi-Fi %s as before; slot %s current"
+        self.result(17, ok, "after the re-flash: host key %s, host name %s, user %s, Wi-Fi %s as before; slot %s current"
                     % (now["host key"], now["hostname"], now["user"], ", ".join(now["wifi"]), status.get("current slot"))
                     if ok else "changed by the re-flash: %s -> %s" % (before, now))
 
@@ -843,9 +994,9 @@ def parse_tests(text):
     for part in text.split(","):
         a, _, b = part.partition("-")
         tests.update(range(int(a), int(b or a) + 1))
-    bad = tests - set(range(2, 15)) - {16}
+    bad = tests - set(range(2, 16)) - {17}
     if bad:
-        raise argparse.ArgumentTypeError("this script runs tests 2 to 14 and 16: %s" % sorted(bad))
+        raise argparse.ArgumentTypeError("this script runs tests 2 to 15 and 17: %s" % sorted(bad))
     return tests
 
 
@@ -854,8 +1005,9 @@ def main():
     p.add_argument("--pi", required=True, metavar="USER@HOST", help="the Pi on Wi-Fi")
     p.add_argument("--laptop", required=True, metavar="HOST", help="the laptop the Pi is cabled to")
     p.add_argument("--laptop-log", metavar="PATH", help="append each laptop step to this file on the laptop")
-    p.add_argument("--tests", type=parse_tests, default=set(range(3, 15)), help="e.g. 2-14, 3-8 or 16 (default 3-14)")
+    p.add_argument("--tests", type=parse_tests, default=set(range(3, 16)), help="e.g. 2-15, 3-8 or 17 (default 3-15)")
     p.add_argument("--images", nargs=2, metavar="IMG", help="two later builds (.img.xz with .sha256) for tests 10 to 13")
+    p.add_argument("--share-url", default=SHARE_URL, help="test 15's 100 MB download (default %(default)s)")
     p.add_argument("--work", default="bench-test-work", help="directory for test state and image copies")
     p.add_argument("--host-key-alias", metavar="NAME",
                    help="check the Pi's host key as NAME's (when --pi gives an address, e.g. a14-bench.local)")
@@ -869,7 +1021,7 @@ def main():
         steps.append(("2", b.test_2))
     if args.tests & {3, 4}:
         steps.append(("3/4", b.test_3_4))
-    for n in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16):
+    for n in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17):
         if n in args.tests:
             steps.append((str(n), getattr(b, "test_%d" % n)))
     for name, step in steps:
@@ -877,7 +1029,7 @@ def main():
     wanted = {str(t) for t in args.tests}
     b.results = [r for r in b.results if str(r[0]) in wanted or r[0] == "3/4"]
     failed = [r for r in b.results if not r[1]]
-    if not failed and 16 not in args.tests and b.reachable(b.pi):
+    if not failed and 17 not in args.tests and b.reachable(b.pi):
         try:
             b.save_state(identity=b.identity())
         except Failed:

@@ -278,5 +278,25 @@ class DriveState(unittest.TestCase):
                 bench.LUN, bench.DRIVE_STATE = saved
 
 
+class Sharing(unittest.TestCase):
+    def test_state(self):
+        self.assertEqual(bench.share_state({"a": True, "b": True}), "on")
+        self.assertEqual(bench.share_state({"a": False, "b": False}), "off")
+        self.assertTrue(bench.share_state({"a": True, "b": False}).startswith("partly on (a yes, b no"))
+
+    def test_offers_the_pi_as_router_and_dns(self):
+        self.assertIn("EmitRouter=yes", bench.SHARE_DHCP_TEXT)
+        self.assertIn("DNS=10.42.0.1", bench.SHARE_DHCP_TEXT)
+        self.assertIn("DNSStubListenerExtra=10.42.0.1", bench.SHARE_DNS_TEXT)
+        self.assertTrue(bench.SHARE_DHCP.startswith("/run/") and bench.SHARE_DNS.startswith("/run/"))
+
+    def test_rules_forward_usb_to_wifi_only(self):
+        rules = bench.SHARE_RULES
+        self.assertIn("table inet bench", rules)
+        self.assertIn("policy drop", rules)
+        self.assertIn('iifname "usb0" oifname "wlan0" accept', rules)
+        self.assertIn('ip saddr 10.42.0.0/24 oifname "wlan0" masquerade', rules)
+
+
 if __name__ == "__main__":
     unittest.main()

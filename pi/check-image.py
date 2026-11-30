@@ -156,6 +156,7 @@ def check(c, img, mnt):
     avahi = read(os.path.join(root, "etc/avahi/avahi-daemon.conf"))
     c.expect(re.search(r"^allow-interfaces=wlan0$", avahi, re.M), "avahi-daemon: mDNS on wlan0 only",
              "avahi-daemon.conf has no allow-interfaces=wlan0")
+    c.expect(os.path.exists(os.path.join(root, "usr/sbin/nft")), "nft (for bench net share)", "no /usr/sbin/nft")
     for d in ("etc/bench-settings", "srv/bench"):
         c.expect(os.path.isdir(os.path.join(root, d)), "mount point /" + d, "/%s missing" % d)
     for prog in ("usr/local/bin/bench", "usr/local/sbin/bench-firstboot"):
