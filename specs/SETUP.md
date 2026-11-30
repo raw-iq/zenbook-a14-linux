@@ -104,40 +104,50 @@ title are the release name, assets are the `linux-image` package, the A14 device
 
 ## Test install
 
-`setup/test-install.py`, one Python 3 file, standard library only, runs on the lab computer and
-puts a fresh Concept install on the lab A14 with nobody at the laptop. It replaces the laptop's
-Linux and keeps Windows:
+The test install puts a fresh Concept install on the lab A14 the way a reader of `docs/setup.md`
+would: the unchanged Concept image is booted and its installer is driven screen by screen, with
+nobody at the laptop. It replaces the laptop's Linux and keeps Windows. The tools:
 
-1. Download the Concept image named in Starting point into its cache and check it against the
-   SHA-256 pinned in the script. The image directory publishes no checksums, so the pin is taken
-   from the first download and changed only together with the image name.
-2. Build an install image from it with `xorriso`: an `autoinstall.yaml` at the root of the image,
-   and the image's GRUB menu with `autoinstall` added to the install entry and a timeout of 0, so
-   the installer neither asks nor waits.
-3. The autoinstall configuration follows the one the installer recorded for the lab A14's own
-   install (`/var/log/installer/autoinstall-user-data`). In storage, every partition on the
-   NVMe disk is kept as it is (`preserve: true`), except the two Linux partitions, `/boot`
-   (ext4) and the LUKS volume holding the LVM root. Those two are recreated in their places, with
-   the same sizes and an encrypted root. The EFI system partition is kept and not formatted.
-   Before writing, the script reads the laptop's partition table and refuses to go on unless the
-   Linux partitions are where the configuration has them and the Windows partitions are
+- **Pi bench:** its drive serves the Concept image, its keyboard does the typing, and its network
+  sharing gives the laptop a network (see Network during setup).
+- **Camera:** a webcam on the lab computer aimed at the laptop's screen. A frame is taken after
+  every key sequence, and the next sequence is sent only once the frame shows the expected
+  screen.
+- **SSH:** into the live session once it is up, and into the new install after its first boot,
+  for every check and command that does not need the screen.
+
+`setup/test-install.py` (one Python 3 file, standard library only, run on the lab computer) does
+the mechanical parts: downloads the Concept image named in Starting point into its cache and
+checks it against the SHA-256 pinned in the script (the image directory publishes no checksums,
+so the pin is taken from the first download and changes only with the image name); copies it to
+the Pi (`/srv/bench/drives/`) and loads it as the bench drive; adds a one-time boot entry on the
+laptop for the drive's `\EFI\BOOT\BOOTAA64.EFI` (`efibootmgr --create-only`, then `BootNext`;
+Secure Boot is off on the lab A14) and reboots it; takes camera frames; sends key sequences
+through `bench`; and runs the final checks. The screens in between are read from the frames by
+the agent running the test.
+
+The order:
+
+1. Copy the laptop's `~/notes/log.md` to the lab computer (the wipe deletes it), record the
+   partition table, turn on the Pi's network sharing, and boot the laptop from the bench drive.
+2. In the live session, open a terminal with the keyboard and type the commands that start an
+   SSH server with the lab computer's key (the live session has none). Over SSH, check that the
+   partition table is the recorded one.
+3. Delete the old Linux partitions over SSH: `/boot` (ext4) and the LUKS volume with the LVM root,
+   and nothing else. The EFI system partition, Windows and the vendor partitions stay as they are.
+   The installer then finds free space next to Windows, as on a laptop installed for the first
+   time.
+4. Run the installer through its screens with the keyboard, making the choices `docs/setup.md`
+   gives: install next to Windows in the free space, with LVM and encryption. A screen that the
+   guide does not describe, or describes wrongly, is fixed in the guide. Passwords and the
+   encryption passphrase come from files on the lab computer and are typed, never written to the
+   repository.
+5. After the reboot, type the encryption passphrase at the unlock prompt, log in, and with the
+   keyboard install the SSH server and the lab computer's key. Over SSH, put back the lab
+   settings (see Not in setup).
+6. Eject the bench drive, remove the one-time boot entry if it is still there, and check: the
+   Concept kernel is running, Windows is still in the firmware's boot list and its partitions are
    unchanged.
-4. Late commands in the configuration put back the lab settings (see Not in setup): the
-   lab computer's SSH key, passwordless sudo, the disk-unlock key file, the watchdog and panic
-   parameters and masked suspend, so the new install can be reached and unlocked without
-   anyone at the laptop. The password hash, SSH key and LUKS key come from files on the lab
-   computer given on the command line and never enter the repository or the image directory
-   kept by the workflow.
-5. Copy the install image to the Pi bench (`/srv/bench/drives/`) and load it as the bench drive.
-   On the laptop, add a one-time boot entry for the bench drive's `\EFI\BOOT\BOOTAA64.EFI`
-   (`efibootmgr --create-only`, then `BootNext`) and reboot. Secure Boot is off on the lab A14.
-6. Wait for the new install over SSH (default 60 min), eject the bench drive, remove the one-time
-   boot entry if the installer kept it, and check: the Concept kernel is running, Windows is
-   still in the firmware's boot list, and its partitions are unchanged.
-
-The installer needs a network (see Network during setup); the test install uses the Pi bench's
-network sharing. Copy the laptop's `~/notes/log.md` to the lab computer before step 5; the wipe
-deletes it.
 
 ## Not in setup
 
@@ -169,9 +179,11 @@ Tests run in their numbered order. All of them are unattended: none needs the ow
    `install` changes nothing.
 2. On the lab A14 (already set up by hand): `install --dry-run` reports every step
    as in place or names the difference; nothing is written.
-3. `test-install.py` replaces the lab A14's Linux with a fresh Concept install, as
-   in Test install: it comes up over SSH on the Concept kernel, and Windows still boots from the
-   firmware's boot menu (checked by the partition table and the boot entry, not by booting it).
+3. The test install (see Test install) replaces the lab A14's Linux with a fresh Concept install
+   from the unchanged image, driven by keyboard, camera and SSH: it comes up over SSH on the
+   Concept kernel, and Windows still boots from the firmware's boot menu (checked by the partition
+   table and the boot entry, not by booting it). The frame of every installer screen is kept with
+   the test results.
 4. With the Pi bench providing the network (or a USB Ethernet adapter),
    `a14-setup.py install` runs to the end; after the reboot the A14 kernel is running and display,
    USB-C data, Wi-Fi, Bluetooth, both cameras, the sound card with the speaker gain ceiling, the
