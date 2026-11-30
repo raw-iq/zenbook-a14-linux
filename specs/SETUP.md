@@ -131,14 +131,15 @@ Passwords and hashes go to the laptop on SSH's standard input, never in a comman
 never printed or logged.
 
 1. Back up the laptop to `/srv/bench/backup/<date>/` on the Pi, since the wipe deletes it: the
-   paths given with `--backup` (repeatable) as one tar archive; for each git repository given
-   with `--bundle`, the branches that exist on none of its remotes as a git bundle; the lab
-   settings files (see Not in setup); and `/var/log/installer/`, whose `autoinstall-user-data` is
-   the recorded configuration; and the SSH host keys. The archive and the recorded configuration
-   are mode 0600. The script checks each archive with `tar -t`, and each bundle with
-   `git bundle verify` on the Pi, in a scratch repository holding the bundle's prerequisite
-   commits fetched (`--depth 1`) from the repository's remote. Then record the partition table and
-   turn on network sharing. The run's log is kept on the Pi beside the backup.
+   paths given with `--backup` (repeatable) as one tar archive; for each git repository given with
+   `--bundle`, the branches that exist on none of its remotes as a git bundle; the lab settings
+   files (see Not in setup); and `/var/log/installer/`, whose `autoinstall-user-data` is the
+   recorded configuration; and the SSH host keys. The archive and the recorded configuration are
+   mode 0600. The script checks each archive with `tar -t`, and each bundle with `git bundle
+   verify` on the Pi, in a scratch repository holding the bundle's prerequisite commits fetched
+   from the repository's remote without their trees (`--depth 1 --filter=tree:0`; a full kernel
+   tree does not fit the Pi's memory). Then record the partition table and turn on network sharing.
+   The run's log is kept on the Pi beside the backup.
 2. Download the Concept image named in Starting point to `/srv/bench/drives/` and check it against
    the SHA-256 pinned in the script (the image directory publishes no checksums, so the pin is
    taken from the first download and changes only with the image name). Make the `--backup`
