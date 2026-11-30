@@ -56,7 +56,7 @@ jobs:
       - name: Unit tests of bench.py and flash.py
         run: python3 -m unittest discover -s pi -p 'test_*.py' -v
 
-      - name: Test 10, the owner's guide
+      - name: Test 16, the owner's guide
         run: python3 pi/check-docs.py
 
       - name: 1. Fetch rpi-image-gen

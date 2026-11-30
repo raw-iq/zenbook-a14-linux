@@ -144,6 +144,7 @@ Run on the Pi, with `sudo` (it needs root); `bench --help` lists everything.
 | `bench drive status` | `bench drive status` |
 | `bench serial send <text>` | `sudo bench serial send hello` |
 | `bench serial read [--timeout s]` | `sudo bench serial read --timeout 30` |
+| `bench net share on` / `off` / `status` | `sudo bench net share on` (see below) |
 | `bench status` | `bench status` |
 | `bench settings show` | `sudo bench settings show` (never shows a password) |
 | `bench settings wifi add <ssid>` | `ssh -t <pi> sudo bench settings wifi add 'Second network'` (asks for the password) |
@@ -158,6 +159,14 @@ Run on the Pi, with `sudo` (it needs root); `bench --help` lists everything.
 Key names: letters, digits, `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`,
 `right`, `f1` to `f12`, `del`, and `ctrl`, `shift`, `alt`, `super` in chords joined with `+`.
 `--hold` and `--gap` set how long each key is held and the pause between keys, in milliseconds.
+
+`bench net share on` gives the laptop internet access through the Pi's Wi-Fi over the USB cable,
+for when the laptop's own network does not work (for example a fresh system without the A14's
+Wi-Fi firmware). The Pi then offers itself (`10.42.0.1`) as gateway and DNS server on the USB
+link. The laptop picks that up when it renews its lease: with NetworkManager, activate the USB
+connection again (`nmcli connection up '<connection>'`; `nmcli device` names it). `sudo bench net
+share off` stops sharing, and the next renewal drops the route. Sharing is also off after every
+reboot of the Pi.
 
 ## Updating the bench
 
@@ -209,11 +218,11 @@ for r in $runs; do gh run download "$r" --dir ~/pi-bench-updates; done
 Then, from a checkout of this repository, with the older of the two first:
 
 ```
-python3 pi/bench-test.py --pi <user>@a14-bench.local --laptop <laptop host> --tests 2-14 \
+python3 pi/bench-test.py --pi <user>@a14-bench.local --laptop <laptop host> --tests 2-15 \
     --images $(ls ~/pi-bench-updates/*/pi-bench-*.img.xz | sort -V)
 ```
 
-Test 1 (the image build) and test 15 (this guide) run on GitHub. What the script needs from you:
+Test 1 (the image build) and test 16 (this guide) run on GitHub. What the script needs from you:
 
 - **Test 2** is the first with hands on the bench. Before starting the script: flash the card
   as above, put it in the Pi, cable the laptop's USB-A port to **USB**, and leave **PWR IN**
@@ -225,12 +234,16 @@ Test 1 (the image build) and test 15 (this guide) run on GitHub. What the script
 - **Tests 4 to 8** run by themselves: the Pi reboots once (test 3), the laptop briefly shows a
   keyboard, a disk and a network adapter in use. No key reaches the laptop's desktop: the keyboard
   test grabs the device.
-- **Test 9** reboots the laptop. Leave it out (`--tests 2-8,10-14`) when the laptop is in use.
+- **Test 9** reboots the laptop. Leave it out (`--tests 2-8,10-15`) when the laptop is in use.
 - **Tests 10 to 14** update the Pi four times (two good images, one with the gadget switched off,
   one that cannot mount its root) and need nothing from you. Test 13 adds a second Wi-Fi network
   under a test name and asks you for nothing: the script types a made-up password itself.
-- **Test 16** is a re-flash: move the card to the reader, run the `flash.py` line from Flashing
+- **Test 15** switches the laptop's Wi-Fi off for a few minutes, turns sharing on and downloads
+  100 MB through the Pi, then turns sharing off, switches the Wi-Fi back on and reboots the Pi.
+  While the Wi-Fi is off the script reaches the laptop through the Pi; a timer on the laptop
+  switches the Wi-Fi back on after 15 minutes whatever happens to the script.
+- **Test 17** is a re-flash: move the card to the reader, run the `flash.py` line from Flashing
   again (it asks no questions and names the settings it keeps), put the card back, then run
-  `python3 pi/bench-test.py ... --tests 16`.
+  `python3 pi/bench-test.py ... --tests 17`.
 
 If a step in this guide is unclear or wrong, report it so the guide gets fixed.

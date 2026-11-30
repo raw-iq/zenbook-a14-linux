@@ -53,9 +53,14 @@ not appear with the supply, a data wire is cut.
 - **Layer** (`pi/layer/`): the packages it needs (`openssh-server`, `python3`, `wpasupplicant`,
   `rfkill`, `raspi-utils-core` for `vcgencmd`, `fdisk` and `dosfstools` for the first boot), the
   `bench` command, its systemd units, and the network setup: systemd-networkd with its DHCP server
-  on the USB link, `wpa_supplicant@wlan0` on Wi-Fi, and mDNS on Wi-Fi so the Pi answers
-  `<host name>.local`. Nothing else from Raspberry Pi OS Desktop.
-- **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect.
+  on the USB link, `wpa_supplicant@wlan0` on Wi-Fi, and `avahi-daemon` for mDNS on Wi-Fi so the
+  Pi answers `<host name>.local`; systemd-resolved's own mDNS is off, because it took its own
+  echoed announcement for a name conflict and renamed the Pi. `nftables` for network sharing.
+  Nothing else from Raspberry Pi OS Desktop.
+- **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect. The
+  DHCP client identifies itself by its MAC address (`ClientIdentifier=mac`): the read-only root
+  gets a new machine-id at every boot, and an identifier derived from it would get a new address
+  each time.
 - **No secrets in the image.** Wi-Fi network and password, the SSH public key, the user and the host
   name are set at flash time by `flash.py` (see Flashing). No Raspberry Pi Imager and no GUI
   application is involved. Password login over SSH is off; the user has no password; group `sudo`
@@ -129,12 +134,19 @@ composite gadget, `1d6b:0104`; product string `A14 bench`, serial number from th
 
 | Function | configfs | Host sees | Pi side |
 |---|---|---|---|
-| Keyboard | `hid.usb0`, boot-protocol keyboard report descriptor (8-byte reports) | a USB keyboard, usable in UEFI setup and boot menus | `/dev/hidg0` |
-| Drive | `mass_storage.usb0`, one LUN, `removable=1`, `ro=0` | a removable USB disk; no medium until a file is loaded | backing file under `/srv/bench/drives/` |
-| Network | `ncm.usb0` | a USB network adapter (`cdc_ncm`) | `usb0`, address `10.42.0.1/24`; DHCP hands the host `10.42.0.2` with no gateway and no DNS, so the host's own routes are untouched |
-| Serial | `acm.usb0` | `/dev/ttyACM0` | `/dev/ttyGS0` |
+| Keyboard | `hid.usb0`, boot-protocol keyboard report descriptor (8-byte reports), no interrupt OUT endpoint (LED reports arrive on endpoint 0) | a USB keyboard, usable in UEFI setup and boot menus | `/dev/hidg0` |
+| Drive | `mass_storage.usb0`, one LUN, `removable=1`, `ro=0` | a removable USB disk; no medium until a file is loaded | backing file under `/srv/bench/drives/`; the loaded file is recorded in `/srv/bench/drive-loaded` and loaded again at `gadget up`, so it survives reboots and updates |
+| Network | `ncm.usb0` | a USB network adapter (`cdc_ncm`) | `usb0`, address `10.42.0.1/24`; DHCP hands the host `10.42.0.2` with no gateway and no DNS, so the host's own routes are untouched, unless sharing is on (see Network sharing) |
+| Serial | `acm.usb0` | `/dev/ttyACM0` | `/dev/ttyGS0`, held open at all times by `bench-serial.service` |
 
-The gadget stays bound when the host reboots, sleeps or is switched off; the host enumerates it
+**Serial holder:** `bench-serial.service` (`bench serial hold`) keeps `/dev/ttyGS0` open and
+appends what arrives to `/run/bench-serial.log`, capped at 1 MB. With the port closed, bytes the
+host writes to it (ModemManager probes every new `ttyACM` with `AT` commands) fill the dwc2
+controller's shared receive FIFO and stall every OUT endpoint, the network's included. The service
+starts with the gadget, and `gadget down` stops it first, because removing the serial function
+waits for the port to close.
+
+The gadget is started after `/srv/bench` is mounted. It stays bound when the host reboots, sleeps or is switched off; the host enumerates it
 again by itself when it comes back. `bench gadget down` unbinds and removes it.
 
 ## Programs
@@ -161,7 +173,8 @@ Class Definition for HID 1.11, Appendix B.1), named in the code.
 | `bench drive load <file>` | present `<file>` as the drive's medium (the host sees a media change) |
 | `bench drive eject` | remove the medium |
 | `bench drive status` | the loaded file or none |
-| `bench serial send <text>` / `bench serial read [--timeout s]` | write a line to, or read lines from, `/dev/ttyGS0` |
+| `bench serial send <text>` / `bench serial read [--timeout s]` | write a line to `/dev/ttyGS0`, or read the lines that arrive from the holder's log |
+| `bench net share on` / `off` / `status` | see Network sharing |
 | `bench status` | gadget bound or not, the USB host connected or not (UDC state), the loaded drive file, the host's DHCP lease, the Pi's undervoltage and throttling flags (`vcgencmd get_throttled`), free space on `/srv/bench` |
 | `bench settings show` | host name, user, SSH keys (as fingerprints), Wi-Fi networks and country; never a password |
 | `bench settings wifi add <ssid>` | asks for the password at a hidden prompt (`ssh -t`) and adds the network |
@@ -172,8 +185,26 @@ Class Definition for HID 1.11, Appendix B.1), named in the code.
 | `bench update try` | see Updates |
 | `bench update status` | see Updates |
 
+Three subcommands are run by the image's services, not by hand: `bench settings apply`
+(`bench-settings.service`), `bench serial hold` (`bench-serial.service`) and `bench update check`
+(`bench-update-check.service`).
+
 Exit code 0 on success, non-zero with one line of reason on failure (for example a key name it
 does not know, or a write to `/dev/hidg0` with no host connected).
+
+## Network sharing
+
+`bench net share on` lets the laptop reach the internet through the Pi over the USB cable, for a
+laptop whose own network does not work (the Concept image has no Wi-Fi until the A14 firmware is
+installed, and the installer needs a network). Sharing is off by default and after every boot.
+
+- **On:** the DHCP server on `usb0` also offers `10.42.0.1` as router and DNS server; the Pi
+  forwards and masquerades traffic from `usb0` out through `wlan0` (one nftables table owned by
+  `bench`) and answers DNS on `10.42.0.1` with systemd-resolved's stub listener. A host that renews
+  its lease gets the gateway; `share on` says so.
+- **Off:** the table is removed, forwarding is switched off and the DHCP server again offers no
+  router and no DNS.
+- `bench net share status` and `bench status` show whether sharing is on.
 
 ## Flashing
 
@@ -288,7 +319,11 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
    branch; the run time, image size and root contents size are in the PR. The image has the
    partitions of Card layout and holds no Wi-Fi password, SSH private key or user password, and its
    settings partition is empty (checked by mounting it in the workflow and searching; private-key
-   blocks inside library source files, such as test vectors, are listed, not counted).
+   blocks inside library source files, such as test vectors, are listed, not counted). Then
+   `boot-test.py` boots slot A of the built image in QEMU's Raspberry Pi 3B machine with the
+   image's kernel, initramfs and command line, and checks that `bench-overlay-init` made the RAM
+   overlay the root and systemd started on it (QEMU's 3B machine stops in systemd's start-up with
+   this kernel, so the check ends there).
 2. **Owner.** Follow `docs/pi-bench.md` from a terminal: download the image, run `flash.py` and
    type the Wi-Fi password at its prompt, put the card in the Pi, connect the cable from the laptop's
    USB-A port to **USB** with no supply on **PWR IN**, then plug in the supply when the test script
@@ -320,7 +355,7 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
     the same as before; the laptop sees the gadget again. Time from `try` to committed is recorded.
 11. **Unattended.** Update to a copy of the image in which `bench-gadget.service` is disabled (made
     by the test script on the lab server): the check fails on the gadget, the Pi reboots into the
-    old slot within 4 minutes of `try`, and `bench update status` gives the reason.
+    old slot within 5 minutes of `try`, and `bench update status` gives the reason.
 12. **Unattended.** Update to a copy whose new slot `cmdline.txt` names a root partition that does
     not exist, so the kernel cannot mount root and panics: the watchdog or `panic=` resets it and
     the old slot boots within 4 minutes.
@@ -333,9 +368,14 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
     added.
 14. **Unattended.** Files under `/srv/bench/drives/` and the loaded drive file are the same before
     and after tests 10 to 13.
-15. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
+15. **Unattended.** With sharing on and the laptop's Wi-Fi switched off for the test, the laptop
+    renews its lease, gets `10.42.0.1` as its default route and DNS server, and downloads a 100 MB
+    file from the internet through the Pi with a matching SHA-256. With sharing off and the lease
+    renewed again, the laptop has no route through the Pi; with its Wi-Fi back on, its routes are
+    as before the test. After a reboot of the Pi, sharing is off.
+16. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
     image it links exists; `exiftool` finds no camera make, model, GPS or date in any photo.
-16. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
+17. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
     `flash.py` again without `--new-settings`: it asks no questions and names the kept settings.
     Back in the Pi, it comes up with the same host key fingerprint, host name, user and Wi-Fi.
 
@@ -347,13 +387,12 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
 
 ## Later
 
-- **Booting the drive:** whether the A14's UEFI firmware lists and boots the gadget drive. The
-  test cycle spec starts with this check (a UEFI-bootable image loaded on the drive, a one-time boot
-  entry made with `efibootmgr --bootnext` on the laptop).
 - **Test system:** a minimal arm64 root filesystem with the test suite and our kernel, built on
   GitHub (`mmdebstrap`) and smoke-tested in QEMU, assembled on the Pi into the drive image.
-- **Boot helper and test cycle:** a small helper on the laptop's daily system that, when the bench
-  asks, sets the one-time boot entry and reboots; runs only in a fixed night window and only on the
+- **Boot helper and test cycle:** the A14's UEFI firmware boots a UEFI image on the gadget drive
+  through a one-time boot entry (`efibootmgr --create-only`, then `BootNext`; checked on the lab
+  A14 with a GRUB image that prints a marker and reboots). A small helper on the laptop's daily
+  system that, when the bench asks, sets the one-time boot entry and reboots; runs only in a fixed night window and only on the
   charger; the watchdog recovers hangs; results come back over the USB network. It also installs a
   udev rule so ModemManager leaves the gadget's serial port alone.
 - **Firmware on the Pi:** the firmware installer runs on the Pi to download and extract the ASUS

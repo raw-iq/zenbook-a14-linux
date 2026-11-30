@@ -27,6 +27,8 @@ mmdebstrap:
     # its own announcements, echoed back on the Wi-Fi, for a conflict and
     # renamed the host; avahi recognises its own packets.
     - avahi-daemon
+    # bench net share: forwarding and masquerading from usb0 out through wlan0
+    - nftables
     # vcgencmd, for the undervoltage and throttling flags
     - raspi-utils-core
     # growing /srv/bench on the first boot, checking /boot

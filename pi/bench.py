@@ -310,6 +310,8 @@ def gadget_create():
     write(hid + "/protocol", "1")
     write(hid + "/subclass", "1")
     write(hid + "/report_length", "8")
+    # No interrupt OUT endpoint: the host sends LED reports on endpoint 0.
+    write(hid + "/no_out_endpoint", "1")
     with open(hid + "/report_desc", "wb") as f:
         f.write(KEYBOARD_REPORT_DESC)
 
@@ -1262,6 +1264,124 @@ def throttled():
     return "%#x (%s)" % (value, ", ".join(flags) if flags else "none")
 
 
+# Network sharing
+#
+# With sharing on, the host on the USB link reaches the internet through the
+# Pi: the DHCP server on usb0 offers the Pi as router and DNS server, the
+# nftables table below forwards and masquerades usb0 traffic out of wlan0, and
+# systemd-resolved answers DNS on the Pi's USB address. Every piece lives in
+# /run or in the kernel, so sharing is off after every boot.
+
+USB_ADDRESS = "10.42.0.1"
+USB_SUBNET = "10.42.0.0/24"
+SHARE_TABLE = "bench"  # the one nftables table bench owns (family inet)
+SHARE_DHCP = "/run/systemd/network/10-usb0.network.d/50-bench-share.conf"
+SHARE_DNS = "/run/systemd/resolved.conf.d/50-bench-share.conf"
+IP_FORWARD = "/proc/sys/net/ipv4/ip_forward"
+
+SHARE_DHCP_TEXT = """# bench net share on: offer this Pi as router and DNS server.
+[DHCPServer]
+EmitRouter=yes
+EmitDNS=yes
+DNS=%s
+""" % USB_ADDRESS
+
+SHARE_DNS_TEXT = """# bench net share on: the stub resolver also answers on the USB link.
+[Resolve]
+DNSStubListenerExtra=%s
+""" % USB_ADDRESS
+
+# Forward only from the USB link out through Wi-Fi, and the replies back.
+SHARE_RULES = """table inet %(t)s {
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        iifname "usb0" oifname "wlan0" accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr %(net)s oifname "wlan0" masquerade
+    }
+}
+""" % {"t": SHARE_TABLE, "net": USB_SUBNET}
+
+
+def run_checked(cmd, input=None):
+    try:
+        r = subprocess.run(cmd, input=input, capture_output=True, text=True)
+    except OSError as e:
+        raise BenchError("%s: %s" % (cmd[0], e.strerror))
+    if r.returncode != 0:
+        raise BenchError("%s: %s" % (" ".join(cmd), (r.stderr or r.stdout).strip() or "exit %d" % r.returncode))
+    return r
+
+
+def share_table_exists():
+    try:
+        r = subprocess.run(["nft", "list", "table", "inet", SHARE_TABLE], capture_output=True, text=True)
+    except OSError:
+        return False
+    return r.returncode == 0
+
+
+def share_parts():
+    """Which parts of sharing are in place. Only root can list the nftables
+    table; without root it is left out."""
+    parts = {
+        "forwarding": read(IP_FORWARD) == "1",
+        "DHCP router and DNS": os.path.exists(SHARE_DHCP),
+        "DNS on " + USB_ADDRESS: os.path.exists(SHARE_DNS),
+    }
+    if os.geteuid() == 0:
+        parts["nftables table"] = share_table_exists()
+    return parts
+
+
+def share_state(parts=None):
+    parts = share_parts() if parts is None else parts
+    if all(parts.values()):
+        return "on"
+    if not any(parts.values()):
+        return "off"
+    return "partly on (%s; run bench net share on or off)" % ", ".join(
+        "%s %s" % (name, "yes" if v else "no") for name, v in parts.items())
+
+
+def share_apply():
+    """Makes resolved and networkd take the drop-ins as they are now."""
+    run_checked(["systemctl", "restart", "systemd-resolved.service"])
+    run_checked(["networkctl", "reload"])
+
+
+def share_on():
+    need_root()
+    if not os.path.isdir("/sys/class/net/usb0"):
+        raise BenchError("no usb0: the gadget's network function is not up")
+    # Replace the table in one transaction, whether it exists or not.
+    run_checked(["nft", "-f", "-"], input="add table inet %s\ndelete table inet %s\n%s" % (
+        SHARE_TABLE, SHARE_TABLE, SHARE_RULES))
+    write(IP_FORWARD, "1")
+    for path, text in ((SHARE_DHCP, SHARE_DHCP_TEXT), (SHARE_DNS, SHARE_DNS_TEXT)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, text, 0o644)
+    share_apply()
+    print("sharing on: usb0 forwarded and masqueraded out through wlan0; DNS answers on %s" % USB_ADDRESS)
+    print("a host on the USB link gets %s as router and DNS server when it renews its DHCP lease" % USB_ADDRESS)
+
+
+def share_off():
+    need_root()
+    if share_table_exists():
+        run_checked(["nft", "delete", "table", "inet", SHARE_TABLE])
+    write(IP_FORWARD, "0")
+    for path in (SHARE_DHCP, SHARE_DNS):
+        if os.path.exists(path):
+            os.remove(path)
+    share_apply()
+    print("sharing off: no forwarding; the DHCP server offers no router and no DNS")
+    print("a host on the USB link drops the route through %s when it renews its DHCP lease" % USB_ADDRESS)
+
+
 def status():
     if not os.path.isdir(GADGET):
         gadget = "not set up"
@@ -1273,6 +1393,7 @@ def status():
     print("host: " + udc_state())
     print("drive: " + (drive_file() or "none"))
     print("lease: " + dhcp_leases())
+    print("sharing: " + share_state())
     print("throttled: " + throttled())
     try:
         usage = shutil.disk_usage(BENCH_DIR)
@@ -1320,7 +1441,13 @@ def main(argv=None):
     rd.add_argument("--timeout", type=float, default=5.0, metavar="S", help="seconds (default 5)")
     ssub.add_parser("hold", help="keep /dev/ttyGS0 open and log it (bench-serial.service)")
 
-    sub.add_parser("status", help="gadget, host, drive, lease, power and space")
+    n = sub.add_parser("net", help="the USB network link")
+    nsub = n.add_subparsers(dest="action", metavar="action")
+    nsub.required = True
+    sh = nsub.add_parser("share", help="share the Pi's Wi-Fi with the USB host")
+    sh.add_argument("state", choices=["on", "off", "status"])
+
+    sub.add_parser("status", help="gadget, host, drive, lease, sharing, power and space")
 
     st = sub.add_parser("settings", help="host name, user, SSH keys, Wi-Fi (the settings partition)")
     stsub = st.add_subparsers(dest="action", metavar="action")
@@ -1366,6 +1493,13 @@ def main(argv=None):
             serial_hold()
         else:
             serial_read(args.timeout)
+    elif args.cmd == "net":
+        if args.state == "on":
+            share_on()
+        elif args.state == "off":
+            share_off()
+        else:
+            print("sharing: " + share_state())
     elif args.cmd == "settings":
         settings_command(args)
     elif args.cmd == "update":
