@@ -106,46 +106,43 @@ title are the release name, assets are the `linux-image` package, the A14 device
 
 The test install puts a fresh Concept install on the lab A14 with nobody at the laptop. It
 replaces the laptop's Linux and keeps Windows. It checks the result of an install, not the
-installer's screens.
+installer's screens. It runs on the Pi bench, which has everything it needs: the drive serves the
+Concept image, the keyboard types the few commands that start SSH in the live session, network
+sharing gives the laptop a network (see Network during setup), and SSH reaches the laptop over the
+USB link at `10.42.0.2`. No other computer takes part.
 
-- **Pi bench:** its drive serves the Concept image, its keyboard types the few commands that start
-  SSH in the live session, and its network sharing gives the laptop a network (see Network during
-  setup).
-- **Camera:** a webcam on the lab computer aimed at the laptop's screen. A frame is taken before
-  each typed command to see that the expected screen is up, since nothing else can be read before
-  SSH is running.
-- **SSH:** everything after that: the partitions, the install and the checks.
+`setup/test-install.py`, one Python 3 file, standard library only, runs on the Pi from a copy of
+this repository under `/srv/bench`. The user password hash and the SSH public keys for the new
+install (the Pi's own, and any others the operator adds) are in files under `/srv/bench`, mode
+0600, given on the command line; they never enter the repository.
 
-`setup/test-install.py`, one Python 3 file, standard library only, runs on the lab computer:
-
-1. Copy the laptop's `~/notes/log.md` to the lab computer (the wipe deletes it), record the
-   partition table, and turn on the Pi's network sharing.
-2. Download the Concept image named in Starting point into its cache and check it against the
-   SHA-256 pinned in the script (the image directory publishes no checksums, so the pin is taken
-   from the first download and changes only with the image name). Copy it to the Pi
-   (`/srv/bench/drives/`) and load it as the bench drive. On the laptop, add a one-time boot
-   entry for the drive's `\EFI\BOOT\BOOTAA64.EFI` (`efibootmgr --create-only`, then
-   `BootNext`; Secure Boot is off on the lab A14) and reboot.
-3. In the live session, open a terminal with the bench keyboard and type the commands that
-   install and start an SSH server with the lab computer's key.
+1. Copy the laptop's `~/notes/log.md` and `/var/log/installer/autoinstall-user-data` to
+   `/srv/bench` (the wipe deletes them), record the partition table, and turn on network sharing.
+2. Download the Concept image named in Starting point to `/srv/bench/drives/` and check it against
+   the SHA-256 pinned in the script (the image directory publishes no checksums, so the pin is
+   taken from the first download and changes only with the image name). Load it as the bench
+   drive. On the laptop, add a one-time boot entry for the drive's `\EFI\BOOT\BOOTAA64.EFI`
+   (`efibootmgr --create-only`, then `BootNext`; Secure Boot is off on the lab A14) and reboot.
+3. The live session is up when the laptop takes its DHCP lease on the USB link. Then open a
+   terminal with the bench keyboard and type the commands that install and start an SSH server
+   with the Pi's key. SSH answering shows the typing worked; if it does not answer within 2
+   minutes, the script types the commands again, at most three times.
 4. Over SSH, check that the partition table is the recorded one, then delete the old Linux
    partitions (`/boot` and the LUKS volume with the LVM root) and nothing else. The EFI system
    partition, Windows and the vendor partitions stay as they are.
-5. Run the Concept installer over SSH with an autoinstall configuration: the one the installer
-   recorded for the lab A14's own install (`/var/log/installer/autoinstall-user-data`, copied off
-   the laptop in step 1), with the storage changed to one ext4 root in the free space, no
-   encryption, and the EFI system partition kept and not formatted. Every other partition is
-   `preserve: true`. The configuration goes to the running installer (its server listens on a
-   local socket in the live session). If this image's installer does not take a configuration
-   once it is running, the script instead adds the configuration as `autoinstall.yaml` to a copy
-   of the image with `xorriso` and boots that copy in step 2; the build report says which way
-   works. The user password hash and the SSH key come from files on the lab computer and never
-   enter the repository.
-6. The configuration's late commands install the SSH server with the lab computer's key and put
-   back the lab settings (see Not in setup). After the installer's reboot, wait for SSH on the new
-   install (default 60 min), eject the bench drive, remove the one-time boot entry if it is still
-   there, and check: the Concept kernel is running, Windows is still in the firmware's boot list
-   and its partitions are unchanged.
+5. Run the Concept installer over SSH with an autoinstall configuration: the recorded one from
+   step 1, with the storage changed to one ext4 root in the free space, no encryption, and the EFI
+   system partition kept and not formatted. Every other partition is `preserve: true`. The
+   configuration goes to the running installer (its server listens on a local socket in the live
+   session). If this image's installer does not take a configuration once it is running, the
+   script instead adds the configuration as `autoinstall.yaml` to a copy of the image with
+   `xorriso` (then added to the Pi image) and boots that copy in step 2; the build report says
+   which way works.
+6. The configuration's late commands install the SSH server with the keys and put back the lab
+   settings (see Not in setup). After the installer's reboot, wait for SSH on the new install
+   (default 60 min), eject the bench drive, remove the one-time boot entry if it is still there,
+   and check: the Concept kernel is running, Windows is still in the firmware's boot list and its
+   partitions are unchanged.
 
 ## Not in setup
 
