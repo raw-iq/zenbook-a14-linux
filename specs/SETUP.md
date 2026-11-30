@@ -160,25 +160,25 @@ the disk-unlock key file, masked suspend, the saved GRUB default for test kernel
 
 ## Tests
 
-Tests run in their numbered order. Each is marked **owner** or **unattended**.
+Tests run in their numbered order. All of them are unattended: none needs the owner at the laptop.
 
-1. **Unattended.** Unit tests in the workflow (`setup/test_a14_setup.py`, made-up data, no
+1. Unit tests in the workflow (`setup/test_a14_setup.py`, made-up data, no
    firmware, no network beyond a local test server): the checks refuse a wrong model, BIOS and
    distribution; the GRUB script lists A14 kernels newest first with the device tree and
    parameters; the manifest records and `uninstall` restores the previous state; a second
    `install` changes nothing.
-2. **Unattended.** On the lab A14 (already set up by hand): `install --dry-run` reports every step
+2. On the lab A14 (already set up by hand): `install --dry-run` reports every step
    as in place or names the difference; nothing is written.
-3. **Unattended.** `test-install.py` replaces the lab A14's Linux with a fresh Concept install, as
+3. `test-install.py` replaces the lab A14's Linux with a fresh Concept install, as
    in Test install: it comes up over SSH on the Concept kernel, and Windows still boots from the
    firmware's boot menu (checked by the partition table and the boot entry, not by booting it).
-4. **Unattended.** With the Pi bench providing the network (or a USB Ethernet adapter),
+4. With the Pi bench providing the network (or a USB Ethernet adapter),
    `a14-setup.py install` runs to the end; after the reboot the A14 kernel is running and display,
    USB-C data, Wi-Fi, Bluetooth, both cameras, the sound card with the speaker gain ceiling, the
    keyboard backlight, the CPU cap and the charge limit work; the Concept kernel still boots from
    the menu.
-5. **Unattended.** `status` reports every step in place. `uninstall` and a reboot bring back the
+5. `status` reports every step in place. `uninstall` and a reboot bring back the
    Concept kernel as the default with nothing of this script left except the running state; a
    second `install` sets it up again.
-6. **Unattended.** The same run with no network and the three files given on the command line
+6. The same run with no network and the three files given on the command line
    reaches the same state.
