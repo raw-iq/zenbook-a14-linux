@@ -102,6 +102,43 @@ builds of `main` as GitHub Releases (see the change to [KERNEL-BUILD.md](KERNEL-
 title are the release name, assets are the `linux-image` package, the A14 device tree and a
 `SHA256SUMS` file. Builds of other branches stay workflow artifacts.
 
+## Test install
+
+`setup/test-install.py`, one Python 3 file, standard library only, runs on the lab computer and
+puts a fresh Concept install on the lab A14 with nobody at the laptop. It replaces the laptop's
+Linux and keeps Windows:
+
+1. Download the Concept image named in Starting point into its cache and check it against the
+   SHA-256 pinned in the script. The image directory publishes no checksums, so the pin is taken
+   from the first download and changed only together with the image name.
+2. Build an install image from it with `xorriso`: an `autoinstall.yaml` at the root of the image,
+   and the image's GRUB menu with `autoinstall` added to the install entry and a timeout of 0, so
+   the installer neither asks nor waits.
+3. The autoinstall configuration follows the one the installer recorded for the lab A14's own
+   install (`/var/log/installer/autoinstall-user-data`). In storage, every partition on the
+   NVMe disk is kept as it is (`preserve: true`), except the two Linux partitions, `/boot`
+   (ext4) and the LUKS volume holding the LVM root. Those two are recreated in their places, with
+   the same sizes and an encrypted root. The EFI system partition is kept and not formatted.
+   Before writing, the script reads the laptop's partition table and refuses to go on unless the
+   Linux partitions are where the configuration has them and the Windows partitions are
+   unchanged.
+4. Late commands in the configuration put back the lab settings (see Not in setup): the
+   lab computer's SSH key, passwordless sudo, the disk-unlock key file, the watchdog and panic
+   parameters and masked suspend, so the new install can be reached and unlocked without
+   anyone at the laptop. The password hash, SSH key and LUKS key come from files on the lab
+   computer given on the command line and never enter the repository or the image directory
+   kept by the workflow.
+5. Copy the install image to the Pi bench (`/srv/bench/drives/`) and load it as the bench drive.
+   On the laptop, add a one-time boot entry for the bench drive's `\EFI\BOOT\BOOTAA64.EFI`
+   (`efibootmgr --create-only`, then `BootNext`) and reboot. Secure Boot is off on the lab A14.
+6. Wait for the new install over SSH (default 60 min), eject the bench drive, remove the one-time
+   boot entry if the installer kept it, and check: the Concept kernel is running, Windows is
+   still in the firmware's boot list, and its partitions are unchanged.
+
+The installer needs a network (see Network during setup); the test install uses the Pi bench's
+network sharing. Copy the laptop's `~/notes/log.md` to the lab computer before step 5; the wipe
+deletes it.
+
 ## Not in setup
 
 The lab settings of the test laptop stay out: watchdog and panic parameters, passwordless sudo,
@@ -132,8 +169,9 @@ Tests run in their numbered order. Each is marked **owner** or **unattended**.
    `install` changes nothing.
 2. **Unattended.** On the lab A14 (already set up by hand): `install --dry-run` reports every step
    as in place or names the difference; nothing is written.
-3. **Owner.** Install the Concept image on the A14 into free disk space next to Windows (or on a
-   spare disk), following `docs/setup.md`.
+3. **Unattended.** `test-install.py` replaces the lab A14's Linux with a fresh Concept install, as
+   in Test install: it comes up over SSH on the Concept kernel, and Windows still boots from the
+   firmware's boot menu (checked by the partition table and the boot entry, not by booting it).
 4. **Unattended.** With the Pi bench providing the network (or a USB Ethernet adapter),
    `a14-setup.py install` runs to the end; after the reboot the A14 kernel is running and display,
    USB-C data, Wi-Fi, Bluetooth, both cameras, the sound card with the speaker gain ceiling, the
