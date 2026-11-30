@@ -138,12 +138,12 @@ The order:
    The installer then finds free space next to Windows, as on a laptop installed for the first
    time.
 4. Run the installer through its screens with the keyboard, making the choices `docs/setup.md`
-   gives: install next to Windows in the free space, with LVM and encryption. A screen that the
-   guide does not describe, or describes wrongly, is fixed in the guide. Passwords and the
-   encryption passphrase come from files on the lab computer and are typed, never written to the
-   repository.
-5. After the reboot, type the encryption passphrase at the unlock prompt, log in, and with the
-   keyboard install the SSH server and the lab computer's key. Over SSH, put back the lab
+   gives: install next to Windows in the free space, without disk encryption, so the new install
+   boots with nobody typing a passphrase. A screen that the guide does not describe, or describes
+   wrongly, is fixed in the guide. The user password comes from a file on the lab computer and is
+   typed, never written to the repository.
+5. After the reboot, log in and with the keyboard install the SSH server and the lab computer's
+   key. Over SSH, put back the lab
    settings (see Not in setup).
 6. Eject the bench drive, remove the one-time boot entry if it is still there, and check: the
    Concept kernel is running, Windows is still in the firmware's boot list and its partitions are
@@ -152,7 +152,7 @@ The order:
 ## Not in setup
 
 The lab settings of the test laptop stay out: watchdog and panic parameters, passwordless sudo,
-the disk-unlock key file, masked suspend, the saved GRUB default for test kernels.
+masked suspend, the saved GRUB default for test kernels.
 
 ## Documentation
 
