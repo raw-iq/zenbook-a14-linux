@@ -37,13 +37,16 @@ does not copy its code.
 Options for a laptop without network: `--kernel FILE` (a `linux-image` package built by this
 repository's kernel workflow), `--firmware-package FILE` (passed to `a14-firmware.py` as
 `--package`), `--topology-source FILE` (the audioreach-topology source archive). `--wifi-country
-CC` sets the Wi-Fi regulatory domain (default: asked, two letters). `--cache DIR` as in the
+CC` sets the Wi-Fi regulatory domain (two letters). Without it, the country an earlier run set is
+kept; if there is none, it is asked on a terminal. `--cache DIR` as in the
 firmware script.
 
 ## Steps
 
 1. **Checks:** DMI product `UX3407NA`, `arm64`, Ubuntu 26.10, running as root, BIOS at least the
-   firmware package's minimum. Refuses anything else with one line of reason.
+   firmware package's minimum; a Wi-Fi country, from `--wifi-country`, an earlier run or the
+   terminal (with no terminal, such as over SSH without `-t`, it refuses and names
+   `--wifi-country`). Refuses anything else with one line of reason, before anything is written.
 2. **Kernel:** download the `linux-image` package of the newest release of this repository's
    kernel workflow (see Kernel releases), or take `--kernel`; check its SHA-256 against the
    release's; install it with `dpkg -i`. Copy the release's A14 device tree to
@@ -211,7 +214,8 @@ Tests run in their numbered order. All of them are unattended: none needs the ow
 
 1. Unit tests in the workflow (`setup/test_a14_setup.py`, made-up data, no
    firmware, no network beyond a local test server): the checks refuse a wrong model, BIOS and
-   distribution; the manifest records and `uninstall` restores the previous state; a second
+   distribution; with no terminal and no `--wifi-country` on a laptop without a country set,
+   `install` refuses in step 1 and writes nothing; the manifest records and `uninstall` restores the previous state; a second
    `install` changes nothing.
 2. On the lab A14 (already set up by hand): `install --dry-run` reports every step
    as in place or names the difference; nothing is written.
