@@ -22,6 +22,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
+    outputs:
+      release: ${{ steps.release-name.outputs.release }}
     steps:
       - name: Check out this repository
         uses: actions/checkout@v4
@@ -107,6 +109,7 @@ jobs:
           echo "all $(wc -l < "$RUNNER_TEMP/want") symbols set in a14.config kept"
 
       - name: Release name
+        id: release-name
         run: |
           cd "$SRC"
           kver=$(make -s kernelversion)
@@ -117,6 +120,7 @@ jobs:
           echo "KVER=$kver" >> "$GITHUB_ENV"
           echo "SUFFIX=$suffix" >> "$GITHUB_ENV"
           echo "RELEASE=$release" >> "$GITHUB_ENV"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "Release: $release"
 
       - name: 5. Build the packages
@@ -169,3 +173,77 @@ jobs:
           echo "Run time: $((secs / 60)) min $((secs % 60)) s"
           echo "Peak disk use on /: $peak MiB used, $((peak - base)) MiB above the $base MiB at the start"
           df -h /
+
+  # 7. On main only: publish the build as a GitHub Release, so a laptop can download the kernel
+  # without a GitHub token (setup/a14-setup.py does). A build whose kernel/ tree is the one the
+  # newest release was built from publishes nothing.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE: ${{ needs.build.outputs.release }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Compare kernel/ with the newest release
+        id: decide
+        run: |
+          # The release notes record the tree hash of kernel/ in a line "kernel/ tree: <hash>".
+          tree=$(git rev-parse HEAD:kernel)
+          echo "kernel/ tree: $tree"
+          if newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name + " " + (.body // "")' 2> "$RUNNER_TEMP/gh-error"); then
+            tag=${newest%% *}
+            last=$(printf '%s\n' "$newest" | sed -n 's|.*kernel/ tree: \([0-9a-f]\{40\}\).*|\1|p' | head -n 1)
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/gh-error"; then
+            tag=none
+            last=
+          else
+            cat "$RUNNER_TEMP/gh-error"
+            echo "::error::cannot read the newest release"
+            exit 1
+          fi
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          if [ -n "$last" ] && [ "$last" = "$tree" ]; then
+            echo "publish=no" >> "$GITHUB_OUTPUT"
+            echo "No release: kernel/ (tree $tree) is unchanged since release $tag." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "publish=yes" >> "$GITHUB_OUTPUT"
+            echo "Release $RELEASE: kernel/ tree $tree; the newest release ($tag) has ${last:-no recorded tree}." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Download the build
+        if: steps.decide.outputs.publish == 'yes'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.RELEASE }}
+          path: ${{ runner.temp }}/build
+
+      - name: Publish the release
+        if: steps.decide.outputs.publish == 'yes'
+        run: |
+          build=$RUNNER_TEMP/build
+          assets=$RUNNER_TEMP/assets
+          mkdir -p "$assets"
+          image=$(ls "$build"/linux-image-"$RELEASE"_*.deb)
+          cp "$image" "$assets/"
+          dpkg-deb -x "$image" "$RUNNER_TEMP/image"
+          cp "$RUNNER_TEMP/image/usr/lib/linux-image-$RELEASE/qcom/glymur-asus-zenbook-a14-ux3407na.dtb" "$assets/"
+          (cd "$assets" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          {
+            echo "Zenbook A14 kernel $RELEASE, built from this repository's kernel/."
+            echo
+            echo "kernel/ tree: ${{ steps.decide.outputs.tree }}"
+            echo "commit: $GITHUB_SHA"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "Install with setup/a14-setup.py install (docs/setup.md)."
+          } > "$RUNNER_TEMP/notes"
+          gh release create "$RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$RELEASE" --notes-file "$RUNNER_TEMP/notes" "$assets"/*
+          echo "Published release $RELEASE with $(ls "$assets" | paste -sd ' ')" | tee -a "$GITHUB_STEP_SUMMARY"
