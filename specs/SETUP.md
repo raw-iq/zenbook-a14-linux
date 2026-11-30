@@ -88,13 +88,14 @@ too: installing next to Windows can fail in its storage probe
 So the install and the first setup run need a wired network on the USB-A port, or the files given
 on the command line. Any of these works:
 
-- The Pi test bench's USB network with sharing on (`bench net share on`, to be added to
-  [PI-BENCH.md](PI-BENCH.md) once its pull request is merged): the laptop reaches the internet
-  through the Pi over the USB-A cable.
+- The Pi test bench's USB network with sharing on (`bench net share on`, see
+  [PI-BENCH.md](PI-BENCH.md)): the laptop reaches the internet through the Pi over the USB-A
+  cable.
 - A USB Ethernet adapter on the USB-A port (an AX88179 adapter on a USB 2.0 hub worked in the
   Concept live session), or phone USB tethering.
 - No network: the three files downloaded on another computer and given with `--kernel`,
-  `--firmware-package` and `--topology-source`.
+  `--firmware-package` and `--topology-source`, plus the `m4` and `7zip` packages (`.deb`), which
+  the Concept image lacks, installed with `apt install ./<file>.deb` before setup.
 
 ## Kernel releases
 
@@ -114,7 +115,9 @@ USB link at `10.42.0.2`. No other computer takes part.
 
 `setup/test-install.py`, one Python 3 file, standard library only, runs on the Pi from a copy of
 this repository under `/srv/bench`. It takes no credential files; every credential comes from what
-the Pi and the laptop already hold:
+the Pi and the laptop already hold. The Pi's own SSH key lives in `/srv/bench/test-install/`
+(the Pi's root is a RAM overlay); `test-install.py key` makes it and prints its public key, which
+goes into the laptop's `~/.ssh/authorized_keys` once, before step 1.
 
 - **User name and SSH keys:** from the Pi's settings partition (the bench user's name and every SSH
   key in the settings), plus the Pi's own SSH public key, so the Pi reaches the new install.
@@ -131,18 +134,24 @@ never printed or logged.
    paths given with `--backup` (repeatable) as one tar archive; for each git repository given
    with `--bundle`, the branches that exist on none of its remotes as a git bundle; the lab
    settings files (see Not in setup); and `/var/log/installer/`, whose `autoinstall-user-data` is
-   the recorded configuration. The archive and the recorded configuration are mode 0600. The
-   script checks each archive and bundle (`tar -t`, `git bundle verify`) before it goes on. Then
-   record the partition table and turn on network sharing.
+   the recorded configuration; and the SSH host keys. The archive and the recorded configuration
+   are mode 0600. The script checks each archive with `tar -t`, and each bundle with
+   `git bundle verify` on the Pi, in a scratch repository holding the bundle's prerequisite
+   commits fetched (`--depth 1`) from the repository's remote. Then record the partition table and
+   turn on network sharing. The run's log is kept on the Pi beside the backup.
 2. Download the Concept image named in Starting point to `/srv/bench/drives/` and check it against
    the SHA-256 pinned in the script (the image directory publishes no checksums, so the pin is
-   taken from the first download and changes only with the image name). Load it as the bench
+   taken from the first download and changes only with the image name). Make the `--backup`
+   archive again, since the laptop kept working after step 1. Load the image as the bench
    drive. On the laptop, add a one-time boot entry for the drive's `\EFI\BOOT\BOOTAA64.EFI`
    (`efibootmgr --create-only`, then `BootNext`; Secure Boot is off on the lab A14) and reboot.
-3. The live session is up when the laptop takes its DHCP lease on the USB link. Then open a
-   terminal with the bench keyboard and type the commands that install and start an SSH server
-   with the Pi's key. SSH answering shows the typing worked; if it does not answer within 2
-   minutes, the script types the commands again, at most three times.
+3. The live session is up when the laptop takes its DHCP lease on the USB link. Then the bench
+   keyboard switches to a text console (Ctrl+Alt+F3; keys typed into the desktop can land in the
+   installer's window), logs in as the live user, which has no password, and types the commands
+   that install and start an SSH server with the Pi's key. `openssh-server` is installed
+   non-interactively and keeps the image's locally modified `sshd_config`; the console sends the
+   result over the bench's serial line. SSH answering shows the typing worked; if it does not
+   answer within 2 minutes, the script types the commands again, at most three times.
 4. Over SSH, check that the partition table is the recorded one, then delete the old Linux
    partitions (`/boot` and the LUKS volume with the LVM root) and nothing else. The EFI system
    partition, Windows and the vendor partitions stay as they are.
@@ -150,17 +159,24 @@ never printed or logged.
    step 1, with the storage changed to one ext4 root in the free space, no encryption, and the EFI
    system partition kept and not formatted. Every other partition is `preserve: true`. The
    running installer (its server listens on a local socket in the live session) takes the
-   configuration section by section and has no late commands, so the script posts each section,
-   starts the install, and once the installer reports it done, runs the late commands itself
-   over SSH in the new root before the reboot. If this does not work on the image, the script
-   instead adds the configuration as `autoinstall.yaml` to a copy of the image with `xorriso`
-   (then added to the Pi image) and boots that copy in step 2; the build report says which way
-   works.
-6. The late commands install the SSH server with the keys and put back the lab settings (see Not
-   in setup). After the installer's reboot, wait for SSH on the new install
-   (default 60 min), write the Wi-Fi profiles, eject the bench drive, remove the one-time boot entry if it is still there,
-   and check: the Concept kernel is running, Windows is still in the firmware's boot list and its
+   configuration section by section and has no late commands. The script posts the locale,
+   keyboard, time zone and source first (the installer examines the disks only once a source is
+   chosen), waits until the installer's own disk probe no longer shows the deleted partitions,
+   then posts storage, identity, SSH, codecs, drivers and updates, marks the other sections
+   configured and confirms. Once the installer reports it done, the script runs the late commands
+   itself over SSH in the new root and reboots the live session. If this does not work on the
+   image, the script instead adds the configuration as `autoinstall.yaml` to a copy of the image
+   with `xorriso` (then added to the Pi image) and boots that copy in step 2.
+6. The late commands install the SSH server with the keys and put back the lab settings (see Not in
+   setup). The live session's reboot stops at "Please remove the installation medium, then press
+   ENTER": once the laptop is off the USB network, the script ejects the bench drive and presses
+   Enter. Then wait for SSH on the new install (default 60 min), put back the SSH host keys from
+   step 1 and restart the SSH server (so clients that knew the laptop still trust it), write the
+   Wi-Fi profiles, eject the bench drive, remove the one-time boot entry if it is still there, and
+   check: the Concept kernel is running, Windows is still in the firmware's boot list and its
    partitions are unchanged.
+7. Put back the paths given with `--restore` (repeatable, each one of the `--backup` paths) from
+   the step 2 archive onto the new install, owned by the user.
 
 ## Not in setup
 
