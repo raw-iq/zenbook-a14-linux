@@ -1,5 +1,4 @@
-# Runs the unit tests of pi/bench.py and pi/flash.py and the check of
-# docs/pi-bench.md, then builds the Raspberry Pi Zero 2 W bench image
+# Runs the unit tests of pi/bench.py and pi/flash.py, then builds the Raspberry Pi Zero 2 W bench image
 # (Raspberry Pi OS Lite, 64-bit, Debian trixie) with rpi-image-gen from
 # pi/config, pi/layer and pi/bench.py, checks it for secrets, boots slot A in
 # QEMU and uploads it as pi-bench-<branch>-<run number>.
@@ -10,7 +9,6 @@ on:
     branches: ['**']
     paths:
       - 'pi/**'
-      - 'docs/**'
       - '.github/workflows/pi-image.yml'
   workflow_dispatch:
 
@@ -55,9 +53,6 @@ jobs:
 
       - name: Unit tests of bench.py and flash.py
         run: python3 -m unittest discover -s pi -p 'test_*.py' -v
-
-      - name: Test 16, the owner's guide
-        run: python3 pi/check-docs.py
 
       - name: 1. Fetch rpi-image-gen
         run: |

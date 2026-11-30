@@ -47,7 +47,9 @@ not appear with the supply, a data wire is cut.
   Raspberry Pi OS) and one layer of ours.
 - **Build:** `.github/workflows/pi-image.yml` on `ubuntu-24.04-arm`, running rpi-image-gen in a
   Debian trixie arm64 container. Same branch rules as the kernel workflow: it runs on a push to any
-  branch that changes `pi/`, `docs/` or the workflow, and by manual start. The artifact is the
+  branch that changes `pi/` or the workflow, and by manual start. The documentation check (test
+  16) runs on its own in `.github/workflows/docs.yml`, on a push to any branch that changes
+  `docs/`, `pi/check-docs.py` or that workflow, so a change to a guide or an image builds no image. The artifact is the
   compressed image (`.img.xz`) and its SHA-256, kept 30 days, named
   `pi-bench-<branch>-<run number>`.
 - **Layer** (`pi/layer/`): the packages it needs (`openssh-server`, `python3`, `wpasupplicant`,

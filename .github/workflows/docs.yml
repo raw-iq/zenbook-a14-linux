@@ -1,0 +1,33 @@
+# Test 16 of specs/PI-BENCH.md: checks docs/pi-bench.md (sections, linked
+# images, SVGs) and that no photo under docs/ carries camera, GPS or date
+# metadata. Runs on its own so a change to a guide or an image builds no Pi
+# image.
+name: docs
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'docs/**'
+      - 'pi/check-docs.py'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install exiftool
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libimage-exiftool-perl
+
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Test 16, the owner's guide
+        run: python3 pi/check-docs.py
