@@ -880,11 +880,13 @@ class Bench:
         return h.hexdigest()
 
     def wifi_restore(self):
-        """Wi-Fi on, by the direct way or through the Pi, whatever state the
-        test left; then the dead man's timer is not needed any more."""
-        for via in (False, True):
+        """Wi-Fi on, through the Pi or by the direct way, whatever state the
+        test left; then the dead man's timer is not needed any more. The
+        direct way works again only once the Wi-Fi has reconnected."""
+        for via in (True, False):
             self.laptop_via_pi = via
-            if self.on_laptop("sudo nmcli radio wifi on", check=False, timeout=60).returncode == 0:
+            if self.on_laptop("sudo nmcli radio wifi on && sudo systemctl stop %s.timer" % WIFI_TIMER,
+                              check=False, timeout=60).returncode == 0:
                 break
         self.laptop_via_pi = False
 
@@ -941,10 +943,9 @@ class Bench:
         finally:
             self.on_pi("sudo bench net share off", check=False)
             self.wifi_restore()
-            self.on_laptop("sudo systemctl stop %s.timer" % WIFI_TIMER, check=False)
-            self.laptop_log("bench test 15: Wi-Fi on again")
         try:
             self.wait_laptop("the laptop's routes as before the test", lambda: self.routes() == before, 90)
+            self.laptop_log("bench test 15: Wi-Fi on again, timer %s stopped" % WIFI_TIMER)
             details.append("Wi-Fi on: routes as before")
         except Failed as e:
             problems.append("%s (before %s, now %s)" % (e, before, self.routes()))
