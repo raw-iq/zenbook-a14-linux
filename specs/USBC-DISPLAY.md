@@ -55,6 +55,12 @@ patch instead powers down and up only with dwc3's consent, and the build report 
   Type-C switch), at `loglevel 8`. It also enables the patch's dynamic debug lines. Nothing is
   written to the laptop's boot configuration; a reboot clears it.
 
+Netconsole does not carry a kernel panic on this laptop: in two test panics (one with the
+crash kernel loaded, one without) no line reached the Pi, though the USB link stayed up until
+the reboot. The plug reset leaves no panic message either (it is a hardware reset with an empty
+pstore), so the lines that matter are the ordinary messages before it, which netconsole does
+carry.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -62,10 +68,9 @@ Tests run in their numbered order.
 1. **Unattended.** Unit tests for `tools/netconsole.py` (made-up packets, no network).
 2. **Unattended.** The kernel workflow builds the branch with the patch.
 3. **Unattended.** On the laptop, booted once into the branch kernel with `grub-reboot`:
-   `netconsole.py arm`, then a line written to `/dev/kmsg` arrives in the Pi's log. A test panic
-   (`echo c > /proc/sysrq-trigger`, the lab's panic setting reboots it) shows the panic's last
-   lines in the Pi's log, which proves netconsole carries a crash. The laptop returns to its
-   released kernel afterwards.
+   `netconsole.py arm`, then a line written to `/dev/kmsg` and 200 lines written in one burst
+   all arrive in the Pi's log, in order, within 2 s. The laptop returns to its released kernel
+   afterwards.
 4. **Owner.** In the owner session, on the branch kernel with netconsole armed: a USB-C
    DisplayPort dock with a monitor is plugged into port 0 the normal way, then the other way,
    then the same on port 1. No tool on the bench can turn a USB-C plug over. After each plug,
