@@ -31,6 +31,7 @@ off, and off again afterwards) and records the install in `events.log`.
 | `load-test.py run [--phase P] [--minutes N] [--freq F] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered); `--freq` holds the CPU clocks fixed (see Fixed frequency) |
 | `load-test.py report DIR` | Print the summary of a run directory again |
 | `load-test.py sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]` | Run one phase once per floor value (see Floor and cap) |
+| `load-test.py repeat --times N [run options]` | Repeat one run N times (see Repeats and time since boot) |
 | `load-test.py pmic` | Read the PMIC's power-on and reset record from the laptop and print it, raw and decoded |
 
 Each run writes `/srv/bench/load/<UTC time>/` on the Pi: `samples.csv`, `kernel.log`,
@@ -113,12 +114,29 @@ To find which clocks the resets need, the floor and the cap are set apart:
   in one run directory; the summary has one line per step with its floor, cap, resets and the
   seconds to the first reset.
 
+## Repeats and time since boot
+
+The floor sweep reset at 5 of 6 floors, including max, which had run 30 minutes of bursts
+without a reset twice before; the 2.2 GHz floor and a 2.2 GHz cap alone each ran 10 minutes
+without one. Every sweep step after the first started a few minutes after a reset, while the
+clean max runs started on boots that had been up for over an hour, and two boots during other
+tests reset about 50 s after starting with no load at all. A single run per setting cannot
+tell these apart, so the test repeats runs and controls the time since boot:
+
+- `run --uptime S` starts the first phase when the laptop has been up for S seconds: if it has
+  been up longer, the run reboots it (`systemctl reboot`) and waits. The summary records the
+  uptime at the start of each phase and at each reset.
+- `load-test.py repeat --times N [run options]` does the same run N times into one run
+  directory and summarises, per setting, the runs with a reset, the median time to the first
+  reset and the uptime at each reset.
+
 ## Tests
 
 Tests run in their numbered order.
 
 1. **Unattended.** Unit tests (`load/test_load_test.py`, made-up data, no SSH): parsing samples,
-   detecting a reset from a stream that stops and a new boot ID, choosing the `--freq`,
+   detecting a reset from a stream that stops and a new boot ID, the `--uptime` wait and the
+   repeat summary, choosing the `--freq`,
    `--floor` and `--cap` values for a policy from its available frequencies, the sweep summary, decoding PMIC PON log bytes
    (including a log that wraps between its two SDAMs), and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
@@ -133,7 +151,11 @@ Tests run in their numbered order.
    floors at each policy's lowest frequency, about 1.0, 1.6, 2.2 and 2.8 GHz, and `max`; then
    `run --phase bursts --minutes 10 --cap 2200000` with no floor (the community image's cap).
    The summary says the lowest floor with no reset and whether the cap alone stops the resets.
-6. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+6. **Unattended.** On AC, on the released kernel, bursts for 30 minutes, three times each:
+   default limits with `--uptime 120`; default limits with `--uptime 3600`; `--cap 2200000`
+   with `--uptime 120`. The summary says whether resets follow the time since boot, the cap,
+   both or neither.
+7. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
