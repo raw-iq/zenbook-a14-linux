@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Tue, 1 Dec 2026 01:12:04 +0100
+Subject: [PATCH] arm64: dts: qcom: glymur-asus-zenbook-a14: Store the RTC
+ offset in SDAM
+
+The PMK8850 RTC on the ASUS Zenbook A14 (UX3407NA) is a counter the
+firmware never sets, and its registers are read-only. The firmware
+provides no RTCInfo UEFI variable either, so the RTC reports the time
+elapsed since the PMIC was first powered, setting the time fails and the
+system clock starts in 1970 on every boot until it is corrected from the
+network.
+
+As in "arm64: dts: qcom: mahua-t14s: store the RTC offset in SDAM",
+reserve the last word of PMK8850 SDAM 2 (offset 0xbc, 4 bytes), which the
+firmware does not use, to hold the RTC offset, so rtc-pm8xxx adds it when
+reading the time and stores a new one when the time is set.
+---
+ .../boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts    | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 0949e3c76c68..9257b10860dc 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -843,9 +843,17 @@ misc_3p3_reg_en: misc-3p3-reg-en-state {
+ };
+ 
+ &pmk8850_rtc {
++	nvmem-cells = <&rtc_offset>;
++	nvmem-cell-names = "offset";
+ 	qcom,no-alarm;
+ };
+ 
++&pmk8850_sdam_2 {
++	rtc_offset: rtc-offset@bc {
++		reg = <0xbc 0x4>;
++	};
++};
++
+ &remoteproc_adsp {
+ 	firmware-name = "qcom/glymur/ASUSTeK/UX3407NA/qcadsp8480.mbn",
+ 			"qcom/glymur/ASUSTeK/UX3407NA/adsp_dtbs.elf";
