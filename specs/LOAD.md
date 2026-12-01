@@ -130,6 +130,23 @@ tell these apart, so the test repeats runs and controls the time since boot:
   directory and summarises, per setting, the runs with a reset, the median time to the first
   reset and the uptime at each reset.
 
+## Idle states
+
+Test 6 reset in 3 of 3 runs at default limits whether the run started 2 minutes or an hour
+after boot, and in 1 of 3 with the 2.2 GHz cap. Two resets came with no load, at uptime 15 s
+and 111 s. Each time the samples stopped 0 to 20 s before the reset, the kernel log and pstore
+were empty, and the PMIC read PS_HOLD with no fault, which is what the 30 s hardware watchdog
+(`qcom_wdt`, petted by systemd) gives when the whole system stops. A hang of every CPU at once
+points at the deep CPU idle state (`cpu-sleep-0`, power collapse), which the CPUs enter after
+load ends and at idle.
+
+- `run --idle wfi` disables every cpuidle state except state 0 (WFI) on every CPU, through
+  `/sys/devices/system/cpu/cpu*/cpuidle/state*/disable`. The run records the states' previous
+  settings, restores them at the end, and re-applies the setting after a reset, as for `--freq`.
+  The summary names the states disabled and, per phase, the usage count of each state from the
+  same files, so it shows that no CPU entered a disabled state.
+- `repeat` passes `--idle` on to each run.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -138,7 +155,8 @@ Tests run in their numbered order.
    detecting a reset from a stream that stops and a new boot ID, the `--uptime` wait and the
    repeat summary, choosing the `--freq`,
    `--floor` and `--cap` values for a policy from its available frequencies, the sweep summary, decoding PMIC PON log bytes
-   (including a log that wraps between its two SDAMs), and the summary.
+   (including a log that wraps between its two SDAMs), choosing and restoring the `--idle wfi`
+   states, and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -155,7 +173,10 @@ Tests run in their numbered order.
    default limits with `--uptime 120`; default limits with `--uptime 3600`; `--cap 2200000`
    with `--uptime 120`. The summary says whether resets follow the time since boot, the cap,
    both or neither.
-7. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+7. **Unattended.** On AC, on the released kernel: `repeat --times 3 --phase bursts --minutes 30
+   --uptime 120 --idle wfi`. The summary says whether resets stop with only WFI, against
+   test 6's default limits with `--uptime 120` (3 of 3 runs reset).
+8. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
