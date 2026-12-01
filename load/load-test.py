@@ -16,6 +16,8 @@ Commands:
   run ... --uptime S                               start the first phase when the laptop
                                                    has been up S seconds (rebooting it first
                                                    if it has been up longer)
+  run ... --idle wfi                               disable every cpuidle state but state 0
+                                                   (WFI) on every CPU for the run
   repeat --times N [run options]                   the same run N times in one run directory
   sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
                                                    run one phase once per floor, in one run
@@ -24,7 +26,7 @@ Commands:
   pmic                                             print the PMIC's power-on and reset record
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
-the PMIC reader and the cpufreq reader and writer.
+the PMIC reader, the cpufreq reader and writer and the cpuidle reader and writer.
 """
 
 import argparse
@@ -58,6 +60,7 @@ PACKAGES = ("stress-ng", "vkmark")
 STRESS = ["stress-ng", "--cpu", "0", "--cpu-method", "matrixprod", "--quiet"]
 COLUMNS = ["time", "phase", "boot_id", "uptime_s", "load1"]
 CPUFREQ = Path("/sys/devices/system/cpu/cpufreq")
+CPUS = Path("/sys/devices/system/cpu")      # cpuN/cpuidle/stateM/{name,disable,usage}
 FREQ_SLACK = 0.01   # a policy more than 1 % below its floor or above its cap has left them
 FREQ_SETTLE = 5     # seconds for written cpufreq limits to take effect
 FREQ_LIST = 10      # departures from the limits listed per phase in the summary
@@ -171,6 +174,31 @@ def laptop_freq(argv):
             break
         time.sleep(0.1)
     print(json.dumps(reading), flush=True)
+    return 0
+
+
+def laptop_idle_read():
+    """{"boot", "cpus": {cpu: {state: {"name", "disable", "usage"}}}} from cpuidle; CPUs
+    without cpuidle states are left out."""
+    cpus = {}
+    for cpu in sorted(CPUS.glob("cpu[0-9]*"), key=lambda p: int(p.name[3:])):
+        states = sorted((cpu / "cpuidle").glob("state[0-9]*"), key=lambda p: int(p.name[5:]))
+        if states:
+            cpus[cpu.name] = {state.name: {"name": read(state / "name"),
+                                           "disable": int(read(state / "disable")),
+                                           "usage": int(read(state / "usage"))}
+                              for state in states}
+    return {"boot": read("/proc/sys/kernel/random/boot_id"), "cpus": cpus}
+
+
+def laptop_idle(argv):
+    """`_idle read`, or `_idle set cpu0/state1=1,...` (root), then print the reading."""
+    if argv[:1] == ["set"]:
+        for item in argv[1].split(","):
+            where, _, value = item.partition("=")
+            cpu, _, state = where.partition("/")
+            (CPUS / cpu / "cpuidle" / state / "disable").write_text(value)
+    print(json.dumps(laptop_idle_read()), flush=True)
     return 0
 
 
@@ -526,6 +554,51 @@ def limits_text(floor, cap, policy):
                      if khz is not None)
 
 
+# Idle states
+
+def state_number(state):
+    return int(state[5:])
+
+
+def wfi_states(cpus):
+    """The --idle wfi settings for a cpuidle reading {cpu: {state: {...}}}: every state but
+    state 0 (WFI) disabled, as {cpu: {state: 1}}."""
+    return {cpu: {state: 1 for state in states if state != "state0"}
+            for cpu, states in cpus.items()}
+
+
+def idle_names(cpus):
+    """{state: name} of every state any CPU has, in state order."""
+    names = {}
+    for states in cpus.values():
+        for state, info in states.items():
+            names.setdefault(state, info["name"])
+    return dict(sorted(names.items(), key=lambda item: state_number(item[0])))
+
+
+def usage_totals(cpus):
+    """{state: entries} of each state, summed over the CPUs."""
+    totals = {}
+    for states in cpus.values():
+        for state, info in states.items():
+            totals[state] = totals.get(state, 0) + info["usage"]
+    return dict(sorted(totals.items(), key=lambda item: state_number(item[0])))
+
+
+def idle_usage(readings):
+    """({state: entries} between readings ({"boot", "usage"}, in order) on the same boot, summed,
+    or None with no two readings on one boot; True if a reset left a stretch uncounted)."""
+    counted, gap = None, False
+    for earlier, later in zip(readings, readings[1:]):
+        if earlier["boot"] != later["boot"]:
+            gap = True
+            continue
+        counted = counted or {}
+        for state, entries in later["usage"].items():
+            counted[state] = counted.get(state, 0) + entries - earlier["usage"].get(state, 0)
+    return counted, gap
+
+
 # Samples, devices and events
 
 def parse_sample(line):
@@ -617,6 +690,9 @@ class Run:
         self.policies, self.freq_before = {}, {}        # the cpufreq reading before the run
         self.floor, self.cap = {}, {}                   # {policy: kHz} in force
         self.off = {}       # policy: [departure number, monotonic, lowest MHz] while off limits
+        self.idle_spec = None       # --idle: wfi or None
+        self.idle_before = {}       # {cpu: {state: disable}} before the run
+        self.idle_wanted = {}       # {cpu: {state: disable}} the run writes
         self.departures = 0
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
@@ -653,16 +729,16 @@ class Run:
         except Failure as error:
             return f"not read: {error}"
 
-    def freq_script(self, *args):
-        """The cpufreq reading after `_freq args` on the laptop (as root)."""
+    def root_script(self, what, command, *args):
+        """The JSON reading this file prints on the laptop (as root) after `command args`."""
         with open(__file__, "rb") as script:
             try:
-                result = subprocess.run(ssh_argv(self.user, "sudo python3 -I - _freq "
+                result = subprocess.run(ssh_argv(self.user, f"sudo python3 -I - {command} "
                                                  + " ".join(args)), stdin=script,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, timeout=60)
             except subprocess.TimeoutExpired:
-                raise Failure("cpufreq on the laptop: no answer in 60 s")
+                raise Failure(f"{what} on the laptop: no answer in 60 s")
         for line in result.stdout.splitlines():
             try:
                 reading = json.loads(line)
@@ -670,7 +746,15 @@ class Run:
                 continue
             if isinstance(reading, dict):
                 return reading
-        raise Failure(f"cpufreq on the laptop failed: {result.stdout.strip()}")
+        raise Failure(f"{what} on the laptop failed: {result.stdout.strip()}")
+
+    def freq_script(self, *args):
+        """The cpufreq reading after `_freq args` on the laptop."""
+        return self.root_script("cpufreq", "_freq", *args)
+
+    def idle_script(self, *args):
+        """The cpuidle reading after `_idle args` on the laptop."""
+        return self.root_script("cpuidle", "_idle", *args)
 
     def set_freq(self, limits):
         """Write {policy: (min, max)} kHz; True if the laptop reads them back."""
@@ -728,6 +812,70 @@ class Run:
             self.event("freq-restored", error=str(error))
             return
         self.event("freq-restored", restored_khz=self.freq_before, now_khz=now, ok=ok)
+
+    def set_idle(self, settings):
+        """Write {cpu: {state: disable}}; (True if the laptop reads them back, the reading)."""
+        args = ",".join(f"{cpu}/{state}={value}" for cpu, states in settings.items()
+                        for state, value in states.items())
+        reading = self.idle_script("set", args)
+        ok = all(reading["cpus"].get(cpu, {}).get(state, {}).get("disable") == value
+                 for cpu, states in settings.items() for state, value in states.items())
+        return ok, reading
+
+    def fix_idle(self, why):
+        """Write the --idle states to every CPU; the first call reads what they were. A
+        failure is an error at the start and an event after a reset."""
+        if self.idle_spec is None:
+            return
+        try:
+            if not self.idle_before:
+                reading = self.idle_script("read")
+                wanted = wfi_states(reading["cpus"])
+                if not any(wanted.values()):
+                    raise Failure("the laptop has no cpuidle state besides state 0")
+                self.idle_before = {cpu: {state: info["disable"] for state, info in states.items()}
+                                    for cpu, states in reading["cpus"].items()}
+                self.idle_wanted = wanted
+            ok, reading = self.set_idle(self.idle_wanted)
+        except Failure as error:
+            self.event("idle-set", phase=self.phase, why=why, error=str(error))
+            if why not in ("reset", "reboot"):
+                raise
+            return
+        names = idle_names(reading["cpus"])
+        self.event("idle-set", phase=self.phase, why=why, idle=self.idle_spec, names=names,
+                   disabled=sorted({s for states in self.idle_wanted.values() for s in states},
+                                   key=state_number),
+                   cpus=len(self.idle_wanted), before=self.idle_before,
+                   now={cpu: {state: info["disable"] for state, info in states.items()}
+                        for cpu, states in reading["cpus"].items()},
+                   ok=ok, boot=reading["boot"], usage=usage_totals(reading["cpus"]))
+        if not ok and why not in ("reset", "reboot"):
+            raise Failure("cpuidle states not taken: see the idle-set event in events.log")
+
+    def read_idle_usage(self):
+        """Record the cpuidle usage counts (with --idle), at the start and end of a phase."""
+        if self.idle_spec is None:
+            return
+        try:
+            reading = self.idle_script("read")
+        except Failure as error:
+            self.event("idle-usage", phase=self.phase, error=str(error))
+            return
+        self.event("idle-usage", phase=self.phase, boot=reading["boot"],
+                   usage=usage_totals(reading["cpus"]))
+
+    def restore_idle(self):
+        if not self.idle_before:
+            return
+        settings = {cpu: {state: self.idle_before[cpu][state] for state in states}
+                    for cpu, states in self.idle_wanted.items()}
+        try:
+            ok, _ = self.set_idle(settings)
+        except Failure as error:
+            self.event("idle-restored", error=str(error))
+            return
+        self.event("idle-restored", restored=settings, ok=ok)
 
     def read_pmic(self):
         """Read the PMIC's PON log into events.log."""
@@ -893,6 +1041,7 @@ class Run:
             self.event("kernel", phase=phase, release=self.kernel_release(), boot_id=boot)
             self.read_pmic()
             self.fix_freq(name)
+            self.fix_idle(name)
         self.start_streams(boot)
         return kind
 
@@ -933,6 +1082,7 @@ def run_phase(run, name, seconds, label=None):
         run.event("gpu", phase=name, device=found[0], uuid=found[1])
         device = found[1]
     run.phase = name
+    run.read_idle_usage()
     run.event("phase-start", phase=name, seconds=seconds, uptime_s=run.uptime)
     load = run.remote(f"sudo python3 -I - _load {kind} {seconds} {device}")
 
@@ -950,6 +1100,8 @@ def run_phase(run, name, seconds, label=None):
         run.phase = name + " idle"
         idle = run.watch(time.monotonic() + IDLE)
         result = "lost" if idle == "lost" else result
+        if idle != "lost":
+            run.read_idle_usage()
     return result
 
 
@@ -992,6 +1144,7 @@ def load_run(args, steps, cap, extra):
     folder = RUNS / datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
     run = Run(folder, user)
     run.floor_spec, run.cap_spec = steps[0][2], cap
+    run.idle_spec = getattr(args, "idle", None)
     boot = run.boot_id()
     if boot is None:
         raise Failure(f"the laptop does not answer SSH at {LAPTOP}")
@@ -999,7 +1152,7 @@ def load_run(args, steps, cap, extra):
                            stdout=subprocess.PIPE, text=True).stdout.strip()
     run.event("start", phases=[label for _, label, _, _ in steps], minutes=args.minutes,
               note=args.note or "", floor=steps[0][2] or "", cap=cap or "", uptime=uptime or "",
-              **extra,
+              idle=run.idle_spec or "", **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
@@ -1007,6 +1160,7 @@ def load_run(args, steps, cap, extra):
     install_packages(run)
     try:
         run.fix_freq("start")
+        run.fix_idle("start")
         run.start_streams(boot)
         run.watch(time.monotonic() + 10)
         for name, label, floor, wait in steps:
@@ -1028,6 +1182,7 @@ def load_run(args, steps, cap, extra):
         except Failure:
             pass
         run.restore_freq()
+        run.restore_idle()
         run.close()
         text = summary(folder)
         (folder / "summary.txt").write_text(text)
@@ -1069,6 +1224,7 @@ def summary(folder):
     if start.get("note"):
         lines.append(f"note: {start['note']}")
     lines += limit_lines(events, start)
+    lines += idle_lines(events, start)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
         lines += ["", f"{name}: {phase_title(name)}"]
@@ -1103,6 +1259,7 @@ def summary(folder):
         if began.get("uptime_s") is not None:
             lines.append(f"  started at uptime {began['uptime_s']:.0f} s")
         lines += departure_lines([e for e in events if e.get("phase") in parts])
+        lines += idle_usage_lines(events, (name, name + " idle"))
         stopped = {}
         for event in events:
             if event["kind"] == "streams-stopped":
@@ -1120,7 +1277,8 @@ def summary(folder):
             elif event["kind"] == "reset":
                 lines += reset_lines(event, rows, kernel, after(events, event, "pmic"),
                                      after(events, event, "kernel"),
-                                     after(events, event, "freq-set"))
+                                     after(events, event, "freq-set"),
+                                     after(events, event, "idle-set"))
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -1186,6 +1344,54 @@ def limit_lines(events, start):
     return out
 
 
+def idle_set(events):
+    """The first idle-set event that wrote the states, or None."""
+    return next((e for e in events if e["kind"] == "idle-set" and "error" not in e), None)
+
+
+def idle_lines(events, start):
+    """The cpuidle states the run disabled, those disabled before it, and their restore."""
+    if not start.get("idle"):
+        return []
+    head = f"CPU idle states (--idle {start['idle']})"
+    first = next((e for e in events if e["kind"] == "idle-set"), None)
+    if first is None or "error" in first:
+        return [f"{head}: not set: {(first or {}).get('error', 'no idle-set event')}"]
+    out = [f"{head}: disabled " + ", ".join(f"{s} {first['names'].get(s, '?')}"
+                                            for s in first["disabled"])
+           + f" on {first['cpus']} CPUs"
+           + ("" if first["ok"] else f"; NOT TAKEN, reads {first['now']}")]
+    before = [f"{cpu} {state}" for cpu, states in first["before"].items()
+              for state, disable in states.items() if disable]
+    out.append("  idle states disabled before the run: " + (", ".join(before) or "none"))
+    restored = next((e for e in events if e["kind"] == "idle-restored"), None)
+    if restored is None:
+        out.append("  idle states not restored at the end")
+    elif "error" in restored or not restored["ok"]:
+        out.append(f"  restoring the idle states failed: {restored.get('error', 'not taken')}")
+    else:
+        out.append("  idle states restored at the end")
+    return out
+
+
+def idle_usage_lines(events, parts):
+    """A phase's cpuidle entries per state over all CPUs, from the readings at its start, after
+    its resets and at the end of its idle."""
+    readings = [e for e in events if e["kind"] in ("idle-usage", "idle-set")
+                and e.get("phase") in parts and "usage" in e]
+    if not readings:
+        return []
+    counted, gap = idle_usage(readings)
+    if counted is None:
+        return ["  idle state entries: not counted (no two readings on one boot)"]
+    first = idle_set(events) or {}
+    names, disabled = first.get("names", {}), first.get("disabled", [])
+    return ["  idle state entries, all CPUs: " + ", ".join(
+        f"{state} {names.get(state, '?')}{' (disabled)' if state in disabled else ''} {entries}"
+        for state, entries in counted.items())
+        + ("; not counted before a reset" if gap else "")]
+
+
 def step_limits(events, name):
     """The limits a sweep step ran with: the last freq-set before its phase-start."""
     current = None
@@ -1245,7 +1451,8 @@ def repeat_lines(events, start):
     of its first phase and the uptime; then the runs with a reset, the median time to the
     first reset and the uptime at every reset."""
     times = start["repeat"]
-    options = " ".join(f"--{o} {start[o]}" for o in ("floor", "cap", "uptime") if start.get(o))
+    options = " ".join(f"--{o} {start[o]}" for o in ("floor", "cap", "uptime", "idle")
+                       if start.get(o))
     lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
     firsts, uptimes, waiting = [], [], []
     for k in range(1, times + 1):
@@ -1317,7 +1524,7 @@ def after(events, event, kind):
     return None
 
 
-def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None):
+def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=None):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -1341,6 +1548,10 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None):
             out.append("  clock limits written again: " + (
                 f"failed: {freq['error']}" if "error" in freq else
                 "ok" if freq["ok"] else f"NOT TAKEN, reads {freq['now_khz']}"))
+        if idle is not None:
+            out.append("  idle states written again: " + (
+                f"failed: {idle['error']}" if "error" in idle else
+                "ok" if idle["ok"] else f"NOT TAKEN, reads {idle['now']}"))
         if pmic is None:
             out.append("  PMIC: no reading after this reset")
         elif "error" in pmic:
@@ -1375,6 +1586,8 @@ def main(argv=None):
         return laptop_pmic()
     if argv[:1] == ["_freq"]:
         return laptop_freq(argv[1:])
+    if argv[:1] == ["_idle"]:
+        return laptop_idle(argv[1:])
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1398,6 +1611,9 @@ def main(argv=None):
                              help="start the first phase (of each run) when the laptop has been "
                                   "up this many seconds, rebooting it first if it has been up "
                                   "longer")
+        command.add_argument("--idle", choices=["wfi"],
+                             help="wfi: disable every cpuidle state but state 0 (WFI) on every "
+                                  "CPU for the run")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "
