@@ -61,6 +61,11 @@ the reboot. The plug reset leaves no panic message either (it is a hardware rese
 pstore), so the lines that matter are the ordinary messages before it, which netconsole does
 carry.
 
+Netconsole's UDP messages can arrive out of order: in a 200-line burst, two runs of lines
+arrived interleaved (`67 68 80 69 70 81 ...`), while their kernel timestamps were in write
+order. The kernel timestamp at the start of each line, not the receive order, gives the order
+of events; a reader sorts on it.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -69,7 +74,8 @@ Tests run in their numbered order.
 2. **Unattended.** The kernel workflow builds the branch with the patch.
 3. **Unattended.** On the laptop, booted once into the branch kernel with `grub-reboot`:
    `netconsole.py arm`, then a line written to `/dev/kmsg` and 200 lines written in one burst
-   all arrive in the Pi's log, in order, within 2 s. The laptop returns to its released kernel
+   all arrive in the Pi's log within 2 s, and sorted by their kernel timestamps they are in the
+   order they were written. The laptop returns to its released kernel
    afterwards.
 4. **Owner.** In the owner session, on the branch kernel with netconsole armed: a USB-C
    DisplayPort dock with a monitor is plugged into port 0 the normal way, then the other way,
