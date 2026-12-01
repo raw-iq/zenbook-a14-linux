@@ -33,7 +33,8 @@ itself.
   eDP link limit and bpp fix, the two INT2_GDSC patches, the WSA884x PA Volume ceiling, the HDMI
   bridge power domain, the keyboard backlight, the WCD9378 headset codec, the RGB and IR cameras,
   and the four jack-detection patches. They are numbered 0001 to 0014 in apply order; the
-  subjects stay as they are. Their sources are in `private.md`.
+  subjects stay as they are. Patch 0015 gives the WCD9378's static controls their widths
+  (specs/HEADSET.md). Their sources are in `private.md`.
 - **Patch authors:** patches taken from others keep their authors. Patches written in this project
   carry the agent identity that wrote them (`Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>`), and
   their messages refer to nothing outside this repository.

@@ -58,6 +58,8 @@ firmware script.
    "Advanced options for Ubuntu".
 4. **Firmware:** `a14-firmware.py install` (with `--package` if given).
 5. **Sound:** build the A14 topology `GLYMUR-ASUS-Zenbook-A14-UX3407NA-tplg.bin` from
+   `setup/topology/GLYMUR-ASUS-Zenbook-A14-UX3407NA.m4` (the upstream A14 file plus the headset
+   graphs, see specs/HEADSET.md), with the includes of
    [linux-msm/audioreach-topology](https://github.com/linux-msm/audioreach-topology) at a commit
    pinned in the script (source archive downloaded and checked by SHA-256, or
    `--topology-source`), with `m4` and `alsatplg`, into `/lib/firmware/updates/qcom/glymur/`.

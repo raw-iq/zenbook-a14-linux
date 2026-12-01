@@ -12,3 +12,6 @@
 0012-soundwire-bus-Read-the-SDCA-cascade-of-devices-witho.patch
 0013-ASoC-codecs-wcd9378-sdca-Report-SDCA-interrupts-thro.patch
 0014-arm64-dts-qcom-glymur-Add-the-TX-SoundWire-wakeup-in.patch
+0015-arm64-dts-qcom-glymur-asus-zenbook-a14-Store-the-RTC.patch
+0016-phy-qualcomm-qmp-combo-Keep-the-PHY-powered-on-an-or.patch
+0017-ASoC-codecs-wcd9378-sdca-Give-the-static-controls-th.patch

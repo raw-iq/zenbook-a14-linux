@@ -39,12 +39,14 @@ DTB_NAME = "glymur-asus-zenbook-a14-ux3407na.dtb"
 SUMS_NAME = "SHA256SUMS"
 USER_AGENT = "a14-setup"
 
-# The A14 sound topology, built from linux-msm/audioreach-topology at a pinned commit.
+# The A14 sound topology: setup/topology/ holds its source (the upstream A14 file plus the
+# headset graphs), built with the includes of linux-msm/audioreach-topology at a pinned commit.
 TOPOLOGY_COMMIT = "31eaaac08da364cb346681b132129028b9c583f4"
 TOPOLOGY_URL = ("https://github.com/linux-msm/audioreach-topology/archive/"
                 f"{TOPOLOGY_COMMIT}.tar.gz")
 TOPOLOGY_SHA256 = "e8d984dffc1aad4c53c403ab7f45046b7a53202b65944f249c46cd97599ab49e"
-TOPOLOGY_SOURCE = "glymur/GLYMUR-ASUS-Zenbook-A14-UX3407NA.m4"
+TOPOLOGY_SOURCE = "topology/GLYMUR-ASUS-Zenbook-A14-UX3407NA.m4"
+TOPOLOGY_INCLUDE = "audioreach/audioreach.m4"  # one of the includes, to check the archive
 TOPOLOGY_NAME = "GLYMUR-ASUS-Zenbook-A14-UX3407NA-tplg.bin"
 
 # The UCM files go beside alsa-ucm-conf's. ALSA looks the card up as
@@ -594,7 +596,8 @@ def step_firmware(ctx):
 
 
 def build_topology(ctx):
-    """Build the A14 topology from the pinned audioreach-topology source; return its bytes."""
+    """Build the A14 topology from setup/topology/ with the includes of the pinned
+    audioreach-topology source; return its bytes."""
     if ctx.args.topology_source:
         archive = Path(ctx.args.topology_source)  # its hash is checked in step 1
     else:
@@ -606,11 +609,11 @@ def build_topology(ctx):
         with tarfile.open(archive) as source:
             source.extractall(workdir, filter="data")
         tops = [p for p in workdir.iterdir() if p.is_dir()]
-        if len(tops) != 1 or not (tops[0] / TOPOLOGY_SOURCE).is_file():
-            raise Failure(f"{archive} holds no {TOPOLOGY_SOURCE}")
+        if len(tops) != 1 or not (tops[0] / TOPOLOGY_INCLUDE).is_file():
+            raise Failure(f"{archive} holds no {TOPOLOGY_INCLUDE}")
         top = tops[0]
         conf = workdir / "topology.conf"
-        conf.write_text(run(["m4", "-I", top, top / TOPOLOGY_SOURCE], "m4"))
+        conf.write_text(run(["m4", "-I", top, HERE / TOPOLOGY_SOURCE], "m4"))
         output = workdir / TOPOLOGY_NAME
         run(["alsatplg", "-c", conf, "-o", output], "alsatplg")
         return output.read_bytes()
@@ -624,8 +627,9 @@ def step_sound(ctx):
     notes += [put_file(ctx, 5, target, ctx.setup_file(source), mode)
               for source, target, mode in FILES[5]]
     notes += [put_link(ctx, 5, path, target) for path, target in LINKS[5]]
-    step_line(5, notes, f"topology from audioreach-topology {TOPOLOGY_COMMIT[:12]} "
-                        f"(SHA-256 {sha256_bytes(topology)[:16]}...), UCM files")
+    step_line(5, notes, f"topology from setup/{TOPOLOGY_SOURCE} with audioreach-topology "
+                        f"{TOPOLOGY_COMMIT[:12]} (SHA-256 {sha256_bytes(topology)[:16]}...), "
+                        f"UCM files")
 
 
 def regdom_text(country):

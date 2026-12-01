@@ -1,6 +1,6 @@
-# Runs the unit tests of the load test (load/test_load_test.py) with the system python3. The tests
-# use made-up data only and need no SSH; they run in a network namespace that has only the
-# loopback interface.
+# Runs the unit tests of the load test (load/test_load_test.py) and of the kernel log capture
+# (tools/test_netconsole.py) with the system python3. The tests use made-up data only and need no
+# SSH; they run in a network namespace that has only the loopback interface.
 name: load
 
 on:
@@ -8,6 +8,7 @@ on:
     branches: ['**']
     paths:
       - 'load/**'
+      - 'tools/**'
       - '.github/workflows/load.yml'
   workflow_dispatch:
 
@@ -37,5 +38,6 @@ jobs:
         run: |
           sudo unshare --net -- sh -c '
             ip link set lo up
-            runuser -u "$SUDO_USER" -- /usr/bin/python3 -I load/test_load_test.py -v
+            runuser -u "$SUDO_USER" -- /usr/bin/python3 -I load/test_load_test.py -v &&
+            runuser -u "$SUDO_USER" -- /usr/bin/python3 -I tools/test_netconsole.py -v
           '

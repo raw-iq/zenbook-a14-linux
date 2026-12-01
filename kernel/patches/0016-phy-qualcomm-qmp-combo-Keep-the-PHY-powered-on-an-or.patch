@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Tue, 1 Dec 2026 01:13:09 +0100
+Subject: [PATCH] phy: qualcomm: qmp-combo: Keep the PHY powered on an
+ orientation change
+
+On the Zenbook A14 (UX3407NA) a USB-C DisplayPort dock works with the
+plug one way round. Turned over, the laptop resets with no kernel
+message, right after the USB controller starts removing xHCI for the
+switch to DisplayPort. The board has no orientation GPIOs, retimer or
+redriver; UCSI reports the orientation.
+
+qmp_combo_typec_switch_set() handles a reverse orientation on an
+initialised PHY by powering the USB PHY off, running com_exit (resets
+asserted, pipe clock, clocks and regulators off), then com_init and USB
+power on, without telling the USB controller, which may be accessing
+its registers at that moment. A register access with the pipe clock
+off is a likely cause of the silent reset.
+
+Only the port select in DP_COM_TYPEC_CTRL depends on the orientation
+at that point: the USB3 PCS tables program both lane pairs whatever
+the orientation, and the DP lane power and drive settings are read
+from qmp->orientation each time the DP PHY is configured and powered
+on. Write the new port select with the PHY kept powered, sharing the
+register value with com_init, and leave the clocks, regulators and
+resets alone.
+
+A none orientation (no partner) was ignored, which left the last
+orientation in place, so a following notification of that same
+orientation was skipped. Keep none as none, so the next normal or
+reverse orientation is always applied.
+
+Add dev_dbg lines at the start and end of the function with the old
+and new orientation, the PHY's use counts and whether the port select
+was reprogrammed. Take the PHY mutex before reading the orientation.
+
+Local A14 patch.
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 78 ++++++++++++++---------
+ 1 file changed, 49 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 377b0ccb48a9..ee3e1ccc91d2 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4212,6 +4212,20 @@ static int qmp_combo_dp_calibrate(struct phy *phy)
+ 	return ret;
+ }
+ 
++/* Software based port select, switched on the Type-C orientation */
++static u32 qmp_combo_typec_ctrl(struct qmp_combo *qmp)
++{
++	u32 val = SW_PORTSELECT_MUX;
++
++	if (qmp->orientation == TYPEC_ORIENTATION_REVERSE)
++		val |= SW_PORTSELECT_VAL;
++
++	if (qmp->cfg->invert_cc_polarity)
++		val |= INVERT_CC_POLARITY;
++
++	return val;
++}
++
+ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+@@ -4221,7 +4235,6 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 	void __iomem *com = qmp->com;
+ 	void __iomem *aon_toggle;
+ 	int ret;
+-	u32 val;
+ 
+ 	if (!force && qmp->init_count++)
+ 		return 0;
+@@ -4284,19 +4297,11 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 		qphy_clrbits(aon_toggle, cfg->regs[QPHY_DP_AON_TOGGLE_ENABLE], 0x1);
+ 	}
+ 
+-	/* Use software based port select and switch on typec orientation */
+-	val = SW_PORTSELECT_MUX;
+-	if (qmp->orientation == TYPEC_ORIENTATION_REVERSE)
+-		val |= SW_PORTSELECT_VAL;
+-
+-	if (cfg->invert_cc_polarity)
+-		val |= INVERT_CC_POLARITY;
+-
+ 	/*
+ 	 * Note that in USB4 mode, the router controls pin assignments instead
+ 	 * and the values of the PORTSELECT registers are ignored.
+ 	 */
+-	writel(val, com + QPHY_V3_DP_COM_TYPEC_CTRL);
++	writel(qmp_combo_typec_ctrl(qmp), com + QPHY_V3_DP_COM_TYPEC_CTRL);
+ 
+ 	switch (qmp->qmpphy_mode) {
+ 	case QMPPHY_MODE_USB3DP:
+@@ -5201,32 +5206,47 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
+ 				      enum typec_orientation orientation)
+ {
+ 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
+-	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	enum typec_orientation old;
++	bool reprogrammed = false;
++
++	guard(mutex)(&qmp->phy_mutex);
++
++	old = qmp->orientation;
++	dev_dbg(qmp->dev,
++		"typec_switch_set: orientation %d -> %d, mode %d, init %d, usb %u, dp %u, dp on %d\n",
++		old, orientation, qmp->qmpphy_mode, qmp->init_count,
++		qmp->usb_init_count, qmp->dp_init_count, qmp->dp_powered_on);
+ 
+ 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
+ 		/* QMPPHY has no orientation handling in USB4 mode, don't cache the setting */
+ 		qmp->orientation = TYPEC_ORIENTATION_NONE;
+-		return 0;
+-	}
+-
+-	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
+-		return 0;
++	} else {
++		/*
++		 * A none orientation (no partner) is kept as such, so the next
++		 * normal or reverse orientation is always applied.
++		 */
++		qmp->orientation = orientation;
+ 
+-	guard(mutex)(&qmp->phy_mutex);
+-	qmp->orientation = orientation;
+-
+-	if (qmp->init_count) {
+-		if (qmp->usb_init_count || qmp->usb4_init_count)
+-			qmp_combo_usb_power_off(qmp->usb_phy);
+-		qmp_combo_com_exit(qmp, true);
+-
+-		qmp_combo_com_init(qmp, true);
+-		if (qmp->usb_init_count || qmp->usb4_init_count)
+-			qmp_combo_usb_power_on(qmp->usb_phy);
+-		if (qmp->dp_init_count)
+-			cfg->dp_aux_init(qmp);
++		/*
++		 * Move the lanes with the PHY kept powered: only the port
++		 * select follows the orientation. The clocks, regulators and
++		 * resets stay as they are, so the pipe clock keeps running
++		 * for the USB controller, which may be using it at this time.
++		 * The USB3 PCS tables program both lane pairs and do not
++		 * depend on the orientation; the DP lane power and drive
++		 * settings are taken from qmp->orientation each time the DP
++		 * PHY is configured and powered on.
++		 */
++		if (orientation != old && orientation != TYPEC_ORIENTATION_NONE &&
++		    qmp->init_count) {
++			writel(qmp_combo_typec_ctrl(qmp), qmp->com + QPHY_V3_DP_COM_TYPEC_CTRL);
++			reprogrammed = true;
++		}
+ 	}
+ 
++	dev_dbg(qmp->dev, "typec_switch_set: orientation now %d, port select %sreprogrammed\n",
++		qmp->orientation, reprogrammed ? "" : "not ");
++
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+
