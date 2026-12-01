@@ -36,12 +36,13 @@ Tests run in their numbered order. All are unattended.
 1. **Unattended.** The kernel workflow builds the branch with the patch, and its config check
    shows the five symbols as `=y`.
 2. **Unattended.** On the laptop, booted once into the branch kernel with `grub-reboot`, with the
-   network on: once `timedatectl` reports the clock synchronised (chrony's `rtcsync` then stores the offset),
-   the RTC in `/sys/class/rtc/rtc0/` is within 2 s of the Pi's clock.
-3. **Unattended.** Without a network: Wi-Fi blocked with `rfkill` and network sharing off on the
-   Pi (the bench USB link stays up for SSH), the laptop rebooted once more into the branch
+   network on: once `timedatectl` reports the clock synchronised (chrony's `rtcsync` then
+   stores the offset), the RTC in `/sys/class/rtc/rtc0/` is within 2 s of the Pi's clock (the
+   laptop has no `hwclock`).
+3. **Unattended.** Without a network: Wi-Fi off with `nmcli radio wifi off` (NetworkManager
+   undoes an `rfkill` block at boot) and network sharing off on the Pi (the bench USB link stays up for SSH), the laptop rebooted once more into the branch
    kernel with `grub-reboot`. On that boot, the kernel log's "setting system clock to" line
    shows the current date, `date +%s` is within 60 s of the Pi's, and the journal's first entry
-   is not 2026-10-02. Wi-Fi is unblocked afterwards (`rfkill` state survives a reboot).
+   is not 2026-10-02. Wi-Fi is turned on again afterwards.
 4. **Unattended.** Booted back into the released kernel: it has no offset cell, so it reads the
    bare counter again, and nothing else changes. The laptop stays on the released kernel.
