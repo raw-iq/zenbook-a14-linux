@@ -147,6 +147,14 @@ load ends and at idle.
   same files, so it shows that no CPU entered a disabled state.
 - `repeat` passes `--idle` on to each run.
 
+Test 7 ran 3 of 3 runs without a reset with only WFI, and the laptop reset within 4 minutes of
+the run turning `cpu-sleep-0` back on. To find which CPUs hang in it, the setting can be
+limited to some CPUs:
+
+- `--idle-cpus LIST` (a kernel CPU list such as `0-5,12`; default all) applies `--idle wfi`
+  only to the CPUs listed; the others keep their idle states as they were. The summary names
+  the CPUs limited and gives the usage counts per CPU group (the CPUs of each cpufreq policy).
+
 ## Tests
 
 Tests run in their numbered order.
@@ -156,7 +164,7 @@ Tests run in their numbered order.
    repeat summary, choosing the `--freq`,
    `--floor` and `--cap` values for a policy from its available frequencies, the sweep summary, decoding PMIC PON log bytes
    (including a log that wraps between its two SDAMs), choosing and restoring the `--idle wfi`
-   states, and the summary.
+   states for all CPUs or an `--idle-cpus` list, and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -176,7 +184,11 @@ Tests run in their numbered order.
 7. **Unattended.** On AC, on the released kernel: `repeat --times 3 --phase bursts --minutes 30
    --uptime 120 --idle wfi`. The summary says whether resets stop with only WFI, against
    test 6's default limits with `--uptime 120` (3 of 3 runs reset).
-8. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+8. **Unattended.** On AC, on the released kernel: `repeat --times 3 --phase bursts --minutes 30
+   --uptime 120 --idle wfi --idle-cpus L` three times, where L is every CPU except one
+   cpufreq policy's CPUs, so `cpu-sleep-0` stays enabled on one policy at a time. The summary
+   says which policies reset with deep idle enabled on them alone.
+9. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
