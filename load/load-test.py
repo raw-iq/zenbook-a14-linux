@@ -13,6 +13,10 @@ Commands:
                                                    /srv/bench/load/<UTC time>/; F is max or
                                                    kHz: --floor sets scaling_min_freq, --cap
                                                    scaling_max_freq, --freq both
+  run ... --uptime S                               start the first phase when the laptop
+                                                   has been up S seconds (rebooting it first
+                                                   if it has been up longer)
+  repeat --times N [run options]                   the same run N times in one run directory
   sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
                                                    run one phase once per floor, in one run
                                                    directory
@@ -30,6 +34,7 @@ import datetime
 import json
 import os
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -47,6 +52,7 @@ PHASES = {"cpu": "CPU sustained", "bursts": "CPU bursts", "gpu": "GPU",
 IDLE = 120          # seconds idle after each phase
 STALL = 5           # seconds without a sample before the streams count as stopped
 WAIT_SSH = 300      # seconds to wait for SSH after the streams stop
+REBOOT_WAIT = 600   # seconds for an --uptime reboot to stop the streams and come back
 BURST = 2           # seconds of full load, then as many idle, in the bursts phase
 PACKAGES = ("stress-ng", "vkmark")
 STRESS = ["stress-ng", "--cpu", "0", "--cpu-method", "matrixprod", "--quiet"]
@@ -602,6 +608,8 @@ class Run:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.phase, self.boot, self.last_time = "start", None, None
+        self.uptime = None          # the laptop's uptime in the last sample, in seconds
+        self.rebooting = False      # the next new boot ID is a reboot the run asked for
         self.last_sample = time.monotonic()
         self.streams = []
         self.writer = None
@@ -700,7 +708,7 @@ class Run:
             ok, now = self.set_freq(limits)
         except Failure as error:
             self.event("freq-set", phase=self.phase, why=why, error=str(error))
-            if why != "reset":
+            if why not in ("reset", "reboot"):
                 raise
             return
         with self.lock:
@@ -708,7 +716,7 @@ class Run:
         self.event("freq-set", phase=self.phase, why=why, floor=self.floor_spec or "",
                    cap=self.cap_spec or "", floor_khz=floor, cap_khz=cap,
                    before_khz=self.freq_before, now_khz=now, ok=ok)
-        if not ok and why != "reset":
+        if not ok and why not in ("reset", "reboot"):
             raise Failure(f"cpufreq limits not taken: asked {limits}, reads {now}")
 
     def restore_freq(self):
@@ -786,6 +794,7 @@ class Run:
             self.writer.writerow(row)
             self.samples.flush()
             self.last_sample, self.last_time, self.boot = time.monotonic(), now, sample["boot"]
+            self.uptime = sample.get("uptime")
             changes = self.freq_changes(sample, now)
         for kind, data in changes:
             self.event(kind, **data)
@@ -833,9 +842,36 @@ class Run:
                     return result
         return "done"
 
+    def wait_uptime(self, seconds, label):
+        """Watch until the laptop has been up for seconds, rebooting it first if it has been
+        up longer: "done" or "lost". Resets while waiting are recorded as in a phase."""
+        self.phase = f"{label} wait"
+        if self.uptime is None:
+            result = self.watch(time.monotonic() + STALL + 2)
+            if result == "lost":
+                return result
+        if self.uptime is not None and self.uptime > seconds:
+            self.event("reboot-asked", phase=self.phase, uptime_s=self.uptime, wanted_s=seconds)
+            self.rebooting = True
+            try:
+                self.laptop("sudo systemctl reboot", timeout=30, check=False)
+            except Failure:
+                pass
+            result = self.watch(time.monotonic() + REBOOT_WAIT)
+            if result == "lost":
+                return result
+            if self.rebooting:
+                raise Failure(f"the laptop did not reboot within {REBOOT_WAIT} s")
+        while self.uptime is None or self.uptime < seconds:
+            left = seconds - (self.uptime or 0)
+            if self.watch(time.monotonic() + max(1, min(10, left))) == "lost":
+                return "lost"
+        self.event("uptime-reached", phase=self.phase, uptime_s=self.uptime, wanted_s=seconds)
+        return "done"
+
     def dropped(self):
         """The sample stream stopped: wait for SSH and compare boot IDs."""
-        before, last, phase = self.boot, self.last_time, self.phase
+        before, last, phase, uptime = self.boot, self.last_time, self.phase, self.uptime
         self.stop_streams(wait=15)
         self.event("streams-stopped", phase=phase, last_sample=last, boot_id=before)
         started = time.monotonic()
@@ -846,12 +882,17 @@ class Run:
             time.sleep(5)
         back = round(time.monotonic() - started)
         kind = "reset" if boot != before else "same"
-        self.event("reset" if kind == "reset" else "link-lost", phase=phase, last_sample=last,
-                   boot_before=before, boot_after=boot, ssh_back_after_s=back)
+        asked = self.rebooting and kind == "reset"
+        if asked:
+            self.rebooting = False
+        name = "reboot" if asked else "reset" if kind == "reset" else "link-lost"
+        self.event(name, phase=phase, last_sample=last, uptime_s=uptime, boot_before=before,
+                   boot_after=boot, ssh_back_after_s=back)
         if kind == "reset":
+            self.uptime = None
             self.event("kernel", phase=phase, release=self.kernel_release(), boot_id=boot)
             self.read_pmic()
-            self.fix_freq("reset")
+            self.fix_freq(name)
         self.start_streams(boot)
         return kind
 
@@ -892,7 +933,7 @@ def run_phase(run, name, seconds, label=None):
         run.event("gpu", phase=name, device=found[0], uuid=found[1])
         device = found[1]
     run.phase = name
-    run.event("phase-start", phase=name, seconds=seconds)
+    run.event("phase-start", phase=name, seconds=seconds, uptime_s=run.uptime)
     load = run.remote(f"sudo python3 -I - _load {kind} {seconds} {device}")
 
     def relay():
@@ -919,21 +960,31 @@ def cmd_run(args):
             raise Failure("--freq is --floor and --cap at once; give one or the other")
         floor = cap = args.freq
     phases = args.phase or list(PHASES)
-    return load_run(args, [(name, name, floor) for name in phases], cap, {})
+    times = getattr(args, "times", None)
+    if times is None:
+        return load_run(args, [(name, name, floor, n == 0) for n, name in enumerate(phases)],
+                        cap, {})
+    if times < 1:
+        raise Failure("--times must be 1 or more")
+    steps = [(name, f"{name} run {k}", floor, n == 0) for k in range(1, times + 1)
+             for n, name in enumerate(phases)]
+    return load_run(args, steps, cap, {"repeat": times})
 
 
 def cmd_sweep(args):
     if len(args.phase) != 1:
         raise Failure("sweep runs one phase: give --phase once")
     phase = args.phase[0]
-    steps = [(phase, f"{phase} floor {floor}", floor) for floor in args.floor]
-    if len({label for _, label, _ in steps}) != len(steps):
+    steps = [(phase, f"{phase} floor {floor}", floor, False) for floor in args.floor]
+    if len({label for _, label, _, _ in steps}) != len(steps):
         raise Failure("sweep floors repeat")
     return load_run(args, steps, args.cap, {"sweep": phase, "floors": args.floor})
 
 
 def load_run(args, steps, cap, extra):
-    """Run steps of (phase, label, floor spec) in one run directory with cap."""
+    """Run steps of (phase, label, floor spec, wait for --uptime first) in one run directory
+    with cap."""
+    uptime = getattr(args, "uptime", None)
     if os.geteuid() != 0:
         raise Failure(f"{args.command} needs root (the Pi's key and bench net share); run it "
                       "with sudo")
@@ -946,8 +997,9 @@ def load_run(args, steps, cap, extra):
         raise Failure(f"the laptop does not answer SSH at {LAPTOP}")
     clock = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
                            stdout=subprocess.PIPE, text=True).stdout.strip()
-    run.event("start", phases=[label for _, label, _ in steps], minutes=args.minutes,
-              note=args.note or "", floor=steps[0][2] or "", cap=cap or "", **extra,
+    run.event("start", phases=[label for _, label, _, _ in steps], minutes=args.minutes,
+              note=args.note or "", floor=steps[0][2] or "", cap=cap or "", uptime=uptime or "",
+              **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
@@ -957,10 +1009,13 @@ def load_run(args, steps, cap, extra):
         run.fix_freq("start")
         run.start_streams(boot)
         run.watch(time.monotonic() + 10)
-        for name, label, floor in steps:
+        for name, label, floor, wait in steps:
             if floor != run.floor_spec:
                 run.floor_spec = floor
                 run.fix_freq("step")
+            if wait and uptime is not None and run.wait_uptime(uptime, label) == "lost":
+                run.event("stopped", reason="the laptop did not answer SSH again")
+                break
             if run_phase(run, name, int(args.minutes * 60), label) == "lost":
                 run.event("stopped", reason="the laptop did not answer SSH again")
                 break
@@ -1043,13 +1098,21 @@ def summary(folder):
             power = extreme(load, "bat_power_w", lambda values: max(values, key=abs))
             lines.append(f"  highest battery power: {fmt(power, 'W', 1)}"
                          f", battery {fmt(extreme(load, 'bat_capacity', min), '%')} at the lowest")
-        lines += departure_lines([e for e in events if e.get("phase") in (name, name + " idle")])
+        parts = (name + " wait", name, name + " idle")
+        began = next((e for e in events if e["kind"] == "phase-start" and e["phase"] == name), {})
+        if began.get("uptime_s") is not None:
+            lines.append(f"  started at uptime {began['uptime_s']:.0f} s")
+        lines += departure_lines([e for e in events if e.get("phase") in parts])
         stopped = {}
         for event in events:
             if event["kind"] == "streams-stopped":
                 stopped = event
-            if event.get("phase") not in (name, name + " idle"):
+            if event.get("phase") not in parts:
                 continue
+            if event["kind"] == "reboot":
+                lines.append(f"  rebooted for --uptime at {event['time']} (uptime "
+                             f"{fmt(event.get('uptime_s'), 's')}), SSH back after "
+                             f"{event['ssh_back_after_s']} s")
             if event["kind"] == "load" and "exited" in event.get("text", ""):
                 lines.append(f"  load: {event['text']}")
             elif event["kind"] == "link-lost":
@@ -1061,11 +1124,13 @@ def summary(folder):
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
-        if not any(e["kind"] in ("reset", "no-answer") and e.get("phase") in (name, name + " idle")
+        if not any(e["kind"] in ("reset", "no-answer") and e.get("phase") in parts
                    for e in events):
             lines.append("  no reset")
     if start.get("sweep"):
         lines += sweep_lines(events, start)
+    if start.get("repeat"):
+        lines += repeat_lines(events, start)
     resets = sum(e["kind"] == "reset" for e in events)
     lost = sum(e["kind"] == "no-answer" for e in events)
     totals = [f"{resets} reset{'s' if resets != 1 else ''}"] if resets else []
@@ -1175,6 +1240,48 @@ def sweep_lines(events, start):
     return lines
 
 
+def repeat_lines(events, start):
+    """Per run of a repeat: the uptime at its start, its resets with the seconds from the start
+    of its first phase and the uptime; then the runs with a reset, the median time to the
+    first reset and the uptime at every reset."""
+    times = start["repeat"]
+    options = " ".join(f"--{o} {start[o]}" for o in ("floor", "cap", "uptime") if start.get(o))
+    lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
+    firsts, uptimes, waiting = [], [], []
+    for k in range(1, times + 1):
+        labels = [label for label in start["phases"] if label.endswith(f" run {k}")]
+        began = next((e for e in events if e["kind"] == "phase-start"
+                      and e["phase"] in labels), None)
+        if began is None:
+            lines.append(f"  run {k}: not run")
+            continue
+        parts = {label + part for label in labels for part in ("", " idle")}
+        waits = {label + " wait" for label in labels}
+        resets = [e for e in events if e["kind"] == "reset" and e.get("phase") in parts]
+        waiting += [e for e in events if e["kind"] == "reset" and e.get("phase") in waits]
+        text = [f"started at uptime {fmt(began.get('uptime_s'), 's')}"]
+        for n, reset in enumerate(resets):
+            after = seconds_between(began["time"], reset["last_sample"])
+            if n == 0:
+                firsts.append(after)
+            uptimes.append(reset.get("uptime_s"))
+            where = " in the idle" if reset["phase"].endswith(" idle") else ""
+            text.append(f"reset {after} s after the start{where} (uptime "
+                        f"{fmt(reset.get('uptime_s'), 's')})")
+        if not resets:
+            text.append("no reset")
+        lost = [e for e in events if e["kind"] == "no-answer" and e.get("phase") in parts]
+        text += ["no SSH answer"] if lost else []
+        lines.append(f"  run {k}: " + "; ".join(text))
+    lines.append(f"{len(firsts)} of {times} runs reset" + (
+        f"; median time to the first reset {statistics.median(firsts):.0f} s; uptime at each "
+        "reset: " + ", ".join(fmt(u, "s") for u in uptimes) if firsts else ""))
+    if waiting:
+        lines.append(f"resets while waiting for the uptime: {len(waiting)} (uptime "
+                     + ", ".join(fmt(e.get("uptime_s"), "s") for e in waiting) + ")")
+    return lines
+
+
 def departure_lines(events):
     """A phase's departures from the floor and cap: per policy, then the first few."""
     left = [e for e in events if e["kind"] == "freq-left"]
@@ -1214,7 +1321,9 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
-        head = (f"  RESET in {event['phase']}: last sample {event['last_sample']}, boot ID "
+        uptime = event.get("uptime_s")
+        head = (f"  RESET in {event['phase']}: last sample {event['last_sample']}"
+                + (f" at uptime {uptime:.0f} s" if uptime is not None else "") + ", boot ID "
                 f"{before} -> {event['boot_after']}, SSH back after {event['ssh_back_after_s']} s")
     else:
         head = (f"  NO ANSWER in {event['phase']}: last sample {event['last_sample']}, boot ID "
@@ -1270,17 +1379,27 @@ def main(argv=None):
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the phases and write a run directory; needs root")
-    run.add_argument("--phase", action="append", choices=list(PHASES),
-                     help="a phase to run (repeatable; all by default)")
-    run.add_argument("--minutes", type=float, default=30, help="minutes per phase (30)")
-    run.add_argument("--freq", type=freq_spec,
-                     help="hold the CPU clocks fixed: max (each policy's cpuinfo_max_freq) or "
-                          "KHZ (the highest available frequency not above it)")
-    run.add_argument("--floor", type=freq_spec,
-                     help="set only scaling_min_freq: max or KHZ, as for --freq")
-    run.add_argument("--cap", type=freq_spec,
-                     help="set only scaling_max_freq: max or KHZ, as for --freq")
-    run.add_argument("--note", help="a line for events.log, such as how the bench is powered")
+    repeat = commands.add_parser("repeat", help="the same run several times in one run "
+                                                "directory; needs root")
+    repeat.add_argument("--times", type=int, required=True, help="how many runs")
+    for command in (run, repeat):
+        command.add_argument("--phase", action="append", choices=list(PHASES),
+                             help="a phase to run (repeatable; all by default)")
+        command.add_argument("--minutes", type=float, default=30, help="minutes per phase (30)")
+        command.add_argument("--freq", type=freq_spec,
+                             help="hold the CPU clocks fixed: max (each policy's "
+                                  "cpuinfo_max_freq) or KHZ (the highest available frequency "
+                                  "not above it)")
+        command.add_argument("--floor", type=freq_spec,
+                             help="set only scaling_min_freq: max or KHZ, as for --freq")
+        command.add_argument("--cap", type=freq_spec,
+                             help="set only scaling_max_freq: max or KHZ, as for --freq")
+        command.add_argument("--uptime", type=int,
+                             help="start the first phase (of each run) when the laptop has been "
+                                  "up this many seconds, rebooting it first if it has been up "
+                                  "longer")
+        command.add_argument("--note", help="a line for events.log, such as how the bench is "
+                                            "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "
                                               "directory; needs root")
     sweep.add_argument("--phase", action="append", choices=list(PHASES), required=True,
@@ -1295,7 +1414,7 @@ def main(argv=None):
     commands.add_parser("pmic", help="print the PMIC's power-on and reset record; needs root")
     args = parser.parse_args(argv)
     try:
-        return {"run": cmd_run, "sweep": cmd_sweep, "report": cmd_report,
+        return {"run": cmd_run, "repeat": cmd_run, "sweep": cmd_sweep, "report": cmd_report,
                 "pmic": cmd_pmic}[args.command](args)
     except Failure as error:
         print(f"load-test: {error}", file=sys.stderr)

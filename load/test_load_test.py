@@ -17,11 +17,12 @@ SPEC.loader.exec_module(lt)
 
 BOOT_A = "11111111-1111-1111-1111-111111111111"
 BOOT_B = "22222222-2222-2222-2222-222222222222"
+BOOT_C = "33333333-3333-3333-3333-333333333333"
 
 
 def sample(boot=BOOT_A, mhz=3417.6, temp=70.0, volts=13.1, power=12.5, ac=1, mhz6=4032.0,
-           mhz12=4032.0):
-    return json.dumps({"boot": boot, "uptime": 100.0, "load": 17.5,
+           mhz12=4032.0, uptime=100.0):
+    return json.dumps({"boot": boot, "uptime": uptime, "load": 17.5,
                        "freq": {"policy0": mhz, "policy6": mhz6, "policy12": mhz12},
                        "temp": {"cpu": temp, "gpu": 40.0, "other": 35.0},
                        "bat": {"voltage": volts, "current": None, "power": power,
@@ -462,6 +463,79 @@ class ResetDetection(Folder):
         self.assertFalse((self.dir / "events.log").exists())
 
 
+class UptimeRun(FakeRun):
+    """A laptop whose uptime advances by each watch window, which reboots when asked (if it
+    obeys) and resets at the uptimes in resets_at."""
+
+    def __init__(self, folder, uptime, resets_at=(), obeys=True):
+        super().__init__(folder, [BOOT_A])
+        self.clock, self.resets_at, self.obeys = uptime, list(resets_at), obeys
+        self.boots, self.pending, self.windows = [BOOT_B, BOOT_C], False, []
+        self.take_sample(sample(uptime=self.clock))
+
+    def laptop(self, command, timeout=60, check=True):
+        if command == "sudo systemctl reboot" and self.obeys:
+            self.pending = True
+        return ""
+
+    def watch(self, until, tick=1.0):
+        window = max(0.0, until - time.monotonic())
+        self.windows.append(window)
+        if self.pending or self.resets_at and self.clock + window >= self.resets_at[0]:
+            if self.pending:
+                self.pending = False
+            else:
+                self.take_sample(sample(boot=self.boot, uptime=self.resets_at.pop(0)))
+            self.answers, self.clock = [self.boots.pop(0)], 30.0
+            return self.dropped()
+        self.clock += window
+        self.take_sample(sample(boot=self.boot, uptime=self.clock))
+        return "done"
+
+
+class UptimeWait(Folder):
+    def kinds(self):
+        return [e["kind"] for e in lt.read_events(self.dir)]
+
+    def test_up_too_long_reboots_then_waits(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0))
+        self.assertEqual(run.wait_uptime(3600, "bursts run 1"), "done")
+        self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
+                                        "pmic", "uptime-reached"])
+        events = lt.read_events(self.dir)
+        self.assertEqual((events[0]["uptime_s"], events[0]["phase"]),
+                         (5000.0, "bursts run 1 wait"))
+        self.assertEqual((events[2]["uptime_s"], events[2]["boot_after"]), (5000.0, BOOT_B))
+        self.assertGreaterEqual(events[-1]["uptime_s"], 3600)
+        self.assertLess(events[-1]["uptime_s"], 3611)
+        self.assertFalse(run.rebooting)
+        self.assertLessEqual(max(run.windows[2:]), 10.5)
+
+    def test_up_too_short_waits_without_reboot(self):
+        run = self.run_of(UptimeRun(self.dir, 40.0))
+        self.assertEqual(run.wait_uptime(120, "bursts"), "done")
+        self.assertEqual(self.kinds(), ["uptime-reached"])
+        self.assertGreaterEqual(lt.read_events(self.dir)[-1]["uptime_s"], 120)
+
+    def test_reset_while_waiting_is_a_reset(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0, resets_at=[52.0]))
+        self.assertEqual(run.wait_uptime(120, "bursts run 2"), "done")
+        self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
+                                        "pmic", "streams-stopped", "reset", "kernel", "pmic",
+                                        "uptime-reached"])
+        reset = lt.read_events(self.dir)[6]
+        self.assertEqual((reset["phase"], reset["uptime_s"], reset["boot_after"]),
+                         ("bursts run 2 wait", 52.0, BOOT_C))
+
+    def test_no_reboot_is_an_error(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0, obeys=False))
+        old = lt.REBOOT_WAIT
+        lt.REBOOT_WAIT = 30
+        self.addCleanup(setattr, lt, "REBOOT_WAIT", old)
+        with self.assertRaises(lt.Failure):
+            run.wait_uptime(120, "bursts")
+
+
 class Commands(Folder):
     """run and sweep against a FakeRun: the steps, their floors and the limits written."""
 
@@ -480,6 +554,10 @@ class Commands(Folder):
                 return "7.4.0-test" if command == "uname -r" else "3417600 4032000 4032000"
 
             def watch(self, until, tick=1.0):
+                return "done"
+
+            def wait_uptime(self, seconds, label):
+                test.phases.append(("wait", seconds, label))
                 return "done"
 
         def run_phase(run, name, seconds, label=None):
@@ -536,6 +614,27 @@ class Commands(Folder):
         self.assertEqual(self.run.cpufreq, cpufreq())
         self.assertIn("  floor max: not run\n", lt.summary(self.run.dir))
 
+    def test_repeat_waits_before_each_run(self):
+        self.assertEqual(lt.main(["repeat", "--times", "3", "--phase", "bursts", "--minutes",
+                                  "30", "--cap", "2200000", "--uptime", "120"]), 0)
+        self.assertEqual([p[:3] for p in self.phases], [
+            ("wait", 120, "bursts run 1"), ("bursts", 1800, "bursts run 1"),
+            ("wait", 120, "bursts run 2"), ("bursts", 1800, "bursts run 2"),
+            ("wait", 120, "bursts run 3"), ("bursts", 1800, "bursts run 3")])
+        self.assertEqual(self.phases[1][4], 2200000)
+        start = lt.read_events(self.run.dir)[0]
+        self.assertEqual((start["repeat"], start["uptime"], start["phases"][2]),
+                         (3, 120, "bursts run 3"))
+
+    def test_run_waits_once(self):
+        self.assertEqual(lt.main(["run", "--phase", "cpu", "--phase", "bursts", "--uptime",
+                                  "3600"]), 0)
+        self.assertEqual([p[:3] for p in self.phases], [
+            ("wait", 3600, "cpu"), ("cpu", 1800, "cpu"), ("bursts", 1800, "bursts")])
+        self.phases.clear()
+        self.assertEqual(lt.main(["run", "--phase", "cpu"]), 0)
+        self.assertEqual([p[0] for p in self.phases], ["cpu"])
+
     def test_bad_combinations(self):
         sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
         try:
@@ -544,6 +643,7 @@ class Commands(Folder):
                                       "--minutes", "1", "--floor", "max"]), 1)
             self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1",
                                       "--floor", "max,max"]), 1)
+            self.assertEqual(lt.main(["repeat", "--times", "0", "--phase", "bursts"]), 1)
         finally:
             sys.stderr.close()
             sys.stderr = old
@@ -768,6 +868,58 @@ class Summary(Folder):
             "  floor max: not run",
             "lowest floor with no reset: 2208000",
             ""])
+
+    def test_repeat(self):
+        run = lt.Run(self.dir, "tester")
+        labels = ["bursts run 1", "bursts run 2", "bursts run 3"]
+        run.event("start", phases=labels, minutes=30, kernel="k", boot_id=BOOT_A, cap=2200000,
+                  uptime=120, repeat=3)
+        run.close()
+        with open(self.dir / "events.log", "a") as events:
+            for line in (
+                    '2026-12-01T10:00:00Z reboot-asked {"phase": "bursts run 1 wait", '
+                    '"uptime_s": 4000.0, "wanted_s": 120}',
+                    '2026-12-01T10:00:40Z reboot {"phase": "bursts run 1 wait", "last_sample": '
+                    '"2026-12-01T10:00:05Z", "uptime_s": 4005.0, "boot_before": "a", '
+                    '"boot_after": "b", "ssh_back_after_s": 35}',
+                    '2026-12-01T10:02:00Z phase-start {"phase": "bursts run 1", "seconds": 1800, '
+                    '"uptime_s": 121.4}',
+                    '2026-12-01T10:02:15Z reset {"phase": "bursts run 1", "last_sample": '
+                    '"2026-12-01T10:02:13Z", "uptime_s": 134.0, "boot_before": "b", '
+                    '"boot_after": "c", "ssh_back_after_s": 30}',
+                    '2026-12-01T10:03:30Z reset {"phase": "bursts run 2 wait", "last_sample": '
+                    '"2026-12-01T10:03:20Z", "uptime_s": 52.0, "boot_before": "c", '
+                    '"boot_after": "d", "ssh_back_after_s": 30}',
+                    '2026-12-01T10:05:00Z phase-start {"phase": "bursts run 2", "seconds": 1800, '
+                    '"uptime_s": 120.2}',
+                    '2026-12-01T10:37:00Z phase-start {"phase": "bursts run 3", "seconds": 1800, '
+                    '"uptime_s": 123.0}',
+                    '2026-12-01T10:38:40Z reset {"phase": "bursts run 3", "last_sample": '
+                    '"2026-12-01T10:38:30Z", "uptime_s": 213.0, "boot_before": "e", '
+                    '"boot_after": "f", "ssh_back_after_s": 30}',
+                    '2026-12-01T10:40:40Z reset {"phase": "bursts run 3 idle", "last_sample": '
+                    '"2026-12-01T10:40:30Z", "uptime_s": 95.0, "boot_before": "f", '
+                    '"boot_after": "g", "ssh_back_after_s": 30}'):
+                events.write(line + "\n")
+        text = lt.summary(self.dir)
+        repeat = text.split("repeat, 3 runs, --cap 2200000 --uptime 120:\n")[1].splitlines()
+        self.assertEqual(repeat[:5], [
+            "  run 1: started at uptime 121 s; reset 13 s after the start (uptime 134 s)",
+            "  run 2: started at uptime 120 s; no reset",
+            "  run 3: started at uptime 123 s; reset 90 s after the start (uptime 213 s); reset "
+            "210 s after the start in the idle (uptime 95 s)",
+            "2 of 3 runs reset; median time to the first reset 52 s; uptime at each reset: "
+            "134 s, 213 s, 95 s",
+            "resets while waiting for the uptime: 1 (uptime 52 s)"])
+        run1 = text.split("bursts run 1: CPU bursts, run 1\n")[1].split("bursts run 2:")[0]
+        self.assertIn("  started at uptime 121 s\n", run1)
+        self.assertIn("  rebooted for --uptime at 2026-12-01T10:00:40Z (uptime 4005 s), SSH back "
+                      "after 35 s\n", run1)
+        self.assertIn("RESET in bursts run 1: last sample 2026-12-01T10:02:13Z at uptime 134 s, "
+                      "boot ID b -> c", run1)
+        run2 = text.split("bursts run 2: CPU bursts, run 2\n")[1].split("bursts run 3:")[0]
+        self.assertIn("RESET in bursts run 2 wait", run2)
+        self.assertNotIn("no reset", run2)
 
     def test_no_reset(self):
         run = lt.Run(self.dir, "tester")
