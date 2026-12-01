@@ -23,17 +23,21 @@ last word of PMK8850 SDAM 2 (offset 0xbc, 4 bytes), which the firmware does not 
 nvmem cell `rtc_offset`, and `&pmk8850_rtc` uses it as its `offset` cell. `rtc-pm8xxx` adds the
 stored offset when it reads the time and stores a new one when the time is set. The offset
 belongs to Linux; Windows and UEFI do not read it, and Windows does not change the counter, so
-it stays valid across dual boots. No config change: `NVMEM_SPMI_SDAM` and `RTC_DRV_PM8XXX` are
-modules and `RTC_HCTOSYS` is on.
+it stays valid across dual boots. The RTC must set the clock before userspace starts. As modules, `rtc-pm8xxx` loads at about
+1.2 s, after systemd has moved the clock to its built-in epoch at 0.8 s, so the first entries of
+every journal still carry 2026-10-02. `kernel/a14.config` therefore builds into the kernel
+`SPMI`, `SPMI_MSM_PMIC_ARB`, `MFD_SPMI_PMIC`, `NVMEM_SPMI_SDAM` and `RTC_DRV_PM8XXX` (and any
+symbol they depend on), so `RTC_HCTOSYS` sets the clock at boot from the offset-corrected RTC.
 
 ## Tests
 
 Tests run in their numbered order. All are unattended.
 
-1. **Unattended.** The kernel workflow builds the branch with the patch.
+1. **Unattended.** The kernel workflow builds the branch with the patch, and its config check
+   shows the five symbols as `=y`.
 2. **Unattended.** On the laptop, booted once into the branch kernel with `grub-reboot`, with the
-   network on: once `timedatectl` reports the clock synchronised, `hwclock --systohc`; then
-   `hwclock -r` is within 2 s of the Pi's clock.
+   network on: once `timedatectl` reports the clock synchronised (chrony's `rtcsync` then stores the offset),
+   the RTC in `/sys/class/rtc/rtc0/` is within 2 s of the Pi's clock.
 3. **Unattended.** Without a network: Wi-Fi blocked with `rfkill` and network sharing off on the
    Pi (the bench USB link stays up for SSH), the laptop rebooted once more into the branch
    kernel with `grub-reboot`. On that boot, the kernel log's "setting system clock to" line
