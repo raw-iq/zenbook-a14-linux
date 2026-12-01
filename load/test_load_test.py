@@ -218,14 +218,39 @@ class FixedFrequency(Folder):
         with self.assertRaises(ValueError):
             lt.fixed_freq(300000, policy)
 
+    def test_floor_list(self):
+        self.assertEqual(lt.floor_list("355200, 1000000,max"), [355200, 1000000, "max"])
+        with self.assertRaises(lt.argparse.ArgumentTypeError):
+            lt.floor_list("1000000,,max")
+
     def test_departures_beyond_one_percent(self):
         fixed = {"policy0": 3417600, "policy6": 4032000}
         on = json.loads(sample(mhz=3417.6, mhz6=4000.0))     # 0.8 % off: still on
-        self.assertEqual(lt.freq_departures(fixed, on), {})
+        self.assertEqual(lt.freq_departures(fixed, fixed, on), {})
         off = json.loads(sample(mhz=3072.0, mhz6=4032.0))
-        self.assertEqual(lt.freq_departures(fixed, off), {"policy0": 3072.0})
+        self.assertEqual(lt.freq_departures(fixed, fixed, off), {"policy0": 3072.0})
         none = json.loads(sample(mhz=None))
-        self.assertEqual(lt.freq_departures(fixed, none), {})
+        self.assertEqual(lt.freq_departures(fixed, fixed, none), {})
+
+    def test_departures_from_floor_or_cap_alone(self):
+        floor = {"policy0": 2208000, "policy6": 2188800, "policy12": 2188800}
+        cap = {"policy0": 2208000, "policy6": 2188800, "policy12": 2188800}
+        high = json.loads(sample(mhz=3417.6, mhz6=2200.0, mhz12=1000.0))
+        self.assertEqual(lt.freq_departures(floor, {}, high), {"policy12": 1000.0})
+        self.assertEqual(lt.freq_departures({}, cap, high), {"policy0": 3417.6})
+        self.assertEqual(lt.freq_departures(floor, cap, high),
+                         {"policy0": 3417.6, "policy12": 1000.0})
+
+    def test_limits_text(self):
+        self.assertEqual(lt.limits_text({"p": 2208000}, {"p": 2208000}, "p"), "fixed 2208.0 MHz")
+        self.assertEqual(lt.limits_text({"p": 1056000}, {}, "p"), "floor 1056.0 MHz")
+        self.assertEqual(lt.limits_text({}, {"p": 2208000}, "p"), "cap 2208.0 MHz")
+        self.assertEqual(lt.limits_text({"p": 1056000}, {"p": 2208000}, "p"),
+                         "floor 1056.0 MHz, cap 2208.0 MHz")
+
+    def test_phase_title(self):
+        self.assertEqual(lt.phase_title("bursts"), "CPU bursts")
+        self.assertEqual(lt.phase_title("bursts floor 1000000"), "CPU bursts, floor 1000000")
 
     def test_laptop_writes_limits(self):
         root = self.dir / "cpufreq"
@@ -354,10 +379,11 @@ class ResetDetection(Folder):
 
     def test_reset_records_kernel_and_rewrites_fixed_freq(self):
         run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
-        run.freq = "max"
+        run.floor_spec = run.cap_spec = "max"
         run.fix_freq("start")
-        self.assertEqual(run.fixed, {"policy0": 3417600, "policy6": 4032000,
+        self.assertEqual(run.floor, {"policy0": 3417600, "policy6": 4032000,
                                      "policy12": 4032000})
+        self.assertEqual(run.cap, run.floor)
         run.phase = "bursts"
         self.feed(run, BOOT_A, 2)
         run.reboot()
@@ -382,14 +408,41 @@ class ResetDetection(Folder):
 
     def test_unknown_khz_stops_the_start(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
-        run.freq = 100000
+        run.floor_spec = 100000
         with self.assertRaises(lt.Failure):
             run.fix_freq("start")
-        self.assertIn("no available frequency", lt.read_events(self.dir)[0]["error"])
+        self.assertIn("--floor 100000: no available frequency",
+                      lt.read_events(self.dir)[0]["error"])
+
+    def test_floor_above_cap_stops_the_start(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.floor_spec, run.cap_spec = "max", 2208000
+        with self.assertRaises(lt.Failure):
+            run.fix_freq("start")
+        self.assertIn("floor above cap", lt.read_events(self.dir)[0]["error"])
+        self.assertEqual(run.freq_writes, [])
+
+    def test_floor_or_cap_alone_keeps_the_other_limit(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.cap_spec = 2208000
+        run.fix_freq("start")
+        self.assertEqual(run.freq_writes[-1], "policy0=355200:2208000,policy6=355200:2188800,"
+                                              "policy12=355200:2188800")
+        self.assertEqual(run.floor, {})
+        run.cap_spec, run.floor_spec = None, 1000000
+        run.fix_freq("step")
+        self.assertEqual(run.freq_writes[-1], "policy0=902400:3417600,policy6=883200:4032000,"
+                                              "policy12=883200:4032000")
+        self.assertEqual(run.cap, {})
+        run.restore_freq()
+        self.assertEqual(run.cpufreq, cpufreq())
+        set_events = [e for e in lt.read_events(self.dir) if e["kind"] == "freq-set"]
+        self.assertEqual([(e["why"], e["floor"], e["cap"]) for e in set_events],
+                         [("start", "", 2208000), ("step", 1000000, "")])
 
     def test_left_and_back(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
-        run.freq = "max"
+        run.floor_spec = run.cap_spec = "max"
         run.fix_freq("start")
         run.phase = "cpu"
         for mhz, mhz6 in ((3417.6, 4032.0), (2208.0, 4032.0), (1056.0, 3033.6),
@@ -407,6 +460,94 @@ class ResetDetection(Folder):
         self.feed(run, BOOT_A, 1)
         self.assertEqual(run.watch(time.monotonic() + 0.1, tick=0.05), "done")
         self.assertFalse((self.dir / "events.log").exists())
+
+
+class Commands(Folder):
+    """run and sweep against a FakeRun: the steps, their floors and the limits written."""
+
+    def setUp(self):
+        super().setUp()
+        settings = self.dir / "settings.json"
+        settings.write_text('{"user": "tester"}')
+        self.phases, test = [], self
+
+        class CommandRun(FakeRun):
+            def __init__(self, folder, user):
+                super().__init__(folder, [BOOT_A])
+                test.run = self
+
+            def laptop(self, command, timeout=60, check=True):
+                return "7.4.0-test" if command == "uname -r" else "3417600 4032000 4032000"
+
+            def watch(self, until, tick=1.0):
+                return "done"
+
+        def run_phase(run, name, seconds, label=None):
+            self.phases.append((name, seconds, label, run.floor_spec, run.cap_spec,
+                                dict(run.floor), dict(run.cap)))
+            return "done"
+        for name, value in (("SETTINGS", settings), ("RUNS", self.dir / "runs"),
+                            ("Run", CommandRun), ("run_phase", run_phase),
+                            ("install_packages", lambda run: None)):
+            self.addCleanup(setattr, lt, name, getattr(lt, name))
+            setattr(lt, name, value)
+        self.addCleanup(setattr, lt.os, "geteuid", lt.os.geteuid)
+        lt.os.geteuid = lambda: 0
+        self.addCleanup(setattr, lt.subprocess, "run", lt.subprocess.run)
+        lt.subprocess.run = lambda *a, **k: type("Done", (), {"stdout": "yes\n"})()
+        self.addCleanup(setattr, sys, "stdout", sys.stdout)
+        sys.stdout = open(self.dir / "stdout", "w")
+        self.addCleanup(sys.stdout.close)
+
+    def test_sweep_steps_through_the_floors(self):
+        self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "10", "--floor",
+                                  "355200,1000000,max", "--cap", "4032000"]), 0)
+        self.assertEqual([p[:5] for p in self.phases], [
+            ("bursts", 600, "bursts floor 355200", 355200, 4032000),
+            ("bursts", 600, "bursts floor 1000000", 1000000, 4032000),
+            ("bursts", 600, "bursts floor max", "max", 4032000)])
+        self.assertEqual(self.phases[1][5], {"policy0": 902400, "policy6": 883200,
+                                             "policy12": 883200})
+        self.assertEqual(self.phases[2][5], {"policy0": 3417600, "policy6": 4032000,
+                                             "policy12": 4032000})
+        self.assertEqual(self.phases[2][6], self.phases[2][5])
+        self.assertEqual(self.run.freq_writes[-1], "policy0=355200:3417600,"
+                                                   "policy6=355200:4032000,"
+                                                   "policy12=355200:4032000")
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["phases"], ["bursts floor 355200", "bursts floor 1000000",
+                                               "bursts floor max"])
+        self.assertEqual(events[0]["floors"], [355200, 1000000, "max"])
+        self.assertEqual([e["why"] for e in events if e["kind"] == "freq-set"],
+                         ["start", "step", "step"])
+
+    def test_freq_is_floor_and_cap(self):
+        self.assertEqual(lt.main(["run", "--phase", "cpu", "--minutes", "1", "--freq",
+                                  "2208000"]), 0)
+        self.assertEqual(self.phases[0][:5], ("cpu", 60, "cpu", 2208000, 2208000))
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--cap", "2200000"]), 0)
+        self.assertEqual(self.phases[1][3:5], (None, 2200000))
+        self.assertEqual(self.phases[1][6]["policy0"], 1056000)
+
+    def test_sweep_stops_at_a_floor_above_the_cap(self):
+        self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1", "--floor",
+                                  "1000000,max", "--cap", "3500000"]), 1)
+        self.assertEqual([p[2] for p in self.phases], ["bursts floor 1000000"])
+        self.assertEqual(self.run.cpufreq, cpufreq())
+        self.assertIn("  floor max: not run\n", lt.summary(self.run.dir))
+
+    def test_bad_combinations(self):
+        sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            self.assertEqual(lt.main(["run", "--freq", "max", "--cap", "2200000"]), 1)
+            self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--phase", "cpu",
+                                      "--minutes", "1", "--floor", "max"]), 1)
+            self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1",
+                                      "--floor", "max,max"]), 1)
+        finally:
+            sys.stderr.close()
+            sys.stderr = old
+        self.assertEqual(self.phases, [])
 
 
 class Summary(Folder):
@@ -523,9 +664,9 @@ class Summary(Folder):
 
     def test_fixed_frequency(self):
         run = FakeRun(self.dir, [BOOT_A])
-        run.freq = 3300000
+        run.floor_spec = run.cap_spec = 3300000
         run.event("start", phases=["cpu", "bursts"], minutes=30, kernel="7.4.0-rc5-test",
-                  boot_id=BOOT_A, freq=3300000)
+                  boot_id=BOOT_A, floor=3300000, cap=3300000)
         run.fix_freq("start")
         run.phase = "cpu"
         for mhz in [3225.6] * 3 + [902.4, 355.2, 3225.6] + [2208.0, 3225.6] * 11:
@@ -544,22 +685,89 @@ class Summary(Folder):
         run.close()
         text = lt.summary(self.dir)
         self.assertIn("kernel 7.4.0-rc5-test, phases cpu, bursts", text)
-        self.assertIn("fixed CPU clocks (--freq 3300000): policy0 3225.6 MHz, policy6 3225.6 MHz, "
-                      "policy12 3225.6 MHz\n", text)
+        self.assertIn("CPU clock limits (--floor 3300000 --cap 3300000): policy0 fixed 3225.6 "
+                      "MHz, policy6 fixed 3225.6 MHz, policy12 fixed 3225.6 MHz\n", text)
         self.assertIn("  limits before the run (min-max): policy0 355.2-3417.6 MHz", text)
         self.assertIn("  limits restored at the end\n", text)
         cpu = text.split("cpu: CPU sustained")[1].split("bursts: CPU bursts")[0]
-        self.assertIn("  left the fixed clock: policy0 12 times, lowest 355 MHz\n", cpu)
+        self.assertIn("  left the limits: policy0 12 times, lowest 355 MHz\n", cpu)
         listed = [line for line in cpu.splitlines() if line.startswith("    20")]
         self.assertEqual(len(listed), 10)
-        self.assertRegex(listed[0], r"policy0 at 902 MHz \(fixed 3226\), back after \d+ s, "
+        self.assertRegex(listed[0], r"policy0 at 902 MHz \(fixed 3225.6 MHz\), back after \d+ s, "
                                     r"lowest 355 MHz$")
         self.assertIn("    and 2 more in events.log", cpu)
         self.assertTrue(cpu.rstrip().endswith("no reset"))
         bursts = text.split("bursts: CPU bursts")[1]
-        self.assertNotIn("left the fixed clock", bursts)
+        self.assertNotIn("left the limits", bursts)
         self.assertIn("  kernel after the reset: 7.4.0-rc5-test\n", bursts)
-        self.assertIn("  fixed clocks written again: ok\n", bursts)
+        self.assertIn("  clock limits written again: ok\n", bursts)
+
+    def test_runs_from_before_floor_and_cap(self):
+        fixed = {"policy0": 3417600, "policy6": 4032000}
+        before = {"policy0": [355200, 3417600], "policy6": [355200, 4032000]}
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["cpu"], minutes=30, kernel="k", boot_id=BOOT_A, freq="max")
+        run.event("freq-set", phase="start", why="start", freq="max", fixed_khz=fixed,
+                  before_khz=before, now_khz=before, ok=True)
+        run.phase = "cpu"
+        run.take_sample(sample(mhz=2630.4))
+        run.event("freq-left", phase="cpu", policy="policy0", n=1, at=run.last_time, mhz=2630.4,
+                  fixed_mhz=3417.6)
+        run.event("freq-restored", restored_khz=before, now_khz=before, ok=True)
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU clock limits (--freq max): policy0 fixed 3417.6 MHz, policy6 fixed "
+                      "4032.0 MHz\n", text)
+        self.assertIn("policy0 at 2630 MHz (fixed 3418 MHz), not back in this phase", text)
+
+    def test_sweep(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        floors = [355200, 1000000, 2208000, "max"]
+        labels = [f"bursts floor {f}" for f in floors]
+        run.event("start", phases=labels, minutes=10, kernel="7.4.0-test", boot_id=BOOT_A,
+                  floor=355200, cap=2208000, sweep="bursts", floors=floors)
+        run.floor_spec, run.cap_spec = 355200, 2208000
+        run.fix_freq("start")
+        run.kernel.write(f"2026-11-30T19:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        for n, (label, floor) in enumerate(zip(labels[:3], floors)):
+            if n:
+                run.floor_spec = floor
+                run.fix_freq("step")
+            run.phase = label
+            started = f"2026-11-30T19:{n}0:00Z"
+            with open(self.dir / "events.log", "a") as events:
+                events.write(f'{started} phase-start {{"phase": "{label}", "seconds": 600}}\n')
+            run.take_sample(sample(mhz=2208.0, mhz6=2188.8, mhz12=2188.8))
+            if n == 0:
+                run.event("reset", phase=label, last_sample="2026-11-30T19:00:13Z",
+                          boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+                run.event("reset", phase=label + " idle", last_sample="2026-11-30T19:11:00Z",
+                          boot_before=BOOT_B, boot_after=BOOT_A, ssh_back_after_s=30)
+            if n == 1:
+                run.event("streams-stopped", phase=label + " idle",
+                          last_sample="2026-11-30T19:10:42Z", boot_id=BOOT_A)
+                run.event("reset", phase=label + " idle", last_sample="2026-11-30T19:10:42Z",
+                          boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+        run.restore_freq()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU clock limits (--floor 355200,1000000,2208000,max --cap 2208000): "
+                      "per step below\n", text)
+        self.assertIn("bursts floor 1000000: CPU bursts, floor 1000000\n  limits: policy0 "
+                      "floor 902.4 MHz, cap 2208.0 MHz, policy6 floor 883.2 MHz, cap 2188.8 MHz",
+                      text)
+        self.assertIn("bursts floor 2208000: CPU bursts, floor 2208000\n  limits: policy0 "
+                      "fixed 2208.0 MHz", text)
+        self.assertIn("bursts floor max: CPU bursts, floor max\n  not run\n", text)
+        sweep = text.split("sweep of bursts, cap 2208000:\n")[1]
+        self.assertEqual(sweep.splitlines()[:6], [
+            "  floor 355200: 2 resets, first 13 s after the step started",
+            "  floor 1000000: 1 reset, first 42 s after the step started in the idle",
+            "  floor 2208000: no reset",
+            "  floor max: not run",
+            "lowest floor with no reset: 2208000",
+            ""])
 
     def test_no_reset(self):
         run = lt.Run(self.dir, "tester")
