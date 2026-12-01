@@ -8,9 +8,14 @@ firmware installer is replaced by a stand-in too. urllib's urlopen is replaced b
 fails any request to a host other than the local test server.
 
 Needs dpkg-deb. Run: python3 -I setup/test_a14_setup.py -v
+
+With A14_TOPOLOGY_ARCHIVE set to the pinned audioreach-topology source archive (and m4 and
+alsatplg installed), one more test builds the real topology from setup/topology/ with it.
 """
 
 import hashlib
+import re
+import shutil
 import http.server
 import importlib.util
 import io
@@ -196,7 +201,10 @@ top=$(cd "$R/boot" && ls -d vmlinuz-* 2>/dev/null | sort -V -r | head -n 1)
 echo "update-grub" >> "$A14_FAKE_LOG"
 '''
 
-FAKE_M4 = '#!/bin/sh\n# m4 -I DIR FILE\necho "# built from"; cat "$3"\n'
+# m4 -I DIR FILE: fails unless DIR holds the audioreach includes.
+FAKE_M4 = ('#!/bin/sh\n# m4 -I DIR FILE\n'
+           '[ -f "$2/audioreach/audioreach.m4" ] || { echo "no includes in $2"; exit 1; }\n'
+           'echo "# built from"; cat "$3"\n')
 FAKE_ALSATPLG = ('#!/bin/sh\n# alsatplg -c CONF -o OUT\n'
                  '{ printf "TPLG"; cat "$2"; } > "$4"\n')
 
@@ -270,16 +278,15 @@ def make_deb(folder, release, version, dtb):
     return deb
 
 
-def make_topology_archive(folder):
-    """A made-up audioreach-topology source archive holding the A14 .m4 file."""
+def make_topology_archive(folder, member=setup.TOPOLOGY_INCLUDE, name="topology.tar.gz"):
+    """A made-up audioreach-topology source archive holding one include file."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        data = b"made-up A14 topology source\n"
-        info = tarfile.TarInfo(f"audioreach-topology-{setup.TOPOLOGY_COMMIT}/"
-                               f"{setup.TOPOLOGY_SOURCE}")
+        data = b"made-up audioreach include\n"
+        info = tarfile.TarInfo(f"audioreach-topology-{setup.TOPOLOGY_COMMIT}/{member}")
         info.size = len(data)
         archive.addfile(info, io.BytesIO(data))
-    path = Path(folder) / "topology.tar.gz"
+    path = Path(folder) / name
     path.write_bytes(buffer.getvalue())
     return path
 
@@ -469,7 +476,9 @@ class InstallTests(Case):
         self.assertEqual(os.readlink(r / f"usr/share/alsa/ucm2/conf.d/glymur/"
                                          f"{setup.UCM_LONG_NAME}.conf"),
                          f"../../Qualcomm/glymur/{setup.UCM_CARD}")
-        self.assertTrue((r / setup.TOPOLOGY_TARGET.lstrip("/")).read_bytes().startswith(b"TPLG"))
+        # Built from setup/topology/ (the stand-ins for m4 and alsatplg copy it through).
+        self.assertEqual((r / setup.TOPOLOGY_TARGET.lstrip("/")).read_bytes(),
+                         b"TPLG# built from\n" + (setup.HERE / setup.TOPOLOGY_SOURCE).read_bytes())
         initrd = (r / f"boot/initrd.img-{RELEASE}").read_text()
         for name in DSP:
             self.assertIn(name, initrd)
@@ -621,6 +630,14 @@ class DownloadTests(Case):
         self.assertEqual(code, 1)
         self.assertIn("has published no kernel release yet; give --kernel FILE", out)
 
+    def test_topology_source_without_the_includes_is_refused(self):
+        other = make_topology_archive(self.tmp, "glymur/other.m4", "other.tar.gz")
+        with mock.patch.object(setup, "TOPOLOGY_SHA256", sha256(other.read_bytes())):
+            code, out = self.install("--topology-source", str(other))
+        self.assertEqual(code, 1)
+        self.assertIn(f"holds no {setup.TOPOLOGY_INCLUDE}", out)
+        self.assertFalse((self.root / setup.TOPOLOGY_TARGET.lstrip("/")).exists())
+
     def test_topology_source_with_another_hash_is_refused(self):
         other = write(self.tmp / "other.tar.gz", b"something else")
         before = snapshot(self.root)
@@ -628,6 +645,141 @@ class DownloadTests(Case):
         self.assertEqual(code, 1)
         self.assertIn("not the audioreach-topology", out)
         self.assertEqual(snapshot(self.root), before)
+
+
+@unittest.skipUnless(os.environ.get("A14_TOPOLOGY_ARCHIVE") and shutil.which("m4")
+                     and shutil.which("alsatplg"),
+                     "needs A14_TOPOLOGY_ARCHIVE (the pinned audioreach-topology archive), "
+                     "m4 and alsatplg")
+class RealTopologyTests(unittest.TestCase):
+    """The real build: setup/topology/ with the pinned upstream includes, m4 and alsatplg."""
+
+    def test_topology_builds_with_the_headset_graphs(self):
+        archive = Path(os.environ["A14_TOPOLOGY_ARCHIVE"])
+        self.assertEqual(sha256(archive.read_bytes()), setup.TOPOLOGY_SHA256)
+        cache = Path(tempfile.mkdtemp(prefix="a14-topology-test-"))
+        self.addCleanup(shutil.rmtree, cache)
+        ctx = mock.Mock()
+        ctx.args.topology_source = str(archive)
+        ctx.cache = cache
+        topology = setup.build_topology(ctx)
+        for name in (b"MultiMedia1 Playback", b"MultiMedia2 Capture", b"MultiMedia5 Playback",
+                     b"MultiMedia6 Capture", b"RX_CODEC_DMA_RX_0 Audio Mixer",
+                     b"MultiMedia6 Mixer", b"TX_CODEC_DMA_TX_3"):
+            self.assertIn(name, topology)
+
+
+# The controls of the A14 card, from `amixer controls` on the A14 running 7.4.0-rc4-a14-main-17
+# with the upstream A14 topology (before the headset graphs). ALSA cuts names at 43 characters.
+A14_CONTROLS = {
+    "Headphone Jack", "Mic Jack", "AUX_HPF Switch", "DEC0 MODE", "DEC0_BCS Switch", "DEC1 MODE",
+    "DEC2 MODE", "DEC3 MODE", "DEC4 MODE", "DEC5 MODE", "DEC6 MODE", "DEC7 MODE",
+    "FU 6 Channel Switch", "FU 6 Channel Volume", "GE 35 Detected Mode Switch",
+    "GE 35 Selected Mode", "IIR0 Band1", "IIR0 Band2", "IIR0 Band3", "IIR0 Band4", "IIR0 Band5",
+    "IIR0 INP0 MUX", "IIR0 INP0 Volume", "IIR0 INP1 MUX", "IIR0 INP1 Volume", "IIR0 INP2 MUX",
+    "IIR0 INP2 Volume", "IIR0 INP3 MUX", "IIR0 INP3 Volume", "IIR1 Band1", "IIR1 Band1 Switch",
+    "IIR1 Band2", "IIR1 Band2 Switch", "IIR1 Band3", "IIR1 Band3 Switch", "IIR1 Band4",
+    "IIR1 Band4 Switch", "IIR1 Band5", "IIR1 Band5 Switch", "IIR1 INP0 MUX", "IIR1 INP0 Volume",
+    "IIR1 INP1 MUX", "IIR1 INP1 Volume", "IIR1 INP2 MUX", "IIR1 INP2 Volume", "IIR1 INP3 MUX",
+    "IIR1 INP3 Volume", "IIR2 Band1 Switch", "IIR2 Band2 Switch", "IIR2 Band3 Switch",
+    "IIR2 Band4 Switch", "IIR2 Band5 Switch", "IT 33 Switch",
+    "MultiMedia2 Mixer VA_CODEC_DMA_TX_0", "OT 43 Switch", "OT 45 Switch", "RX INT0 DEM MUX",
+    "RX INT0 MIX2 INP", "RX INT0_1 INTERP", "RX INT0_1 MIX1 INP0", "RX INT0_1 MIX1 INP1",
+    "RX INT0_1 MIX1 INP2", "RX INT0_2 INTERP", "RX INT0_2 MUX", "RX INT1 DEM MUX",
+    "RX INT1 MIX2 INP", "RX INT1_1 INTERP", "RX INT1_1 MIX1 INP0", "RX INT1_1 MIX1 INP1",
+    "RX INT1_1 MIX1 INP2", "RX INT1_2 INTERP", "RX INT1_2 MUX", "RX INT2 MIX2 INP",
+    "RX INT2_1 INTERP", "RX INT2_1 MIX1 INP0", "RX INT2_1 MIX1 INP1", "RX INT2_1 MIX1 INP2",
+    "RX INT2_2 INTERP", "RX INT2_2 MUX", "RX MIX TX0 MUX", "RX MIX TX1 MUX", "RX MIX TX2 MUX",
+    "RX_COMP1 Switch", "RX_COMP2 Switch", "RX_EAR Mode Switch", "RX_HPH HD2 Mode Switch",
+    "RX_HPH PWR Mode", "RX_MACRO RX0 MUX", "RX_MACRO RX1 MUX", "RX_MACRO RX2 MUX",
+    "RX_MACRO RX3 MUX", "RX_MACRO RX4 MUX", "RX_MACRO RX5 MUX", "RX_RX0 Digital Volume",
+    "RX_RX0 Mix Digital Volume", "RX_RX1 Digital Volume", "RX_RX1 Mix Digital Volume",
+    "RX_RX2 Digital Volume", "RX_RX2 Mix Digital Volume", "RX_Softclip Switch", "SU 35",
+    "Speaker Protection Calibration State", "Speaker Protection T0", "Speakers Volume",
+    "SpkrLeft BOOST Switch", "SpkrLeft COMP Switch", "SpkrLeft CPS Switch", "SpkrLeft DAC Switch",
+    "SpkrLeft PA Volume", "SpkrLeft PBR Switch", "SpkrLeft VISENSE Switch", "SpkrLeft WSA MODE",
+    "SpkrRight BOOST Switch", "SpkrRight COMP Switch", "SpkrRight CPS Switch",
+    "SpkrRight DAC Switch", "SpkrRight PA Volume", "SpkrRight PBR Switch",
+    "SpkrRight VISENSE Switch", "SpkrRight WSA MODE", "TX DEC0 MUX", "TX DEC1 MUX", "TX DEC2 MUX",
+    "TX DEC3 MUX", "TX DEC4 MUX", "TX DEC5 MUX", "TX DEC6 MUX", "TX DEC7 MUX", "TX DMIC MUX0",
+    "TX DMIC MUX1", "TX DMIC MUX2", "TX DMIC MUX3", "TX DMIC MUX4", "TX DMIC MUX5", "TX DMIC MUX6",
+    "TX DMIC MUX7", "TX SMIC MUX0", "TX SMIC MUX1", "TX SMIC MUX2", "TX SMIC MUX3", "TX SMIC MUX4",
+    "TX SMIC MUX5", "TX SMIC MUX6", "TX SMIC MUX7", "TX_AIF1_CAP Mixer DEC0",
+    "TX_AIF1_CAP Mixer DEC1", "TX_AIF1_CAP Mixer DEC2", "TX_AIF1_CAP Mixer DEC3",
+    "TX_AIF1_CAP Mixer DEC4", "TX_AIF1_CAP Mixer DEC5", "TX_AIF1_CAP Mixer DEC6",
+    "TX_AIF1_CAP Mixer DEC7", "TX_AIF2_CAP Mixer DEC0", "TX_AIF2_CAP Mixer DEC1",
+    "TX_AIF2_CAP Mixer DEC2", "TX_AIF2_CAP Mixer DEC3", "TX_AIF2_CAP Mixer DEC4",
+    "TX_AIF2_CAP Mixer DEC5", "TX_AIF2_CAP Mixer DEC6", "TX_AIF2_CAP Mixer DEC7",
+    "TX_AIF3_CAP Mixer DEC0", "TX_AIF3_CAP Mixer DEC1", "TX_AIF3_CAP Mixer DEC2",
+    "TX_AIF3_CAP Mixer DEC3", "TX_AIF3_CAP Mixer DEC4", "TX_AIF3_CAP Mixer DEC5",
+    "TX_AIF3_CAP Mixer DEC6", "TX_AIF3_CAP Mixer DEC7", "TX_DEC0 Volume", "TX_DEC1 Volume",
+    "TX_DEC2 Volume", "TX_DEC3 Volume", "TX_DEC4 Volume", "TX_DEC5 Volume", "TX_DEC6 Volume",
+    "TX_DEC7 Volume", "VA DEC0 MUX", "VA DEC1 MUX", "VA DEC2 MUX", "VA DEC3 MUX", "VA DMIC MUX0",
+    "VA DMIC MUX1", "VA DMIC MUX2", "VA DMIC MUX3", "VA_AIF1_CAP Mixer DEC0",
+    "VA_AIF1_CAP Mixer DEC1", "VA_AIF1_CAP Mixer DEC2", "VA_AIF1_CAP Mixer DEC3",
+    "VA_AIF2_CAP Mixer DEC0", "VA_AIF2_CAP Mixer DEC1", "VA_AIF2_CAP Mixer DEC2",
+    "VA_AIF2_CAP Mixer DEC3", "VA_AIF3_CAP Mixer DEC0", "VA_AIF3_CAP Mixer DEC1",
+    "VA_AIF3_CAP Mixer DEC2", "VA_AIF3_CAP Mixer DEC3", "VA_DEC0 MODE", "VA_DEC0 Volume",
+    "VA_DEC1 MODE", "VA_DEC1 Volume", "VA_DEC2 MODE", "VA_DEC2 Volume", "VA_DEC3 MODE",
+    "VA_DEC3 Volume", "WSA EAR SPKR PA Gain", "WSA WSA RX0 MUX", "WSA WSA RX1 MUX",
+    "WSA WSA RX_MIX EC0_MUX", "WSA WSA RX_MIX EC1_MUX", "WSA WSA RX_MIX0 MUX",
+    "WSA WSA RX_MIX1 MUX", "WSA WSA_AIF_VI Mixer WSA_SPKR_VI_1",
+    "WSA WSA_AIF_VI Mixer WSA_SPKR_VI_2", "WSA WSA_COMP1 Switch", "WSA WSA_COMP2 Switch",
+    "WSA WSA_RX0 Digital Mute", "WSA WSA_RX0 Digital Volume", "WSA WSA_RX0 EC_HQ Switch",
+    "WSA WSA_RX0 INP0", "WSA WSA_RX0 INP1", "WSA WSA_RX0 INP2", "WSA WSA_RX0 INT0 SIDETONE MIX",
+    "WSA WSA_RX0 MIX INP", "WSA WSA_RX0_MIX Digital Mute", "WSA WSA_RX0_MIX Digital Volume",
+    "WSA WSA_RX1 Digital Mute", "WSA WSA_RX1 Digital Volume", "WSA WSA_RX1 EC_HQ Switch",
+    "WSA WSA_RX1 INP0", "WSA WSA_RX1 INP1", "WSA WSA_RX1 INP2", "WSA WSA_RX1 MIX INP",
+    "WSA WSA_RX1_MIX Digital Mute", "WSA WSA_RX1_MIX Digital Volume", "WSA WSA_Softclip0 Enable",
+    "WSA WSA_Softclip1 Enable", "WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1",
+    "stream0.vol_ctrl0 MultiMedia1 Playback Volu"
+}
+
+
+def ucm_cset_controls():
+    """{UCM file name: [control name of every cset]} for the files in setup/ucm/."""
+    return {path.name: re.findall(r"cset \"name='([^']+)'", path.read_text())
+            for path in sorted((setup.HERE / "ucm").glob("*.conf"))}
+
+
+def topology_route_controls():
+    """The mixer controls the routes of setup/topology/ add: mixer name plus input name."""
+    text = (setup.HERE / setup.TOPOLOGY_SOURCE).read_text()
+    names = set()
+    for call in re.findall(r"^STREAM_DEVICE_(?:PLAYBACK|CAPTURE)_ROUTE\((.*)\)$", text, re.M):
+        mixer, *routes = re.findall(r"``([^']*)''", call)
+        names.update(f"{mixer} {route.split(',')[0].strip()}" for route in routes)
+    return names
+
+
+class UcmControlTests(unittest.TestCase):
+    def test_every_cset_names_a_control_of_the_a14_card(self):
+        known = A14_CONTROLS | topology_route_controls()
+        for name, controls in ucm_cset_controls().items():
+            with self.subTest(file=name):
+                self.assertTrue(controls)
+                self.assertEqual([c for c in controls if c not in known], [])
+
+    def test_route_controls_are_the_speaker_and_dmic_mixers_and_the_headset_mixers(self):
+        routes = topology_route_controls()
+        self.assertEqual(routes, {"WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1",
+                                  "MultiMedia2 Mixer VA_CODEC_DMA_TX_0",
+                                  "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia5",
+                                  "MultiMedia6 Mixer TX_CODEC_DMA_TX_3"})
+        # The two the upstream topology has are on the card under these names.
+        self.assertEqual(len(routes & A14_CONTROLS), 2)
+
+    def test_headset_devices_use_the_new_pcms_and_jacks(self):
+        text = (setup.HERE / "ucm" / "A14-UX3407NA-HiFi.conf").read_text()
+        for device, pcm, jack in (("Headphones", 'PlaybackPCM "hw:${CardId},4"',
+                                   'JackControl "Headphone Jack"'),
+                                  ("Headset", 'CapturePCM "hw:${CardId},5"',
+                                   'JackControl "Mic Jack"')):
+            with self.subTest(device=device):
+                section = text.split(f'SectionDevice."{device}" {{', 1)[1].split("\n}", 1)[0]
+                self.assertIn(pcm, section)
+                self.assertIn(jack, section)
+                self.assertIn("Priority 200", section)
 
 
 if __name__ == "__main__":
