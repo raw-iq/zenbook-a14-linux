@@ -12,3 +12,4 @@
 0012-soundwire-bus-Read-the-SDCA-cascade-of-devices-witho.patch
 0013-ASoC-codecs-wcd9378-sdca-Report-SDCA-interrupts-thro.patch
 0014-arm64-dts-qcom-glymur-Add-the-TX-SoundWire-wakeup-in.patch
+0015-ASoC-codecs-wcd9378-sdca-Give-the-static-controls-th.patch
