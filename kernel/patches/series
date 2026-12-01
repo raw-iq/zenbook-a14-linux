@@ -13,3 +13,4 @@
 0013-ASoC-codecs-wcd9378-sdca-Report-SDCA-interrupts-thro.patch
 0014-arm64-dts-qcom-glymur-Add-the-TX-SoundWire-wakeup-in.patch
 0015-ASoC-codecs-wcd9378-sdca-Give-the-static-controls-th.patch
+0016-phy-qualcomm-qmp-combo-Keep-the-PHY-powered-on-an-or.patch
