@@ -8,10 +8,14 @@ second connection streams the kernel log, and the Pi writes both as they arrive.
 when both streams stop and the laptop answers SSH again with a new boot ID.
 
 Commands:
-  run [--phase P]... [--minutes N] [--freq F] [--note TEXT]
+  run [--phase P]... [--minutes N] [--freq F | --floor F --cap F] [--note TEXT]
                                                    run the phases (all by default) and write
-                                                   /srv/bench/load/<UTC time>/; --freq max or
-                                                   --freq KHZ holds the CPU clocks fixed
+                                                   /srv/bench/load/<UTC time>/; F is max or
+                                                   kHz: --floor sets scaling_min_freq, --cap
+                                                   scaling_max_freq, --freq both
+  sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
+                                                   run one phase once per floor, in one run
+                                                   directory
   report DIR                                       print the summary of a run directory again
   pmic                                             print the PMIC's power-on and reset record
 
@@ -48,9 +52,9 @@ PACKAGES = ("stress-ng", "vkmark")
 STRESS = ["stress-ng", "--cpu", "0", "--cpu-method", "matrixprod", "--quiet"]
 COLUMNS = ["time", "phase", "boot_id", "uptime_s", "load1"]
 CPUFREQ = Path("/sys/devices/system/cpu/cpufreq")
-FREQ_SLACK = 0.01   # a policy more than 1 % off its fixed frequency has left it
+FREQ_SLACK = 0.01   # a policy more than 1 % below its floor or above its cap has left them
 FREQ_SETTLE = 5     # seconds for written cpufreq limits to take effect
-FREQ_LIST = 10      # departures from the fixed frequency listed per phase in the summary
+FREQ_LIST = 10      # departures from the limits listed per phase in the summary
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -460,10 +464,10 @@ def pmic_reading(user):
     raise Failure(f"PMIC reading on the laptop failed: {result.stdout.strip()}")
 
 
-# Fixed frequency
+# Floor and cap
 
 def freq_spec(text):
-    """The --freq argument: "max" or a frequency in kHz."""
+    """A --freq, --floor or --cap argument: "max" or a frequency in kHz."""
     if text == "max":
         return text
     try:
@@ -475,8 +479,15 @@ def freq_spec(text):
     return khz
 
 
+def floor_list(text):
+    """The sweep's --floor argument: frequency specs separated by commas."""
+    return [freq_spec(item.strip()) for item in text.split(",")]
+
+
 def fixed_freq(spec, policy):
-    """The kHz --freq spec fixes a policy at, from its read-out {"max", "available", ...}."""
+    """The kHz a --freq, --floor or --cap spec sets for a policy, from its read-out
+    {"max", "available", ...}: cpuinfo_max_freq for max, else the highest available frequency
+    not above spec."""
     if spec == "max":
         return policy["max"]
     below = [khz for khz in policy["available"] if khz <= spec]
@@ -486,14 +497,27 @@ def fixed_freq(spec, policy):
     return max(below)
 
 
-def freq_departures(fixed, sample):
-    """{policy: MHz} of the policies in a sample more than 1 % off their fixed kHz."""
+def freq_departures(floor, cap, sample):
+    """{policy: MHz} of the policies in a sample more than 1 % below their floor or above their
+    cap (both {policy: kHz}, either empty)."""
     out = {}
-    for policy, khz in fixed.items():
-        mhz = (sample.get("freq") or {}).get(policy)
-        if mhz is not None and abs(mhz * 1000 - khz) > FREQ_SLACK * khz:
+    for policy, mhz in (sample.get("freq") or {}).items():
+        if mhz is None:
+            continue
+        khz = mhz * 1000
+        if (policy in floor and khz < floor[policy] * (1 - FREQ_SLACK)
+                or policy in cap and khz > cap[policy] * (1 + FREQ_SLACK)):
             out[policy] = mhz
     return out
+
+
+def limits_text(floor, cap, policy):
+    """"floor X MHz, cap Y MHz" for a policy, or "fixed X MHz" when they are the same."""
+    low, high = floor.get(policy), cap.get(policy)
+    if low is not None and low == high:
+        return f"fixed {low / 1000:.1f} MHz"
+    return ", ".join(f"{name} {khz / 1000:.1f} MHz" for name, khz in (("floor", low), ("cap", high))
+                     if khz is not None)
 
 
 # Samples, devices and events
@@ -581,8 +605,10 @@ class Run:
         self.last_sample = time.monotonic()
         self.streams = []
         self.writer = None
-        self.freq, self.fixed, self.freq_before = None, {}, {}
-        self.off = {}       # policy: [departure number, monotonic, lowest MHz] while off fixed
+        self.floor_spec = self.cap_spec = None      # --floor and --cap: max, kHz or None
+        self.policies, self.freq_before = {}, {}        # the cpufreq reading before the run
+        self.floor, self.cap = {}, {}                   # {policy: kHz} in force
+        self.off = {}       # policy: [departure number, monotonic, lowest MHz] while off limits
         self.departures = 0
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
@@ -646,31 +672,47 @@ class Run:
         return all(now.get(p) == list(v) for p, v in limits.items()), now
 
     def fix_freq(self, why):
-        """Hold every policy at its fixed frequency; the first call reads what it was."""
-        if self.freq is None:
+        """Write the floor and cap to every policy; the first call reads what they were.
+
+        A policy without a floor keeps its scaling_min_freq from before the run, one without a
+        cap its scaling_max_freq. A failure is an error at the start or a sweep step, and an
+        event after a reset."""
+        if self.floor_spec is None and self.cap_spec is None:
             return
         try:
-            if not self.fixed:
-                reading = self.freq_script("read")
-                self.freq_before = {p: [r["min_now"], r["max_now"]] for p, r in reading.items()}
-                try:
-                    self.fixed = {p: fixed_freq(self.freq, r) for p, r in reading.items()}
-                except ValueError as error:
-                    raise Failure(f"--freq {self.freq}: {error}")
-            ok, now = self.set_freq({p: (k, k) for p, k in self.fixed.items()})
+            if not self.policies:
+                self.policies = self.freq_script("read")
+                self.freq_before = {p: [r["min_now"], r["max_now"]]
+                                    for p, r in self.policies.items()}
+            floor, cap = {}, {}
+            for option, spec, chosen in (("--floor", self.floor_spec, floor),
+                                         ("--cap", self.cap_spec, cap)):
+                if spec is not None:
+                    try:
+                        chosen.update({p: fixed_freq(spec, r) for p, r in self.policies.items()})
+                    except ValueError as error:
+                        raise Failure(f"{option} {spec}: {error}")
+            limits = {p: (floor.get(p, low), cap.get(p, high))
+                      for p, (low, high) in self.freq_before.items()}
+            bad = {p: v for p, v in limits.items() if v[0] > v[1]}
+            if bad:
+                raise Failure(f"floor above cap: {bad}")
+            ok, now = self.set_freq(limits)
         except Failure as error:
             self.event("freq-set", phase=self.phase, why=why, error=str(error))
-            if why == "start":
+            if why != "reset":
                 raise
             return
-        self.off = {}
-        self.event("freq-set", phase=self.phase, why=why, freq=self.freq, fixed_khz=self.fixed,
+        with self.lock:
+            self.floor, self.cap, self.off = floor, cap, {}
+        self.event("freq-set", phase=self.phase, why=why, floor=self.floor_spec or "",
+                   cap=self.cap_spec or "", floor_khz=floor, cap_khz=cap,
                    before_khz=self.freq_before, now_khz=now, ok=ok)
-        if not ok and why == "start":
-            raise Failure(f"cpufreq limits not taken: asked {self.fixed}, reads {now}")
+        if not ok and why != "reset":
+            raise Failure(f"cpufreq limits not taken: asked {limits}, reads {now}")
 
     def restore_freq(self):
-        if not self.fixed:
+        if not self.freq_before:
             return
         try:
             ok, now = self.set_freq(self.freq_before)
@@ -749,17 +791,20 @@ class Run:
             self.event(kind, **data)
 
     def freq_changes(self, sample, now):
-        """Events for policies that left or came back to their fixed frequency (under lock)."""
-        if not self.fixed:
+        """Events for policies that left or came back within their floor and cap (under
+        lock)."""
+        if not self.floor and not self.cap:
             return []
-        changes, off = [], freq_departures(self.fixed, sample)
+        changes, off = [], freq_departures(self.floor, self.cap, sample)
         for policy, mhz in off.items():
             if policy not in self.off:
                 self.departures += 1
                 self.off[policy] = [self.departures, time.monotonic(), mhz]
                 changes.append(("freq-left", {"phase": self.phase, "policy": policy,
                                               "n": self.departures, "at": now,
-                                              "mhz": mhz, "fixed_mhz": self.fixed[policy] / 1000}))
+                                              "mhz": mhz,
+                                              "limits": limits_text(self.floor, self.cap,
+                                                                    policy)}))
             else:
                 self.off[policy][2] = min(self.off[policy][2], mhz)
         for policy in [p for p in self.off if p not in off]:
@@ -834,9 +879,12 @@ def install_packages(run):
             bench("net", "share", "off")
 
 
-def run_phase(run, name, seconds):
+def run_phase(run, name, seconds, label=None):
+    """Run phase name for seconds and its idle; events and samples are under label (the phase
+    name by default)."""
+    kind, name = name, label or name
     device = "-"
-    if name in ("gpu", "cpu+gpu"):
+    if kind in ("gpu", "cpu+gpu"):
         found = gpu_device(run.laptop("sudo vkmark -L", check=False))
         if found is None:
             run.event("phase-skipped", phase=name, reason="no Vulkan GPU device (vkmark -L)")
@@ -845,7 +893,7 @@ def run_phase(run, name, seconds):
         device = found[1]
     run.phase = name
     run.event("phase-start", phase=name, seconds=seconds)
-    load = run.remote(f"sudo python3 -I - _load {name} {seconds} {device}")
+    load = run.remote(f"sudo python3 -I - _load {kind} {seconds} {device}")
 
     def relay():
         for line in load.stdout:
@@ -865,20 +913,41 @@ def run_phase(run, name, seconds):
 
 
 def cmd_run(args):
-    if os.geteuid() != 0:
-        raise Failure("run needs root (the Pi's key and bench net share); run it with sudo")
-    user = json.loads(SETTINGS.read_text())["user"]
+    floor, cap = args.floor, args.cap
+    if args.freq is not None:
+        if floor is not None or cap is not None:
+            raise Failure("--freq is --floor and --cap at once; give one or the other")
+        floor = cap = args.freq
     phases = args.phase or list(PHASES)
+    return load_run(args, [(name, name, floor) for name in phases], cap, {})
+
+
+def cmd_sweep(args):
+    if len(args.phase) != 1:
+        raise Failure("sweep runs one phase: give --phase once")
+    phase = args.phase[0]
+    steps = [(phase, f"{phase} floor {floor}", floor) for floor in args.floor]
+    if len({label for _, label, _ in steps}) != len(steps):
+        raise Failure("sweep floors repeat")
+    return load_run(args, steps, args.cap, {"sweep": phase, "floors": args.floor})
+
+
+def load_run(args, steps, cap, extra):
+    """Run steps of (phase, label, floor spec) in one run directory with cap."""
+    if os.geteuid() != 0:
+        raise Failure(f"{args.command} needs root (the Pi's key and bench net share); run it "
+                      "with sudo")
+    user = json.loads(SETTINGS.read_text())["user"]
     folder = RUNS / datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
     run = Run(folder, user)
-    run.freq = args.freq
+    run.floor_spec, run.cap_spec = steps[0][2], cap
     boot = run.boot_id()
     if boot is None:
         raise Failure(f"the laptop does not answer SSH at {LAPTOP}")
     clock = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
                            stdout=subprocess.PIPE, text=True).stdout.strip()
-    run.event("start", phases=phases, minutes=args.minutes, note=args.note or "",
-              freq=args.freq or "",
+    run.event("start", phases=[label for _, label, _ in steps], minutes=args.minutes,
+              note=args.note or "", floor=steps[0][2] or "", cap=cap or "", **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
@@ -888,8 +957,11 @@ def cmd_run(args):
         run.fix_freq("start")
         run.start_streams(boot)
         run.watch(time.monotonic() + 10)
-        for name in phases:
-            if run_phase(run, name, int(args.minutes * 60)) == "lost":
+        for name, label, floor in steps:
+            if floor != run.floor_spec:
+                run.floor_spec = floor
+                run.fix_freq("step")
+            if run_phase(run, name, int(args.minutes * 60), label) == "lost":
                 run.event("stopped", reason="the laptop did not answer SSH again")
                 break
         run.event("end")
@@ -941,10 +1013,13 @@ def summary(folder):
              f"{start.get('minutes', '?')} min each, {len(rows)} samples"]
     if start.get("note"):
         lines.append(f"note: {start['note']}")
-    lines += fixed_lines(events, start)
+    lines += limit_lines(events, start)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
-        lines += ["", f"{name}: {PHASES.get(name, name)}"]
+        lines += ["", f"{name}: {phase_title(name)}"]
+        if start.get("sweep") and any(e["kind"] == "phase-start" and e["phase"] == name
+                                      for e in events):
+            lines.append(step_limits(events, name))
         skipped = [e for e in events if e["kind"] == "phase-skipped" and e["phase"] == name]
         if skipped:
             lines.append(f"  skipped: {skipped[0]['reason']}")
@@ -989,6 +1064,8 @@ def summary(folder):
         if not any(e["kind"] in ("reset", "no-answer") and e.get("phase") in (name, name + " idle")
                    for e in events):
             lines.append("  no reset")
+    if start.get("sweep"):
+        lines += sweep_lines(events, start)
     resets = sum(e["kind"] == "reset" for e in events)
     lost = sum(e["kind"] == "no-answer" for e in events)
     totals = [f"{resets} reset{'s' if resets != 1 else ''}"] if resets else []
@@ -997,17 +1074,40 @@ def summary(folder):
     return "\n".join(lines) + "\n"
 
 
-def fixed_lines(events, start):
-    """The fixed frequency of each policy, from the first freq-set event, and its restore."""
-    if not start.get("freq"):
+def phase_title(name):
+    """A phase's title; a sweep step ("bursts floor 1000000") gets its phase's title first."""
+    kind, _, rest = name.partition(" ")
+    return PHASES.get(name, f"{PHASES[kind]}, {rest}" if kind in PHASES and rest else name)
+
+
+def set_limits(event):
+    """(floor, cap) {policy: kHz} of a freq-set event (fixed_khz in runs before --floor)."""
+    fixed = event.get("fixed_khz")
+    return event.get("floor_khz", fixed) or {}, event.get("cap_khz", fixed) or {}
+
+
+def policy_limits(event):
+    floor, cap = set_limits(event)
+    return ", ".join(f"{p} {limits_text(floor, cap, p)}" for p in event["before_khz"]
+                     if p in floor or p in cap) + (
+        "" if event["ok"] else f"; NOT TAKEN, reads {event['now_khz']}")
+
+
+def limit_lines(events, start):
+    """The CPU clock limits of the run, from the first freq-set event, and their restore."""
+    options = " ".join(f"--{option} {start[option]}" for option in ("freq", "floor", "cap")
+                       if start.get(option))
+    if start.get("sweep"):
+        options = " ".join(filter(None, ["--floor " + ",".join(map(str, start["floors"])),
+                                         start.get("cap") and f"--cap {start['cap']}"]))
+    if not options:
         return []
     first = next((e for e in events if e["kind"] == "freq-set"), None)
     if first is None or "error" in first:
-        return [f"fixed CPU clocks (--freq {start['freq']}): not set: "
+        return [f"CPU clock limits ({options}): not set: "
                 f"{(first or {}).get('error', 'no freq-set event')}"]
-    out = [f"fixed CPU clocks (--freq {start['freq']}): " + ", ".join(
-        f"{p} {k / 1000:.1f} MHz" for p, k in first["fixed_khz"].items())
-        + ("" if first["ok"] else f"; NOT TAKEN, reads {first['now_khz']}")]
+    out = [f"CPU clock limits ({options}): " + (
+        "per step below" if start.get("sweep") else policy_limits(first))]
     out.append("  limits before the run (min-max): " + ", ".join(
         f"{p} {low / 1000:.1f}-{high / 1000:.1f} MHz" for p, (low, high)
         in first["before_khz"].items()))
@@ -1021,8 +1121,62 @@ def fixed_lines(events, start):
     return out
 
 
+def step_limits(events, name):
+    """The limits a sweep step ran with: the last freq-set before its phase-start."""
+    current = None
+    for event in events:
+        if event["kind"] == "phase-start" and event["phase"] == name:
+            break
+        if event["kind"] == "freq-set" and event.get("why") != "reset":
+            current = event
+    if current is None or "error" in current:
+        return f"  limits: not set: {(current or {}).get('error', 'no freq-set event')}"
+    return "  limits: " + policy_limits(current)
+
+
+def seconds_between(earlier, later):
+    def when(text):
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+    return round((when(later) - when(earlier)).total_seconds())
+
+
+def sweep_lines(events, start):
+    """One line per sweep step: its floor, cap, resets and the seconds to the first, then the
+    lowest floor with no reset."""
+    lines = ["", f"sweep of {start['sweep']}, cap {start.get('cap') or 'none'}:"]
+    clean = []
+    for name, floor in zip(start["phases"], start["floors"]):
+        began = next((e for e in events if e["kind"] == "phase-start" and e["phase"] == name),
+                     None)
+        if began is None:
+            lines.append(f"  floor {floor}: not run")
+            continue
+        stops = [e for e in events if e["kind"] in ("reset", "no-answer")
+                 and e.get("phase") in (name, name + " idle")]
+        if not stops:
+            clean.append(floor)
+            lines.append(f"  floor {floor}: no reset")
+            continue
+        first = stops[0]
+        last = first.get("last_sample") or next(
+            (e["last_sample"] for e in reversed(events[:events.index(first)])
+             if e["kind"] == "streams-stopped"), None)
+        where = " in the idle" if first["phase"].endswith(" idle") else ""
+        count = sum(e["kind"] == "reset" for e in stops)
+        lost = " and no SSH answer" if any(e["kind"] == "no-answer" for e in stops) else ""
+        lines.append(f"  floor {floor}: {count} reset{'s' if count != 1 else ''}{lost}, first "
+                     f"{seconds_between(began['time'], last) if last else '?'} s after the "
+                     f"step started{where}")
+    if clean:
+        lowest = min(clean, key=lambda f: float("inf") if f == "max" else f)
+        lines.append(f"lowest floor with no reset: {lowest}")
+    else:
+        lines.append("every floor reset")
+    return lines
+
+
 def departure_lines(events):
-    """A phase's departures from the fixed frequency: per policy, then the first few."""
+    """A phase's departures from the floor and cap: per policy, then the first few."""
     left = [e for e in events if e["kind"] == "freq-left"]
     if not left:
         return []
@@ -1033,11 +1187,12 @@ def departure_lines(events):
                      + [e["lowest_mhz"] for e in back if e["policy"] == policy])
         times = sum(e["policy"] == policy for e in left)
         per.append(f"{policy} {times} time{'s' if times != 1 else ''}, lowest {lowest:.0f} MHz")
-    out = ["  left the fixed clock: " + ", ".join(per)]
+    out = ["  left the limits: " + ", ".join(per)]
     for event in left[:FREQ_LIST]:
         came = next((b for b in back if b["n"] == event["n"]), None)
-        out.append(f"    {event['at']} {event['policy']} at {event['mhz']:.0f} MHz (fixed "
-                   f"{event['fixed_mhz']:.0f}), " + (
+        limits = event.get("limits") or f"fixed {event['fixed_mhz']:.0f} MHz"
+        out.append(f"    {event['at']} {event['policy']} at {event['mhz']:.0f} MHz ({limits}), "
+                   + (
                        f"back after {came['seconds']} s, lowest {came['lowest_mhz']:.0f} MHz"
                        if came else "not back in this phase"))
     if len(left) > FREQ_LIST:
@@ -1074,7 +1229,7 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None):
         out.append(f"  kernel after the reset: "
                    f"{release['release'] if release else 'not recorded'}")
         if freq is not None:
-            out.append("  fixed clocks written again: " + (
+            out.append("  clock limits written again: " + (
                 f"failed: {freq['error']}" if "error" in freq else
                 "ok" if freq["ok"] else f"NOT TAKEN, reads {freq['now_khz']}"))
         if pmic is None:
@@ -1121,13 +1276,27 @@ def main(argv=None):
     run.add_argument("--freq", type=freq_spec,
                      help="hold the CPU clocks fixed: max (each policy's cpuinfo_max_freq) or "
                           "KHZ (the highest available frequency not above it)")
+    run.add_argument("--floor", type=freq_spec,
+                     help="set only scaling_min_freq: max or KHZ, as for --freq")
+    run.add_argument("--cap", type=freq_spec,
+                     help="set only scaling_max_freq: max or KHZ, as for --freq")
     run.add_argument("--note", help="a line for events.log, such as how the bench is powered")
+    sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "
+                                              "directory; needs root")
+    sweep.add_argument("--phase", action="append", choices=list(PHASES), required=True,
+                       help="the phase to run")
+    sweep.add_argument("--minutes", type=float, required=True, help="minutes per floor")
+    sweep.add_argument("--floor", type=floor_list, required=True,
+                       help="floors in order, separated by commas: max or KHZ each")
+    sweep.add_argument("--cap", type=freq_spec, help="scaling_max_freq for every step")
+    sweep.add_argument("--note", help="a line for events.log")
     report = commands.add_parser("report", help="print the summary of a run directory again")
     report.add_argument("dir")
     commands.add_parser("pmic", help="print the PMIC's power-on and reset record; needs root")
     args = parser.parse_args(argv)
     try:
-        return {"run": cmd_run, "report": cmd_report, "pmic": cmd_pmic}[args.command](args)
+        return {"run": cmd_run, "sweep": cmd_sweep, "report": cmd_report,
+                "pmic": cmd_pmic}[args.command](args)
     except Failure as error:
         print(f"load-test: {error}", file=sys.stderr)
         return 1
