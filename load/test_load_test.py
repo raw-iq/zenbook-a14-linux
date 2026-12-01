@@ -19,9 +19,10 @@ BOOT_A = "11111111-1111-1111-1111-111111111111"
 BOOT_B = "22222222-2222-2222-2222-222222222222"
 
 
-def sample(boot=BOOT_A, mhz=3417.6, temp=70.0, volts=13.1, power=12.5, ac=1):
+def sample(boot=BOOT_A, mhz=3417.6, temp=70.0, volts=13.1, power=12.5, ac=1, mhz6=4032.0,
+           mhz12=4032.0):
     return json.dumps({"boot": boot, "uptime": 100.0, "load": 17.5,
-                       "freq": {"policy0": mhz, "policy6": 4032.0, "policy12": 4032.0},
+                       "freq": {"policy0": mhz, "policy6": mhz6, "policy12": mhz12},
                        "temp": {"cpu": temp, "gpu": 40.0, "other": 35.0},
                        "bat": {"voltage": volts, "current": None, "power": power,
                                "capacity": 100.0}, "ac": ac})
@@ -183,6 +184,84 @@ class PmicLog(Folder):
             lt.read_regmap(path, (0x7400,), 0x40, 0xBF)
 
 
+# cpufreq as the A14 reads it, in kHz
+POLICY0 = [355200, 902400, 1056000, 2208000, 3072000, 3225600, 3417600]
+POLICY6 = [355200, 883200, 2188800, 3033600, 3225600, 3436800, 4032000]
+
+
+def cpufreq():
+    return {name: {"max": table[-1], "available": table, "min_now": table[0],
+                   "max_now": table[-1]}
+            for name, table in (("policy0", POLICY0), ("policy6", POLICY6),
+                                ("policy12", POLICY6))}
+
+
+class FixedFrequency(Folder):
+    def test_freq_spec(self):
+        self.assertEqual(lt.freq_spec("max"), "max")
+        self.assertEqual(lt.freq_spec("2400000"), 2400000)
+        for bad in ("fast", "0", "-5", "2.4GHz"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.freq_spec(bad)
+
+    def test_max_is_cpuinfo_max(self):
+        policy = dict(cpufreq()["policy6"], available=POLICY6[:-1])
+        self.assertEqual(lt.fixed_freq("max", policy), 4032000)
+
+    def test_khz_is_highest_available_not_above(self):
+        policy = cpufreq()["policy0"]
+        self.assertEqual(lt.fixed_freq(3417600, policy), 3417600)
+        self.assertEqual(lt.fixed_freq(9000000, policy), 3417600)
+        self.assertEqual(lt.fixed_freq(3300000, policy), 3225600)
+        self.assertEqual(lt.fixed_freq(2208000, policy), 2208000)
+        self.assertEqual(lt.fixed_freq(2207999, policy), 1056000)
+        with self.assertRaises(ValueError):
+            lt.fixed_freq(300000, policy)
+
+    def test_departures_beyond_one_percent(self):
+        fixed = {"policy0": 3417600, "policy6": 4032000}
+        on = json.loads(sample(mhz=3417.6, mhz6=4000.0))     # 0.8 % off: still on
+        self.assertEqual(lt.freq_departures(fixed, on), {})
+        off = json.loads(sample(mhz=3072.0, mhz6=4032.0))
+        self.assertEqual(lt.freq_departures(fixed, off), {"policy0": 3072.0})
+        none = json.loads(sample(mhz=None))
+        self.assertEqual(lt.freq_departures(fixed, none), {})
+
+    def test_laptop_writes_limits(self):
+        root = self.dir / "cpufreq"
+        for name, info in cpufreq().items():
+            (root / name).mkdir(parents=True)
+            for file, text in (("cpuinfo_max_freq", info["max"]),
+                               ("scaling_available_frequencies",
+                                " ".join(map(str, info["available"])) + " "),
+                               ("scaling_min_freq", info["min_now"]),
+                               ("scaling_max_freq", info["max_now"])):
+                (root / name / file).write_text(f"{text}\n")
+        old, lt.CPUFREQ = lt.CPUFREQ, root
+        self.addCleanup(setattr, lt, "CPUFREQ", old)
+        self.assertEqual(lt.laptop_freq_read(), cpufreq())
+        writes = []
+        real = lt.Path.write_text
+
+        def write(path, text):
+            writes.append((path.parent.name, path.name, text))
+            return real(path, text)
+        lt.Path.write_text = write
+        self.addCleanup(setattr, lt.Path, "write_text", real)
+        lt.laptop_freq(["set", "policy0=3417600:3417600,policy6=4032000:4032000"])
+        self.assertEqual(lt.laptop_freq_read()["policy0"]["min_now"], 3417600)
+        self.assertEqual(lt.laptop_freq_read()["policy6"]["max_now"], 4032000)
+        self.assertEqual(writes[:2], [("policy0", "scaling_min_freq", "3417600"),
+                                      ("policy0", "scaling_max_freq", "3417600")])
+        writes.clear()
+        (root / "policy0" / "scaling_max_freq").write_text("1056000\n")
+        (root / "policy0" / "scaling_min_freq").write_text("1056000\n")
+        writes.clear()
+        lt.laptop_freq(["set", "policy0=2208000:3417600"])     # minimum above the maximum
+        self.assertEqual(writes, [("policy0", "scaling_max_freq", "3417600"),
+                                  ("policy0", "scaling_min_freq", "2208000")])
+
+
 class FakeRun(lt.Run):
     """A run whose laptop is a script: boot IDs answered in turn, no SSH."""
 
@@ -190,6 +269,25 @@ class FakeRun(lt.Run):
         super().__init__(folder, "tester")
         self.answers = list(answers)
         self.restarts = []
+        self.cpufreq = cpufreq()
+        self.releases = ["7.4.0-test"]
+        self.freq_writes = []
+
+    def kernel_release(self):
+        return self.releases[0]
+
+    def freq_script(self, *args):
+        if args[0] == "set":
+            self.freq_writes.append(args[1])
+            for item in args[1].split(","):
+                name, _, limits = item.partition("=")
+                low, high = (int(v) for v in limits.split(":"))
+                self.cpufreq[name].update(min_now=low, max_now=high)
+        return json.loads(json.dumps(self.cpufreq))
+
+    def reboot(self):
+        """A boot restores the default limits."""
+        self.cpufreq = cpufreq()
 
     def pmic(self):
         return lt.decode_pmic({"boot": self.answers[0],
@@ -228,12 +326,14 @@ class ResetDetection(Folder):
         last = run.last_time
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
         events = lt.read_events(self.dir)
-        self.assertEqual([e["kind"] for e in events], ["streams-stopped", "reset", "pmic"])
+        self.assertEqual([e["kind"] for e in events],
+                         ["streams-stopped", "reset", "kernel", "pmic"])
+        self.assertEqual(events[2]["release"], "7.4.0-test")
         reset = events[1]
         self.assertEqual((reset["boot_before"], reset["boot_after"]), (BOOT_A, BOOT_B))
         self.assertEqual((reset["phase"], reset["last_sample"]), ("cpu", last))
-        self.assertEqual(events[2]["last"]["power-on trigger"], "KPDPWR_N (power key) [0x0087]")
-        self.assertEqual(events[2]["phase"], "cpu")
+        self.assertEqual(events[3]["last"]["power-on trigger"], "KPDPWR_N (power key) [0x0087]")
+        self.assertEqual(events[3]["phase"], "cpu")
         self.assertEqual(run.restarts, [BOOT_B])
 
     def test_same_boot_id_is_not_a_reset(self):
@@ -251,6 +351,56 @@ class ResetDetection(Folder):
         self.feed(run, BOOT_A, 1)
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "lost")
         self.assertEqual(lt.read_events(self.dir)[-1]["kind"], "no-answer")
+
+    def test_reset_records_kernel_and_rewrites_fixed_freq(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.freq = "max"
+        run.fix_freq("start")
+        self.assertEqual(run.fixed, {"policy0": 3417600, "policy6": 4032000,
+                                     "policy12": 4032000})
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        run.releases = ["7.4.0-other"]
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertEqual(run.cpufreq["policy0"]["min_now"], 3417600)
+        run.restore_freq()
+        self.assertEqual(run.cpufreq, cpufreq())
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "freq-set", "streams-stopped", "reset", "kernel", "pmic", "freq-set",
+            "freq-restored"])
+        self.assertEqual(events[3]["release"], "7.4.0-other")
+        self.assertEqual((events[5]["why"], events[5]["ok"]), ("reset", True))
+        self.assertEqual(events[0]["before_khz"]["policy6"], [355200, 4032000])
+
+    def test_no_freq_writes_nothing(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.fix_freq("start")
+        run.restore_freq()
+        self.assertEqual(run.freq_writes, [])
+
+    def test_unknown_khz_stops_the_start(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.freq = 100000
+        with self.assertRaises(lt.Failure):
+            run.fix_freq("start")
+        self.assertIn("no available frequency", lt.read_events(self.dir)[0]["error"])
+
+    def test_left_and_back(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.freq = "max"
+        run.fix_freq("start")
+        run.phase = "cpu"
+        for mhz, mhz6 in ((3417.6, 4032.0), (2208.0, 4032.0), (1056.0, 3033.6),
+                          (3417.6, 3033.6), (3417.6, 4032.0), (3072.0, 4032.0)):
+            run.take_sample(sample(mhz=mhz, mhz6=mhz6))
+        events = [e for e in lt.read_events(self.dir) if e["kind"].startswith("freq-")][1:]
+        self.assertEqual([(e["kind"], e["policy"]) for e in events], [
+            ("freq-left", "policy0"), ("freq-left", "policy6"), ("freq-back", "policy0"),
+            ("freq-back", "policy6"), ("freq-left", "policy0")])
+        self.assertEqual((events[0]["mhz"], events[2]["lowest_mhz"]), (2208.0, 1056.0))
+        self.assertEqual(events[2]["n"], events[0]["n"])
 
     def test_samples_keep_coming(self):
         run = self.run_of(FakeRun(self.dir, []))
@@ -370,6 +520,46 @@ class Summary(Folder):
         self.assertIn(",2002", gpu)
         self.assertNotIn("no reset", gpu)
         self.assertTrue(text.endswith("no SSH answer after 1 stop\n"))
+
+    def test_fixed_frequency(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.freq = 3300000
+        run.event("start", phases=["cpu", "bursts"], minutes=30, kernel="7.4.0-rc5-test",
+                  boot_id=BOOT_A, freq=3300000)
+        run.fix_freq("start")
+        run.phase = "cpu"
+        for mhz in [3225.6] * 3 + [902.4, 355.2, 3225.6] + [2208.0, 3225.6] * 11:
+            run.take_sample(sample(mhz=mhz, mhz6=3225.6, mhz12=3225.6))
+        run.phase = "bursts"
+        run.take_sample(sample(mhz=3225.6, mhz6=3225.6, mhz12=3225.6))
+        run.kernel.write(f"2026-11-30T19:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        run.event("reset", phase="bursts", last_sample=run.last_time, boot_before=BOOT_A,
+                  boot_after=BOOT_B, ssh_back_after_s=30)
+        run.event("kernel", phase="bursts", release="7.4.0-rc5-test", boot_id=BOOT_B)
+        run.event("pmic", phase="bursts", boot=BOOT_B, error="no regmap")
+        run.reboot()
+        run.fix_freq("reset")
+        run.restore_freq()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("kernel 7.4.0-rc5-test, phases cpu, bursts", text)
+        self.assertIn("fixed CPU clocks (--freq 3300000): policy0 3225.6 MHz, policy6 3225.6 MHz, "
+                      "policy12 3225.6 MHz\n", text)
+        self.assertIn("  limits before the run (min-max): policy0 355.2-3417.6 MHz", text)
+        self.assertIn("  limits restored at the end\n", text)
+        cpu = text.split("cpu: CPU sustained")[1].split("bursts: CPU bursts")[0]
+        self.assertIn("  left the fixed clock: policy0 12 times, lowest 355 MHz\n", cpu)
+        listed = [line for line in cpu.splitlines() if line.startswith("    20")]
+        self.assertEqual(len(listed), 10)
+        self.assertRegex(listed[0], r"policy0 at 902 MHz \(fixed 3226\), back after \d+ s, "
+                                    r"lowest 355 MHz$")
+        self.assertIn("    and 2 more in events.log", cpu)
+        self.assertTrue(cpu.rstrip().endswith("no reset"))
+        bursts = text.split("bursts: CPU bursts")[1]
+        self.assertNotIn("left the fixed clock", bursts)
+        self.assertIn("  kernel after the reset: 7.4.0-rc5-test\n", bursts)
+        self.assertIn("  fixed clocks written again: ok\n", bursts)
 
     def test_no_reset(self):
         run = lt.Run(self.dir, "tester")

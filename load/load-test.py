@@ -8,13 +8,15 @@ second connection streams the kernel log, and the Pi writes both as they arrive.
 when both streams stop and the laptop answers SSH again with a new boot ID.
 
 Commands:
-  run [--phase P]... [--minutes N] [--note TEXT]   run the phases (all by default) and write
-                                                   /srv/bench/load/<UTC time>/
+  run [--phase P]... [--minutes N] [--freq F] [--note TEXT]
+                                                   run the phases (all by default) and write
+                                                   /srv/bench/load/<UTC time>/; --freq max or
+                                                   --freq KHZ holds the CPU clocks fixed
   report DIR                                       print the summary of a run directory again
   pmic                                             print the PMIC's power-on and reset record
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
-the PMIC reader.
+the PMIC reader and the cpufreq reader and writer.
 """
 
 import argparse
@@ -45,6 +47,10 @@ BURST = 2           # seconds of full load, then as many idle, in the bursts pha
 PACKAGES = ("stress-ng", "vkmark")
 STRESS = ["stress-ng", "--cpu", "0", "--cpu-method", "matrixprod", "--quiet"]
 COLUMNS = ["time", "phase", "boot_id", "uptime_s", "load1"]
+CPUFREQ = Path("/sys/devices/system/cpu/cpufreq")
+FREQ_SLACK = 0.01   # a policy more than 1 % off its fixed frequency has left it
+FREQ_SETTLE = 5     # seconds for written cpufreq limits to take effect
+FREQ_LIST = 10      # departures from the fixed frequency listed per phase in the summary
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -110,6 +116,52 @@ def laptop_sampler():
     while True:
         print(json.dumps(laptop_sample()), flush=True)
         time.sleep(1 - time.time() % 1)
+
+
+def policy_paths():
+    return sorted(CPUFREQ.glob("policy*"), key=lambda p: int(p.name[6:]))
+
+
+def laptop_freq_read():
+    """{policy: {"max", "available", "min_now", "max_now"}} in kHz, from cpufreq."""
+    out = {}
+    for policy in policy_paths():
+        out[policy.name] = {
+            "max": int(read(policy / "cpuinfo_max_freq")),
+            "available": [int(f) for f in (read(policy / "scaling_available_frequencies")
+                                           or "").split()],
+            "min_now": int(read(policy / "scaling_min_freq")),
+            "max_now": int(read(policy / "scaling_max_freq"))}
+    return out
+
+
+def laptop_freq(argv):
+    """`_freq read`, or `_freq set policy0=MIN:MAX,...` (kHz; root), then print the reading."""
+    wanted = {}
+    if argv[:1] == ["set"]:
+        for item in argv[1].split(","):
+            name, _, limits = item.partition("=")
+            low, high = (int(v) for v in limits.split(":"))
+            wanted[name] = [low, high]
+            policy = CPUFREQ / name
+            # scaling_min_freq above scaling_max_freq is refused, so the order depends on the
+            # current maximum
+            order = [("scaling_max_freq", high), ("scaling_min_freq", low)]
+            if low <= int(read(policy / "scaling_max_freq")):
+                order.reverse()
+            for file, khz in order:
+                (policy / file).write_text(str(khz))
+    # A write takes effect from a work item (the cpufreq QoS notifier), so wait for it
+    deadline = time.monotonic() + FREQ_SETTLE
+    while True:
+        reading = laptop_freq_read()
+        if (time.monotonic() > deadline
+                or all([reading[p]["min_now"], reading[p]["max_now"]] == v
+                       for p, v in wanted.items())):
+            break
+        time.sleep(0.1)
+    print(json.dumps(reading), flush=True)
+    return 0
 
 
 def laptop_pmic():
@@ -408,6 +460,42 @@ def pmic_reading(user):
     raise Failure(f"PMIC reading on the laptop failed: {result.stdout.strip()}")
 
 
+# Fixed frequency
+
+def freq_spec(text):
+    """The --freq argument: "max" or a frequency in kHz."""
+    if text == "max":
+        return text
+    try:
+        khz = int(text)
+    except ValueError:
+        khz = 0
+    if khz <= 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is neither max nor a frequency in kHz")
+    return khz
+
+
+def fixed_freq(spec, policy):
+    """The kHz --freq spec fixes a policy at, from its read-out {"max", "available", ...}."""
+    if spec == "max":
+        return policy["max"]
+    below = [khz for khz in policy["available"] if khz <= spec]
+    if not below:
+        raise ValueError(f"no available frequency at or below {spec} kHz "
+                         f"(lowest {min(policy['available'], default='none')})")
+    return max(below)
+
+
+def freq_departures(fixed, sample):
+    """{policy: MHz} of the policies in a sample more than 1 % off their fixed kHz."""
+    out = {}
+    for policy, khz in fixed.items():
+        mhz = (sample.get("freq") or {}).get(policy)
+        if mhz is not None and abs(mhz * 1000 - khz) > FREQ_SLACK * khz:
+            out[policy] = mhz
+    return out
+
+
 # Samples, devices and events
 
 def parse_sample(line):
@@ -493,6 +581,9 @@ class Run:
         self.last_sample = time.monotonic()
         self.streams = []
         self.writer = None
+        self.freq, self.fixed, self.freq_before = None, {}, {}
+        self.off = {}       # policy: [departure number, monotonic, lowest MHz] while off fixed
+        self.departures = 0
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
 
@@ -521,6 +612,72 @@ class Run:
 
     def pmic(self):
         return pmic_reading(self.user)
+
+    def kernel_release(self):
+        try:
+            return self.laptop("uname -r", timeout=20).strip()
+        except Failure as error:
+            return f"not read: {error}"
+
+    def freq_script(self, *args):
+        """The cpufreq reading after `_freq args` on the laptop (as root)."""
+        with open(__file__, "rb") as script:
+            try:
+                result = subprocess.run(ssh_argv(self.user, "sudo python3 -I - _freq "
+                                                 + " ".join(args)), stdin=script,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                raise Failure("cpufreq on the laptop: no answer in 60 s")
+        for line in result.stdout.splitlines():
+            try:
+                reading = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reading, dict):
+                return reading
+        raise Failure(f"cpufreq on the laptop failed: {result.stdout.strip()}")
+
+    def set_freq(self, limits):
+        """Write {policy: (min, max)} kHz; True if the laptop reads them back."""
+        args = ",".join(f"{p}={low}:{high}" for p, (low, high) in limits.items())
+        reading = self.freq_script("set", args)
+        now = {p: [r["min_now"], r["max_now"]] for p, r in reading.items() if p in limits}
+        return all(now.get(p) == list(v) for p, v in limits.items()), now
+
+    def fix_freq(self, why):
+        """Hold every policy at its fixed frequency; the first call reads what it was."""
+        if self.freq is None:
+            return
+        try:
+            if not self.fixed:
+                reading = self.freq_script("read")
+                self.freq_before = {p: [r["min_now"], r["max_now"]] for p, r in reading.items()}
+                try:
+                    self.fixed = {p: fixed_freq(self.freq, r) for p, r in reading.items()}
+                except ValueError as error:
+                    raise Failure(f"--freq {self.freq}: {error}")
+            ok, now = self.set_freq({p: (k, k) for p, k in self.fixed.items()})
+        except Failure as error:
+            self.event("freq-set", phase=self.phase, why=why, error=str(error))
+            if why == "start":
+                raise
+            return
+        self.off = {}
+        self.event("freq-set", phase=self.phase, why=why, freq=self.freq, fixed_khz=self.fixed,
+                   before_khz=self.freq_before, now_khz=now, ok=ok)
+        if not ok and why == "start":
+            raise Failure(f"cpufreq limits not taken: asked {self.fixed}, reads {now}")
+
+    def restore_freq(self):
+        if not self.fixed:
+            return
+        try:
+            ok, now = self.set_freq(self.freq_before)
+        except Failure as error:
+            self.event("freq-restored", error=str(error))
+            return
+        self.event("freq-restored", restored_khz=self.freq_before, now_khz=now, ok=ok)
 
     def read_pmic(self):
         """Read the PMIC's PON log into events.log."""
@@ -587,6 +744,30 @@ class Run:
             self.writer.writerow(row)
             self.samples.flush()
             self.last_sample, self.last_time, self.boot = time.monotonic(), now, sample["boot"]
+            changes = self.freq_changes(sample, now)
+        for kind, data in changes:
+            self.event(kind, **data)
+
+    def freq_changes(self, sample, now):
+        """Events for policies that left or came back to their fixed frequency (under lock)."""
+        if not self.fixed:
+            return []
+        changes, off = [], freq_departures(self.fixed, sample)
+        for policy, mhz in off.items():
+            if policy not in self.off:
+                self.departures += 1
+                self.off[policy] = [self.departures, time.monotonic(), mhz]
+                changes.append(("freq-left", {"phase": self.phase, "policy": policy,
+                                              "n": self.departures, "at": now,
+                                              "mhz": mhz, "fixed_mhz": self.fixed[policy] / 1000}))
+            else:
+                self.off[policy][2] = min(self.off[policy][2], mhz)
+        for policy in [p for p in self.off if p not in off]:
+            n, since, lowest = self.off.pop(policy)
+            changes.append(("freq-back", {"phase": self.phase, "policy": policy, "n": n,
+                                          "lowest_mhz": lowest,
+                                          "seconds": round(time.monotonic() - since)}))
+        return changes
 
     def event(self, kind, **data):
         line = f"{utc()} {kind} {json.dumps(data)}"
@@ -623,7 +804,9 @@ class Run:
         self.event("reset" if kind == "reset" else "link-lost", phase=phase, last_sample=last,
                    boot_before=before, boot_after=boot, ssh_back_after_s=back)
         if kind == "reset":
+            self.event("kernel", phase=phase, release=self.kernel_release(), boot_id=boot)
             self.read_pmic()
+            self.fix_freq("reset")
         self.start_streams(boot)
         return kind
 
@@ -688,19 +871,22 @@ def cmd_run(args):
     phases = args.phase or list(PHASES)
     folder = RUNS / datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
     run = Run(folder, user)
+    run.freq = args.freq
     boot = run.boot_id()
     if boot is None:
         raise Failure(f"the laptop does not answer SSH at {LAPTOP}")
     clock = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
                            stdout=subprocess.PIPE, text=True).stdout.strip()
     run.event("start", phases=phases, minutes=args.minutes, note=args.note or "",
+              freq=args.freq or "",
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
     run.read_pmic()
     install_packages(run)
-    run.start_streams(boot)
     try:
+        run.fix_freq("start")
+        run.start_streams(boot)
         run.watch(time.monotonic() + 10)
         for name in phases:
             if run_phase(run, name, int(args.minutes * 60)) == "lost":
@@ -709,12 +895,13 @@ def cmd_run(args):
         run.event("end")
     finally:
         run.stop_streams()
-        run.close()
         try:
             run.laptop("sudo pkill -f '^python3 -I - _load'; sudo pkill -x stress-ng; "
                        "sudo pkill -x vkmark", timeout=20, check=False)
         except Failure:
             pass
+        run.restore_freq()
+        run.close()
         text = summary(folder)
         (folder / "summary.txt").write_text(text)
         print(text)
@@ -754,6 +941,7 @@ def summary(folder):
              f"{start.get('minutes', '?')} min each, {len(rows)} samples"]
     if start.get("note"):
         lines.append(f"note: {start['note']}")
+    lines += fixed_lines(events, start)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
         lines += ["", f"{name}: {PHASES.get(name, name)}"]
@@ -780,6 +968,7 @@ def summary(folder):
             power = extreme(load, "bat_power_w", lambda values: max(values, key=abs))
             lines.append(f"  highest battery power: {fmt(power, 'W', 1)}"
                          f", battery {fmt(extreme(load, 'bat_capacity', min), '%')} at the lowest")
+        lines += departure_lines([e for e in events if e.get("phase") in (name, name + " idle")])
         stopped = {}
         for event in events:
             if event["kind"] == "streams-stopped":
@@ -791,7 +980,9 @@ def summary(folder):
             elif event["kind"] == "link-lost":
                 lines.append(f"  link lost at {event['time']}, same boot ID")
             elif event["kind"] == "reset":
-                lines += reset_lines(event, rows, kernel, pmic_after(events, event))
+                lines += reset_lines(event, rows, kernel, after(events, event, "pmic"),
+                                     after(events, event, "kernel"),
+                                     after(events, event, "freq-set"))
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -806,17 +997,65 @@ def summary(folder):
     return "\n".join(lines) + "\n"
 
 
-def pmic_after(events, event):
-    """The PMIC reading taken after a reset event, before the next stop, or None."""
+def fixed_lines(events, start):
+    """The fixed frequency of each policy, from the first freq-set event, and its restore."""
+    if not start.get("freq"):
+        return []
+    first = next((e for e in events if e["kind"] == "freq-set"), None)
+    if first is None or "error" in first:
+        return [f"fixed CPU clocks (--freq {start['freq']}): not set: "
+                f"{(first or {}).get('error', 'no freq-set event')}"]
+    out = [f"fixed CPU clocks (--freq {start['freq']}): " + ", ".join(
+        f"{p} {k / 1000:.1f} MHz" for p, k in first["fixed_khz"].items())
+        + ("" if first["ok"] else f"; NOT TAKEN, reads {first['now_khz']}")]
+    out.append("  limits before the run (min-max): " + ", ".join(
+        f"{p} {low / 1000:.1f}-{high / 1000:.1f} MHz" for p, (low, high)
+        in first["before_khz"].items()))
+    restored = next((e for e in events if e["kind"] == "freq-restored"), None)
+    if restored is None:
+        out.append("  limits not restored at the end")
+    elif "error" in restored or not restored["ok"]:
+        out.append(f"  restoring the limits failed: {restored.get('error', restored['now_khz'])}")
+    else:
+        out.append("  limits restored at the end")
+    return out
+
+
+def departure_lines(events):
+    """A phase's departures from the fixed frequency: per policy, then the first few."""
+    left = [e for e in events if e["kind"] == "freq-left"]
+    if not left:
+        return []
+    back = [e for e in events if e["kind"] == "freq-back"]
+    per = []
+    for policy in sorted({e["policy"] for e in left}, key=lambda p: int(p[6:])):
+        lowest = min([e["mhz"] for e in left if e["policy"] == policy]
+                     + [e["lowest_mhz"] for e in back if e["policy"] == policy])
+        times = sum(e["policy"] == policy for e in left)
+        per.append(f"{policy} {times} time{'s' if times != 1 else ''}, lowest {lowest:.0f} MHz")
+    out = ["  left the fixed clock: " + ", ".join(per)]
+    for event in left[:FREQ_LIST]:
+        came = next((b for b in back if b["n"] == event["n"]), None)
+        out.append(f"    {event['at']} {event['policy']} at {event['mhz']:.0f} MHz (fixed "
+                   f"{event['fixed_mhz']:.0f}), " + (
+                       f"back after {came['seconds']} s, lowest {came['lowest_mhz']:.0f} MHz"
+                       if came else "not back in this phase"))
+    if len(left) > FREQ_LIST:
+        out.append(f"    and {len(left) - FREQ_LIST} more in events.log")
+    return out
+
+
+def after(events, event, kind):
+    """The event of kind recorded after a reset event, before the next stop, or None."""
     for later in events[events.index(event) + 1:]:
-        if later["kind"] == "pmic":
+        if later["kind"] == kind:
             return later
         if later["kind"] in ("streams-stopped", "reset"):
             return None
     return None
 
 
-def reset_lines(event, rows, kernel, pmic=None):
+def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -832,6 +1071,12 @@ def reset_lines(event, rows, kernel, pmic=None):
     out.append("  last 50 kernel log lines:")
     out += ["    " + line for line in kernel.get(before, [])[-50:]]
     if event["kind"] == "reset":
+        out.append(f"  kernel after the reset: "
+                   f"{release['release'] if release else 'not recorded'}")
+        if freq is not None:
+            out.append("  fixed clocks written again: " + (
+                f"failed: {freq['error']}" if "error" in freq else
+                "ok" if freq["ok"] else f"NOT TAKEN, reads {freq['now_khz']}"))
         if pmic is None:
             out.append("  PMIC: no reading after this reset")
         elif "error" in pmic:
@@ -864,6 +1109,8 @@ def main(argv=None):
         return laptop_load(argv[1], int(argv[2]), argv[3])
     if argv[:1] == ["_pmic"]:
         return laptop_pmic()
+    if argv[:1] == ["_freq"]:
+        return laptop_freq(argv[1:])
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -871,6 +1118,9 @@ def main(argv=None):
     run.add_argument("--phase", action="append", choices=list(PHASES),
                      help="a phase to run (repeatable; all by default)")
     run.add_argument("--minutes", type=float, default=30, help="minutes per phase (30)")
+    run.add_argument("--freq", type=freq_spec,
+                     help="hold the CPU clocks fixed: max (each policy's cpuinfo_max_freq) or "
+                          "KHZ (the highest available frequency not above it)")
     run.add_argument("--note", help="a line for events.log, such as how the bench is powered")
     report = commands.add_parser("report", help="print the summary of a run directory again")
     report.add_argument("dir")
