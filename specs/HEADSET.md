@@ -40,9 +40,9 @@ What is missing is the DSP graph and the UCM devices: the A14 topology in
   above `Mic`, with the TX macro decimator path from the WCD9378 microphone.
 
 The sequences follow the `Headphones` and `Headset` devices of the A16 and T14s in
-alsa-ucm-conf pull request #930 (glymur), with control names taken from the A14's own
-`amixer controls` (the A14 driver exposes `GE 35 Selected Mode` where #930 uses `SU 35`). Every
-control a `cset` names exists on the A14 card.
+alsa-ucm-conf pull request #930 (glymur), with control names checked against the A14's own
+`amixer controls`: every control those sequences name, `SU 35` included, exists on the A14
+card. `GE 35 Selected Mode` is the jack detection's own control and no sequence sets it.
 
 ## Kernel
 
@@ -58,8 +58,11 @@ same width sizes the regmap access and the control's maximum. Patch
 Tests run in their numbered order. Nothing plays sound on the laptop except in the owner's test.
 
 1. **Unattended.** The setup unit tests cover building from `setup/topology/` with the upstream
-   includes. A test reads every `cset` control name in the UCM file and fails on a name not in a
-   list taken from the A14's `amixer controls` (stored in the test).
+   includes; with the pinned archive at hand (an environment variable names it) a test builds
+   the real topology with `m4` and `alsatplg`. A test reads every `cset` control name in the UCM
+   files and fails on a name that is neither in a list taken from the A14's `amixer controls`
+   (stored in the test) nor one of the mixer controls the routes of `setup/topology/` add. The
+   list predates the headset graphs, so their two mixer controls come from the routes.
 2. **Unattended.** The kernel workflow builds the branch with patch 0015.
 3. **Unattended.** On the laptop, the branch's `a14-setup.py install` (with the released
    kernel it already has) installs the new topology and UCM; booted once into the branch kernel
