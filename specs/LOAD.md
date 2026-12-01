@@ -155,6 +155,28 @@ limited to some CPUs:
   only to the CPUs listed; the others keep their idle states as they were. The summary names
   the CPUs limited and gives the usage counts per CPU group (the CPUs of each cpufreq policy).
 
+## Domain idle states
+
+`cpu-sleep-0` is also the CPUs' power-domain state: in PSCI OS-initiated mode, once every CPU
+of a cluster is in it the cluster can enter `cluster-cl5` (`0x01000054`), and once every
+cluster is, the system domain can enter `cluster-ss3` (`0x0200c354`, RPMh sleep and CX
+collapse). Disabling `cpu-sleep-0` also blocks both. A Lenovo Yoga Slim 7x Gen 11 (glymur)
+on linux-arm-msm reports the same silent reset 15 s to 3 min after heavy load, cured by removing
+SS3 from the system domain. The genpd governor enters a domain state only if its entry plus
+exit latency is within the CPU latency QoS limit, so a limit separates the three levels
+without a reboot: 5000 us allows `cpu-sleep-0` (500) and CL5 (4000) but not SS3 (7200);
+1500 us allows only `cpu-sleep-0`.
+
+- `run --latency US` holds `/dev/cpu_dma_latency` open on the laptop with US microseconds for
+  the whole run, and opens it again after a reset. `repeat` passes it on to each run.
+- Every run, with or without `--latency`, reads `usage` and `rejected` of each state in
+  `/sys/kernel/debug/pm_genpd/*/idle_states` (or the equivalent `pm_genpd_summary` fields) for
+  the system and cluster domains at each phase start, after each reset and at the end of each
+  idle; the summary gives the entries per domain state per phase, counted within a boot as
+  for the cpuidle states.
+- After each reset the run reads `/sys/class/watchdog/watchdog0/bootstatus`, and the summary
+  gives it under the reset: nonzero means the watchdog caused it.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -164,7 +186,8 @@ Tests run in their numbered order.
    repeat summary, choosing the `--freq`,
    `--floor` and `--cap` values for a policy from its available frequencies, the sweep summary, decoding PMIC PON log bytes
    (including a log that wraps between its two SDAMs), choosing and restoring the `--idle wfi`
-   states for all CPUs or an `--idle-cpus` list, and the summary.
+   states for all CPUs or an `--idle-cpus` list, the `--latency` holder, reading the domain
+   idle state counts and the watchdog boot status, and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -185,10 +208,13 @@ Tests run in their numbered order.
    --uptime 120 --idle wfi`. The summary says whether resets stop with only WFI, against
    test 6's default limits with `--uptime 120` (3 of 3 runs reset).
 8. **Unattended.** On AC, on the released kernel: `repeat --times 3 --phase bursts --minutes 30
-   --uptime 120 --idle wfi --idle-cpus L` three times, where L is every CPU except one
-   cpufreq policy's CPUs, so `cpu-sleep-0` stays enabled on one policy at a time. The summary
-   says which policies reset with deep idle enabled on them alone.
-9. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+   --uptime 120 --latency 5000`. The summary shows SS3 entries stay at 0 while CL5 and
+   `cpu-sleep-0` are entered, and says whether resets stop, against 3 of 3 at default.
+9. **Unattended.** Only if test 8 still resets: the same with `--latency 1500` (no CL5), and
+   if that resets too, test 8's run with `--idle wfi --idle-cpus L` once per cpufreq policy,
+   where L is every CPU except that policy's, so `cpu-sleep-0` stays enabled on one policy at
+   a time.
+10. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
