@@ -28,7 +28,7 @@ off, and off again afterwards) and records the install in `events.log`.
 
 | Command | Action |
 |---|---|
-| `load-test.py run [--phase P] [--minutes N] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered) |
+| `load-test.py run [--phase P] [--minutes N] [--freq F] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered); `--freq` holds the CPU clocks fixed (see Fixed frequency) |
 | `load-test.py report DIR` | Print the summary of a run directory again |
 | `load-test.py pmic` | Read the PMIC's power-on and reset record from the laptop and print it, raw and decoded |
 
@@ -41,6 +41,8 @@ Each run writes `/srv/bench/load/<UTC time>/` on the Pi: `samples.csv`, `kernel.
   and written by the Pi as they arrive: the per-policy current frequency, the load average, the
   highest temperature of every thermal zone group (cpu, gpu, others), battery `voltage_now`,
   `current_now`, `power_now` and `capacity`, AC online, and the boot ID.
+- **Kernel release** (`uname -r`) at the start of the run and after every reset, in `events.log`
+  and the summary, so runs on different kernels can be compared.
 - **Kernel log** streamed over a second SSH connection (`dmesg -w`).
 - **A reset** is when both streams stop and the laptop answers SSH again with a new boot ID. The
   run records the time of the last sample, the boot ID before and after, and waits for SSH (up to
@@ -75,19 +77,41 @@ Each phase runs for `--minutes` (default 30), then 2 minutes idle.
    skipped and the summary says so.
 4. **CPU and GPU together:** phases 1 and 3 at once.
 
+## Fixed frequency
+
+The first two runs reset only when the CPU load changed: 42 s into the idle after 30 minutes of
+sustained load, and 13 s into the bursts, at 49 and 83 C, with the battery not discharging. Load
+changes also change the CPU clocks and their supply voltage, so `--freq` takes them out:
+
+- `--freq max` sets every cpufreq policy's `scaling_min_freq` and `scaling_max_freq` to its
+  `cpuinfo_max_freq`; `--freq KHZ` sets both to the highest frequency in the policy's
+  `scaling_available_frequencies` that is not above KHZ.
+- The run writes the settings before the first phase, checks them once a second through the
+  samples (a policy whose current frequency leaves the fixed value by more than 1 % is recorded
+  in `events.log`), and writes them again after every reset, because a boot restores the
+  defaults. At the end it restores the values it read before.
+- With load steps still present but no frequency or voltage steps, a run without resets points at
+  the clock and voltage changes; resets that remain point at the load steps themselves.
+
 ## Tests
 
 Tests run in their numbered order.
 
 1. **Unattended.** Unit tests (`load/test_load_test.py`, made-up data, no SSH): parsing samples,
-   detecting a reset from a stream that stops and a new boot ID, decoding PMIC PON log bytes
+   detecting a reset from a stream that stops and a new boot ID, choosing the `--freq` value
+   for a policy from its available frequencies, decoding PMIC PON log bytes
    (including a log that wraps between its two SDAMs), and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
    reasons read after it.
-3. **Owner.** On battery (charger unplugged, battery above 60 %): the same run. The Pi cannot
-   disconnect the charger, so the owner unplugs it before the run and plugs it back afterwards.
+3. **Unattended.** On AC, with `--freq max`: the CPU sustained and CPU bursts phases at 30
+   minutes. The summary shows the fixed frequency of each policy and any time a policy left it.
+4. **Unattended.** Tests 2 and 3 again on the newest kernel built from a branch, booted once
+   with `grub-reboot` and removed afterwards; the summary names the kernel release.
+5. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+   cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
+   afterwards.
 
 ## Not in this test
 
