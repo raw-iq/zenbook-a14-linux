@@ -18,6 +18,8 @@ Commands:
                                                    if it has been up longer)
   run ... --idle wfi                               disable every cpuidle state but state 0
                                                    (WFI) on every CPU for the run
+  run ... --idle wfi --idle-cpus LIST              the same, only on the CPUs listed (a
+                                                   kernel CPU list such as 0-5,12)
   repeat --times N [run options]                   the same run N times in one run directory
   sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
                                                    run one phase once per floor, in one run
@@ -178,8 +180,9 @@ def laptop_freq(argv):
 
 
 def laptop_idle_read():
-    """{"boot", "cpus": {cpu: {state: {"name", "disable", "usage"}}}} from cpuidle; CPUs
-    without cpuidle states are left out."""
+    """{"boot", "cpus": {cpu: {state: {"name", "disable", "usage"}}}, "groups": {policy:
+    [CPU numbers]}} from cpuidle and the cpufreq policies' related_cpus; CPUs without cpuidle
+    states are left out."""
     cpus = {}
     for cpu in sorted(CPUS.glob("cpu[0-9]*"), key=lambda p: int(p.name[3:])):
         states = sorted((cpu / "cpuidle").glob("state[0-9]*"), key=lambda p: int(p.name[5:]))
@@ -188,7 +191,10 @@ def laptop_idle_read():
                                            "disable": int(read(state / "disable")),
                                            "usage": int(read(state / "usage"))}
                               for state in states}
-    return {"boot": read("/proc/sys/kernel/random/boot_id"), "cpus": cpus}
+    groups = {policy.name: [int(n) for n in (read(policy / "related_cpus") or "").split()]
+              for policy in sorted((CPUS / "cpufreq").glob("policy*"),
+                                   key=lambda p: int(p.name[6:]))}
+    return {"boot": read("/proc/sys/kernel/random/boot_id"), "cpus": cpus, "groups": groups}
 
 
 def laptop_idle(argv):
@@ -500,6 +506,33 @@ def pmic_reading(user):
 
 # Floor and cap
 
+def cpu_list(text):
+    """An --idle-cpus argument: the CPU numbers of a kernel CPU list such as 0-5,12, in
+    order."""
+    cpus = set()
+    for part in text.split(","):
+        low, dash, high = part.partition("-")
+        try:
+            low, high = int(low), int(high if dash else low)
+        except ValueError:
+            low, high = 0, -1
+        if low < 0 or low > high:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a CPU list such as 0-5,12")
+        cpus.update(range(low, high + 1))
+    return sorted(cpus)
+
+
+def cpu_ranges(numbers):
+    """The kernel CPU list of CPU numbers: [0, 1, 2, 12] gives 0-2,12."""
+    ranges = []
+    for n in sorted(numbers):
+        if ranges and ranges[-1][1] == n - 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return ",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in ranges)
+
+
 def freq_spec(text):
     """A --freq, --floor or --cap argument: "max" or a frequency in kHz."""
     if text == "max":
@@ -560,11 +593,15 @@ def state_number(state):
     return int(state[5:])
 
 
-def wfi_states(cpus):
+def cpu_number(cpu):
+    return int(cpu[3:])
+
+
+def wfi_states(cpus, only=None):
     """The --idle wfi settings for a cpuidle reading {cpu: {state: {...}}}: every state but
-    state 0 (WFI) disabled, as {cpu: {state: 1}}."""
+    state 0 (WFI) disabled, as {cpu: {state: 1}}, on every CPU or the CPU numbers in only."""
     return {cpu: {state: 1 for state in states if state != "state0"}
-            for cpu, states in cpus.items()}
+            for cpu, states in cpus.items() if only is None or cpu_number(cpu) in only}
 
 
 def idle_names(cpus):
@@ -576,13 +613,21 @@ def idle_names(cpus):
     return dict(sorted(names.items(), key=lambda item: state_number(item[0])))
 
 
-def usage_totals(cpus):
-    """{state: entries} of each state, summed over the CPUs."""
+def usage_totals(cpus, only=None):
+    """{state: entries} of each state, summed over the CPUs (or the CPU numbers in only)."""
     totals = {}
-    for states in cpus.values():
+    for cpu, states in cpus.items():
+        if only is not None and cpu_number(cpu) not in only:
+            continue
         for state, info in states.items():
             totals[state] = totals.get(state, 0) + info["usage"]
     return dict(sorted(totals.items(), key=lambda item: state_number(item[0])))
+
+
+def group_usage(reading):
+    """{policy: {state: entries}} of a cpuidle reading, summed over each policy's CPUs."""
+    return {policy: usage_totals(reading["cpus"], cpus)
+            for policy, cpus in reading.get("groups", {}).items()}
 
 
 def idle_usage(readings):
@@ -691,6 +736,7 @@ class Run:
         self.floor, self.cap = {}, {}                   # {policy: kHz} in force
         self.off = {}       # policy: [departure number, monotonic, lowest MHz] while off limits
         self.idle_spec = None       # --idle: wfi or None
+        self.idle_cpus = None       # --idle-cpus: [CPU numbers] or None for every CPU
         self.idle_before = {}       # {cpu: {state: disable}} before the run
         self.idle_wanted = {}       # {cpu: {state: disable}} the run writes
         self.departures = 0
@@ -830,7 +876,12 @@ class Run:
         try:
             if not self.idle_before:
                 reading = self.idle_script("read")
-                wanted = wfi_states(reading["cpus"])
+                if self.idle_cpus is not None:
+                    missing = [n for n in self.idle_cpus if f"cpu{n}" not in reading["cpus"]]
+                    if missing:
+                        raise Failure(f"--idle-cpus: CPUs {cpu_ranges(missing)} have no "
+                                      "cpuidle states")
+                wanted = wfi_states(reading["cpus"], self.idle_cpus)
                 if not any(wanted.values()):
                     raise Failure("the laptop has no cpuidle state besides state 0")
                 self.idle_before = {cpu: {state: info["disable"] for state, info in states.items()}
@@ -846,10 +897,14 @@ class Run:
         self.event("idle-set", phase=self.phase, why=why, idle=self.idle_spec, names=names,
                    disabled=sorted({s for states in self.idle_wanted.values() for s in states},
                                    key=state_number),
-                   cpus=len(self.idle_wanted), before=self.idle_before,
+                   cpus=len(self.idle_wanted),
+                   limited=sorted(map(cpu_number, self.idle_wanted)),
+                   only=cpu_ranges(self.idle_cpus) if self.idle_cpus is not None else "",
+                   groups=reading.get("groups", {}), before=self.idle_before,
                    now={cpu: {state: info["disable"] for state, info in states.items()}
                         for cpu, states in reading["cpus"].items()},
-                   ok=ok, boot=reading["boot"], usage=usage_totals(reading["cpus"]))
+                   ok=ok, boot=reading["boot"], usage=usage_totals(reading["cpus"]),
+                   group_usage=group_usage(reading))
         if not ok and why not in ("reset", "reboot"):
             raise Failure("cpuidle states not taken: see the idle-set event in events.log")
 
@@ -863,7 +918,7 @@ class Run:
             self.event("idle-usage", phase=self.phase, error=str(error))
             return
         self.event("idle-usage", phase=self.phase, boot=reading["boot"],
-                   usage=usage_totals(reading["cpus"]))
+                   usage=usage_totals(reading["cpus"]), group_usage=group_usage(reading))
 
     def restore_idle(self):
         if not self.idle_before:
@@ -1145,6 +1200,9 @@ def load_run(args, steps, cap, extra):
     run = Run(folder, user)
     run.floor_spec, run.cap_spec = steps[0][2], cap
     run.idle_spec = getattr(args, "idle", None)
+    run.idle_cpus = getattr(args, "idle_cpus", None)
+    if run.idle_cpus is not None and run.idle_spec is None:
+        raise Failure("--idle-cpus needs --idle wfi")
     boot = run.boot_id()
     if boot is None:
         raise Failure(f"the laptop does not answer SSH at {LAPTOP}")
@@ -1152,7 +1210,8 @@ def load_run(args, steps, cap, extra):
                            stdout=subprocess.PIPE, text=True).stdout.strip()
     run.event("start", phases=[label for _, label, _, _ in steps], minutes=args.minutes,
               note=args.note or "", floor=steps[0][2] or "", cap=cap or "", uptime=uptime or "",
-              idle=run.idle_spec or "", **extra,
+              idle=run.idle_spec or "",
+              idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "", **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
@@ -1360,7 +1419,17 @@ def idle_lines(events, start):
     out = [f"{head}: disabled " + ", ".join(f"{s} {first['names'].get(s, '?')}"
                                             for s in first["disabled"])
            + f" on {first['cpus']} CPUs"
+           + (f" (--idle-cpus {first['only']})" if first.get("only") else "")
            + ("" if first["ok"] else f"; NOT TAKEN, reads {first['now']}")]
+    if first.get("groups"):
+        limited = set(first["limited"])
+        groups = []
+        for policy, cpus in first["groups"].items():
+            taken = len(limited & set(cpus))
+            groups.append(f"{policy} (CPUs {cpu_ranges(cpus)}) " + (
+                "WFI only" if taken == len(cpus) else "idle states as before" if not taken
+                else f"WFI only on {taken} of {len(cpus)} CPUs"))
+        out.append("  CPU groups: " + ", ".join(groups))
     before = [f"{cpu} {state}" for cpu, states in first["before"].items()
               for state, disable in states.items() if disable]
     out.append("  idle states disabled before the run: " + (", ".join(before) or "none"))
@@ -1386,10 +1455,21 @@ def idle_usage_lines(events, parts):
         return ["  idle state entries: not counted (no two readings on one boot)"]
     first = idle_set(events) or {}
     names, disabled = first.get("names", {}), first.get("disabled", [])
-    return ["  idle state entries, all CPUs: " + ", ".join(
-        f"{state} {names.get(state, '?')}{' (disabled)' if state in disabled else ''} {entries}"
-        for state, entries in counted.items())
-        + ("; not counted before a reset" if gap else "")]
+
+    def line(who, counted, gap, off):
+        return (f"  idle state entries, {who}: " + ", ".join(
+            f"{state} {names.get(state, '?')}{' (disabled)' if state in off else ''} {entries}"
+            for state, entries in counted.items())
+            + ("; not counted before a reset" if gap else ""))
+    out = [line("all CPUs", counted, gap, disabled)]
+    limited = set(first.get("limited", []))
+    for policy, cpus in first.get("groups", {}).items():
+        counted, gap = idle_usage([{"boot": r["boot"], "usage": r["group_usage"][policy]}
+                                   for r in readings if policy in r.get("group_usage", {})])
+        if counted is not None:
+            out.append(line(f"{policy} (CPUs {cpu_ranges(cpus)})", counted, gap,
+                            disabled if limited & set(cpus) else []))
+    return out
 
 
 def step_limits(events, name):
@@ -1451,8 +1531,8 @@ def repeat_lines(events, start):
     of its first phase and the uptime; then the runs with a reset, the median time to the
     first reset and the uptime at every reset."""
     times = start["repeat"]
-    options = " ".join(f"--{o} {start[o]}" for o in ("floor", "cap", "uptime", "idle")
-                       if start.get(o))
+    options = " ".join(f"--{o.replace('_', '-')} {start[o]}"
+                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus") if start.get(o))
     lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
     firsts, uptimes, waiting = [], [], []
     for k in range(1, times + 1):
@@ -1614,6 +1694,10 @@ def main(argv=None):
         command.add_argument("--idle", choices=["wfi"],
                              help="wfi: disable every cpuidle state but state 0 (WFI) on every "
                                   "CPU for the run")
+        command.add_argument("--idle-cpus", type=cpu_list, metavar="LIST",
+                             help="with --idle wfi: only these CPUs, a kernel CPU list such "
+                                  "as 0-5,12 (all by default); the others keep their idle "
+                                  "states")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "

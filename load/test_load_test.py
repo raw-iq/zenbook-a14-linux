@@ -305,6 +305,22 @@ class IdleStates(Folder):
                                                "state2": "cluster-sleep"})
         cpus["cpu0"]["state1"]["usage"] = 7
         self.assertEqual(lt.usage_totals(cpus), {"state0": 0, "state1": 7, "state2": 5})
+        self.assertEqual(lt.wfi_states(cpus, [1]), {"cpu1": {"state1": 1, "state2": 1}})
+        self.assertEqual(lt.usage_totals(cpus, [0]), {"state0": 0, "state1": 7})
+        self.assertEqual(lt.group_usage({"cpus": cpus, "groups": {"policy0": [0],
+                                                                  "policy1": [1]}}),
+                         {"policy0": {"state0": 0, "state1": 7},
+                          "policy1": {"state0": 0, "state1": 0, "state2": 5}})
+
+    def test_cpu_list(self):
+        self.assertEqual(lt.cpu_list("0-5,12"), [0, 1, 2, 3, 4, 5, 12])
+        self.assertEqual(lt.cpu_list("7"), [7])
+        self.assertEqual(lt.cpu_list("6-11,0"), [0, 6, 7, 8, 9, 10, 11])
+        for bad in ("", "a", "5-3", "1,,2", "-1", "1-"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.cpu_list(bad)
+        self.assertEqual(lt.cpu_ranges([12, 0, 1, 2, 4]), "0-2,4,12")
+        self.assertEqual(lt.cpu_ranges(lt.cpu_list("6-17")), "6-17")
 
     def test_usage_between_readings_on_one_boot(self):
         a = {"boot": BOOT_A, "usage": {"state0": 100, "state1": 50}}
@@ -326,12 +342,15 @@ class IdleStates(Folder):
                 for file in ("name", "disable", "usage"):
                     (folder / file).write_text(f"{info[file]}\n")
         (root / "cpu1" / "cpuidle" / "state1" / "usage").write_text("42\n")
-        (root / "cpufreq").mkdir()
+        for policy, cpus in (("policy0", "0 1\n"), ("policy2", "2\n")):
+            (root / "cpufreq" / policy).mkdir(parents=True)
+            (root / "cpufreq" / policy / "related_cpus").write_text(cpus)
         (root / "cpu2").mkdir()         # a CPU without cpuidle
         old, lt.CPUS = lt.CPUS, root
         self.addCleanup(setattr, lt, "CPUS", old)
         reading = lt.laptop_idle_read()
         self.assertEqual(list(reading["cpus"]), ["cpu0", "cpu1"])
+        self.assertEqual(reading["groups"], {"policy0": [0, 1], "policy2": [2]})
         self.assertEqual(reading["cpus"]["cpu1"]["state1"],
                          {"name": "cpu-sleep-0", "disable": 0, "usage": 42})
         from io import StringIO
@@ -383,7 +402,8 @@ class FakeRun(lt.Run):
         for states in self.cpuidle.values():
             for info in states.values():
                 info["usage"] += 0 if info["disable"] else 10
-        return json.loads(json.dumps({"boot": self.idle_boot, "cpus": self.cpuidle}))
+        return json.loads(json.dumps({"boot": self.idle_boot, "cpus": self.cpuidle,
+                                      "groups": {"policy0": [0, 1], "policy2": [2, 3]}}))
 
     def reboot(self, boot=BOOT_B):
         """A boot restores the default limits and idle states."""
@@ -512,6 +532,36 @@ class ResetDetection(Folder):
         self.assertEqual((again["why"], again["ok"], again["boot"], again["phase"]),
                          ("reset", True, BOOT_B, "bursts"))
         self.assertTrue(events[6]["ok"])
+
+    def test_idle_cpus_limits_the_cpus(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.idle_spec, run.idle_cpus = "wfi", [2, 3]
+        run.fix_idle("start")
+        self.assertEqual(run.idle_writes, ["cpu2/state1=1,cpu3/state1=1"])
+        self.assertEqual([run.cpuidle[c]["state1"]["disable"] for c in sorted(run.cpuidle)],
+                         [0, 0, 1, 1])
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertEqual(run.idle_writes[-1], "cpu2/state1=1,cpu3/state1=1")
+        run.restore_idle()
+        self.assertEqual(run.idle_writes[-1], "cpu2/state1=0,cpu3/state1=0")
+        first = lt.read_events(self.dir)[0]
+        self.assertEqual((first["cpus"], first["limited"], first["only"]), (2, [2, 3], "2-3"))
+        self.assertEqual(first["groups"], {"policy0": [0, 1], "policy2": [2, 3]})
+        # two calls (read, set); the set's 10 entries miss the disabled state on CPUs 2-3
+        self.assertEqual(first["group_usage"], {"policy0": {"state0": 40, "state1": 40},
+                                                "policy2": {"state0": 40, "state1": 20}})
+
+    def test_idle_cpus_without_states(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.idle_spec, run.idle_cpus = "wfi", [3, 4, 5]
+        with self.assertRaises(lt.Failure):
+            run.fix_idle("start")
+        self.assertIn("--idle-cpus: CPUs 4-5 have no cpuidle states",
+                      lt.read_events(self.dir)[0]["error"])
+        self.assertEqual(run.idle_writes, [])
 
     def test_idle_start_failures(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
@@ -791,6 +841,25 @@ class Commands(Folder):
         finally:
             sys.stderr.close()
             sys.stderr = old
+
+    def test_repeat_passes_idle_cpus_on(self):
+        self.assertEqual(lt.main(["repeat", "--times", "2", "--phase", "bursts", "--uptime",
+                                  "120", "--idle", "wfi", "--idle-cpus", "0-1"]), 0)
+        self.assertEqual(self.run.idle_writes, ["cpu0/state1=1,cpu1/state1=1",
+                                                "cpu0/state1=0,cpu1/state1=0"])
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["idle_cpus"], "0-1")
+        self.assertIn("repeat, 2 runs, --uptime 120 --idle wfi --idle-cpus 0-1:\n",
+                      lt.summary(self.run.dir))
+        sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            self.assertEqual(lt.main(["run", "--phase", "cpu", "--idle-cpus", "0-1"]), 1)
+            with self.assertRaises(SystemExit):
+                lt.main(["run", "--idle", "wfi", "--idle-cpus", "x"])
+        finally:
+            sys.stderr.close()
+            sys.stderr = old
+        self.assertIn("--idle-cpus needs --idle wfi", (self.dir / "stderr").read_text())
 
     def test_run_waits_once(self):
         self.assertEqual(lt.main(["run", "--phase", "cpu", "--phase", "bursts", "--uptime",
@@ -1117,6 +1186,7 @@ class Summary(Folder):
         run.close()
         text = lt.summary(self.dir)
         self.assertIn("CPU idle states (--idle wfi): disabled state1 cpu-sleep-0 on 4 CPUs\n"
+                      "  CPU groups: policy0 (CPUs 0-1) WFI only, policy2 (CPUs 2-3) WFI only\n"
                       "  idle states disabled before the run: cpu2 state1\n"
                       "  idle states restored at the end\n", text)
         run1 = text.split("bursts run 1: CPU bursts, run 1\n")[1].split("bursts run 2:")[0]
@@ -1125,8 +1195,44 @@ class Summary(Folder):
         self.assertIn("  idle states written again: ok\n", run1)
         run2 = text.split("bursts run 2: CPU bursts, run 2\n")[1]
         self.assertIn("  idle state entries, all CPUs: state0 WFI 40, state1 cpu-sleep-0 "
-                      "(disabled) 3\n", run2)
+                      "(disabled) 3\n"
+                      "  idle state entries, policy0 (CPUs 0-1): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 3\n"
+                      "  idle state entries, policy2 (CPUs 2-3): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 0\n", run2)
         self.assertIn("repeat, 2 runs, --uptime 120 --idle wfi:\n", text)
+
+    def test_idle_cpus_groups(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  idle="wfi", idle_cpus="1-3")
+        run.idle_spec, run.idle_cpus = "wfi", [1, 2, 3]
+        run.fix_idle("start")
+        run.phase = "bursts"
+        run.read_idle_usage()
+        run.phase = "bursts idle"
+        run.read_idle_usage()
+        run.restore_idle()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU idle states (--idle wfi): disabled state1 cpu-sleep-0 on 3 CPUs "
+                      "(--idle-cpus 1-3)\n"
+                      "  CPU groups: policy0 (CPUs 0-1) WFI only on 1 of 2 CPUs, "
+                      "policy2 (CPUs 2-3) WFI only\n", text)
+        self.assertIn("  idle state entries, all CPUs: state0 WFI 40, state1 cpu-sleep-0 "
+                      "(disabled) 10\n"
+                      "  idle state entries, policy0 (CPUs 0-1): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 10\n"
+                      "  idle state entries, policy2 (CPUs 2-3): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 0\n", text)
+        run = FakeRun(self.dir / "two", [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  idle="wfi", idle_cpus="2-3")
+        run.idle_spec, run.idle_cpus = "wfi", [2, 3]
+        run.fix_idle("start")
+        run.close()
+        self.assertIn("  CPU groups: policy0 (CPUs 0-1) idle states as before, "
+                      "policy2 (CPUs 2-3) WFI only\n", lt.summary(self.dir / "two"))
 
     def test_idle_not_set(self):
         run = lt.Run(self.dir, "tester")
