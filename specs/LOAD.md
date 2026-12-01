@@ -30,6 +30,7 @@ off, and off again afterwards) and records the install in `events.log`.
 |---|---|
 | `load-test.py run [--phase P] [--minutes N] [--freq F] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered); `--freq` holds the CPU clocks fixed (see Fixed frequency) |
 | `load-test.py report DIR` | Print the summary of a run directory again |
+| `load-test.py sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]` | Run one phase once per floor value (see Floor and cap) |
 | `load-test.py pmic` | Read the PMIC's power-on and reset record from the laptop and print it, raw and decoded |
 
 Each run writes `/srv/bench/load/<UTC time>/` on the Pi: `samples.csv`, `kernel.log`,
@@ -93,13 +94,32 @@ changes also change the CPU clocks and their supply voltage, so `--freq` takes t
 - With load steps still present but no frequency or voltage steps, a run without resets points at
   the clock and voltage changes; resets that remain point at the load steps themselves.
 
+With `--freq max` neither 7.4-rc4 nor 7.4-rc5 reset, while both reset twice without it. The
+clocks did not stay at max: firmware below cpufreq lowered them under load (down to 1.1 GHz in
+bursts, for 1 to 3 s at a time). What `--freq max` removed is the drop to the idle clocks and
+the climb back from them.
+
+## Floor and cap
+
+To find which clocks the resets need, the floor and the cap are set apart:
+
+- `--floor F` sets only `scaling_min_freq` (to `max` or the highest available frequency not
+  above F kHz); `--cap F` sets only `scaling_max_freq` the same way. `--freq F` is
+  `--floor F --cap F`. The run records, restores and re-applies them after a reset as for
+  `--freq`, and records departures from the floor (a policy more than 1 % below it) and the cap
+  (more than 1 % above it).
+- `load-test.py sweep --phase bursts --minutes N --floor F1,F2,... [--cap C]` runs the phase
+  once per floor value, in order, each with `--minutes` of load and the 2 minutes of idle,
+  in one run directory; the summary has one line per step with its floor, cap, resets and the
+  seconds to the first reset.
+
 ## Tests
 
 Tests run in their numbered order.
 
 1. **Unattended.** Unit tests (`load/test_load_test.py`, made-up data, no SSH): parsing samples,
-   detecting a reset from a stream that stops and a new boot ID, choosing the `--freq` value
-   for a policy from its available frequencies, decoding PMIC PON log bytes
+   detecting a reset from a stream that stops and a new boot ID, choosing the `--freq`,
+   `--floor` and `--cap` values for a policy from its available frequencies, the sweep summary, decoding PMIC PON log bytes
    (including a log that wraps between its two SDAMs), and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
@@ -109,7 +129,11 @@ Tests run in their numbered order.
    minutes. The summary shows the fixed frequency of each policy and any time a policy left it.
 4. **Unattended.** Tests 2 and 3 again on the newest kernel built from a branch, booted once
    with `grub-reboot` and removed afterwards; the summary names the kernel release.
-5. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+5. **Unattended.** On AC, on the released kernel: `sweep --phase bursts --minutes 10` with
+   floors at each policy's lowest frequency, about 1.0, 1.6, 2.2 and 2.8 GHz, and `max`; then
+   `run --phase bursts --minutes 10 --cap 2200000` with no floor (the community image's cap).
+   The summary says the lowest floor with no reset and whether the cap alone stops the resets.
+6. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
