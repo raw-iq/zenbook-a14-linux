@@ -204,6 +204,26 @@ def cpuidle(cpus=4):
             for n in range(cpus)}
 
 
+def genpd():
+    """The system and cluster domains as a boot leaves them: no entries."""
+    out = {"power-domain-system": {"S0": {"name": "cluster-ss3", "usage": 0, "rejected": 0}}}
+    for n in range(2):
+        out[f"power-domain-cpu-cluster{n}"] = {"S0": {"name": "cluster-cl5", "usage": 0,
+                                                      "rejected": 0}}
+    return out
+
+
+class FakeHolder:
+    def __init__(self):
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return 0
+
+
 class FixedFrequency(Folder):
     def test_freq_spec(self):
         self.assertEqual(lt.freq_spec("max"), "max")
@@ -367,6 +387,67 @@ class IdleStates(Folder):
         self.assertEqual(printed["cpus"]["cpu0"]["state0"]["disable"], 0)
 
 
+class LaptopReaders(Folder):
+    def test_genpd_reading(self):
+        root = self.dir / "pm_genpd"
+        desc = "State  Latency(us)  Residency(us)  Name\nS0     {}  {}  {}\n"
+        table = ("State  Time(ms)       Usage      Rejected   Above      Below      S2idle\n"
+                 "S0     46002          {}       {}        4365       0          0\n")
+        for name, state, usage, rejected in (
+                ("power-domain-system", "7200 10150 cluster-ss3", 5587, 560),
+                ("power-domain-cpu-cluster0", "4000 9000 cluster-cl5", 7361, 117),
+                ("power-domain-cpu3", "0 0 cpu", 1, 0), ("cx", "", 0, 0)):
+            (root / name).mkdir(parents=True)
+            (root / name / "idle_states_desc").write_text(desc.format(*state.split()) if state
+                                                          else "")
+            (root / name / "idle_states").write_text(table.format(usage, rejected))
+        old, lt.GENPD = lt.GENPD, root
+        self.addCleanup(setattr, lt, "GENPD", old)
+        self.assertEqual(lt.laptop_genpd_read()["domains"], {
+            "power-domain-system": {"S0": {"name": "cluster-ss3", "usage": 5587,
+                                           "rejected": 560}},
+            "power-domain-cpu-cluster0": {"S0": {"name": "cluster-cl5", "usage": 7361,
+                                                 "rejected": 117}}})
+        lt.GENPD = self.dir / "none"
+        with self.assertRaises(SystemExit):
+            lt.laptop_genpd_read()
+
+    def test_latency_holder_writes_and_holds(self):
+        device = self.dir / "cpu_dma_latency"
+        device.write_bytes(lt.struct.pack("i", 2000000000))
+        old, lt.LATENCY = lt.LATENCY, device
+        self.addCleanup(setattr, lt, "LATENCY", old)
+        signals = {s: lt.signal.getsignal(s) for s in (lt.signal.SIGTERM, lt.signal.SIGHUP)}
+        for sig, handler in signals.items():
+            self.addCleanup(lt.signal.signal, sig, handler)
+
+        class Gone:
+            """Standard output whose reader goes away after the first heartbeat."""
+            def __init__(self):
+                self.lines = []
+
+            def write(self, text):
+                if text == "held" and "held" in self.lines:
+                    raise BrokenPipeError
+                self.lines.append(text)
+
+            def flush(self):
+                pass
+        out, real = Gone(), sys.stdout
+        sys.stdout = out
+        try:
+            self.assertEqual(lt.laptop_latency(5000, beat=0.01), 0)
+        finally:
+            sys.stdout = real
+        self.assertEqual(json.loads(out.lines[0]), {"requested_us": 5000, "now_us": 5000})
+        self.assertEqual(lt.struct.unpack("i", device.read_bytes()[:4])[0], 5000)
+        self.assertIn("held", out.lines)
+        self.assertEqual(lt.latency_us("5000"), 5000)
+        for bad in ("-1", "x"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.latency_us(bad)
+
+
 class FakeRun(lt.Run):
     """A run whose laptop is a script: boot IDs answered in turn, no SSH."""
 
@@ -378,6 +459,25 @@ class FakeRun(lt.Run):
         self.releases = ["7.4.0-test"]
         self.freq_writes = []
         self.cpuidle, self.idle_boot, self.idle_writes = cpuidle(), BOOT_A, []
+        self.genpd, self.watchdog, self.holders = genpd(), "0", []
+        self.latency_now = None         # what the laptop reads back; None: as asked
+
+    def latency_holder(self, us):
+        self.holders.append(FakeHolder())
+        return self.holders[-1], {"requested_us": us,
+                                  "now_us": us if self.latency_now is None else self.latency_now}
+
+    def genpd_script(self):
+        """Each call counts 5 entries into each cluster state, none into the system state, and
+        1 rejection of each."""
+        for domain, states in self.genpd.items():
+            for info in states.values():
+                info["usage"] += 0 if domain.endswith("system") else 5
+                info["rejected"] += 1
+        return json.loads(json.dumps({"boot": self.idle_boot, "domains": self.genpd}))
+
+    def bootstatus(self):
+        return self.watchdog
 
     def kernel_release(self):
         return self.releases[0]
@@ -408,6 +508,7 @@ class FakeRun(lt.Run):
     def reboot(self, boot=BOOT_B):
         """A boot restores the default limits and idle states."""
         self.cpufreq, self.cpuidle, self.idle_boot = cpufreq(), cpuidle(), boot
+        self.genpd = genpd()
 
     def pmic(self):
         return lt.decode_pmic({"boot": self.answers[0],
@@ -447,7 +548,9 @@ class ResetDetection(Folder):
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events],
-                         ["streams-stopped", "reset", "kernel", "pmic"])
+                         ["streams-stopped", "reset", "kernel", "pmic", "watchdog",
+                          "domain-usage"])
+        self.assertEqual(events[4]["bootstatus"], 0)
         self.assertEqual(events[2]["release"], "7.4.0-test")
         reset = events[1]
         self.assertEqual((reset["boot_before"], reset["boot_after"]), (BOOT_A, BOOT_B))
@@ -489,10 +592,10 @@ class ResetDetection(Folder):
         self.assertEqual(run.cpufreq, cpufreq())
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
-            "freq-set", "streams-stopped", "reset", "kernel", "pmic", "freq-set",
-            "freq-restored"])
+            "freq-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "freq-set",
+            "domain-usage", "freq-restored"])
         self.assertEqual(events[3]["release"], "7.4.0-other")
-        self.assertEqual((events[5]["why"], events[5]["ok"]), ("reset", True))
+        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
         self.assertEqual(events[0]["before_khz"]["policy6"], [355200, 4032000])
 
     def test_no_freq_writes_nothing(self):
@@ -522,9 +625,9 @@ class ResetDetection(Folder):
                                               "cpu3/state1=1")
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
-            "idle-set", "streams-stopped", "reset", "kernel", "pmic", "idle-set",
-            "idle-restored"])
-        first, again = events[0], events[5]
+            "idle-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "idle-set",
+            "domain-usage", "idle-restored"])
+        first, again = events[0], events[6]
         self.assertEqual((first["why"], first["ok"], first["disabled"], first["cpus"]),
                          ("start", True, ["state1"], 4))
         self.assertEqual(first["names"], {"state0": "WFI", "state1": "cpu-sleep-0"})
@@ -562,6 +665,46 @@ class ResetDetection(Folder):
         self.assertIn("--idle-cpus: CPUs 4-5 have no cpuidle states",
                       lt.read_events(self.dir)[0]["error"])
         self.assertEqual(run.idle_writes, [])
+
+    def test_reset_holds_latency_again_and_reads_bootstatus(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.latency_us, run.watchdog = 5000, "32"
+        run.hold_latency("start")
+        first = run.holders[0]
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertTrue(first.killed)
+        self.assertEqual(len(run.holders), 2)
+        run.release_latency()
+        self.assertTrue(run.holders[1].killed)
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "latency-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+            "latency-set", "domain-usage", "latency-released"])
+        self.assertEqual((events[0]["why"], events[0]["now_us"], events[0]["ok"]),
+                         ("start", 5000, True))
+        self.assertEqual(events[5]["bootstatus"], 32)
+        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual(events[7]["boot"], BOOT_B)
+
+    def test_latency_start_failures(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.latency_us, run.latency_now = 5000, 0       # another holder asks for less
+        with self.assertRaises(lt.Failure):
+            run.hold_latency("start")
+        run.hold_latency("reset")                       # after a reset, an event only
+        run.latency_holder = lambda us: (_ for _ in ()).throw(lt.Failure("no reading"))
+        with self.assertRaises(lt.Failure):
+            run.hold_latency("start")
+        run.watchdog = "x"
+        run.read_bootstatus()
+        events = lt.read_events(self.dir)
+        self.assertEqual([(e["kind"], e.get("ok"), e.get("error")) for e in events], [
+            ("latency-set", False, None), ("latency-set", False, None),
+            ("latency-set", None, "no reading"), ("watchdog", None,
+                                                  "invalid literal for int() with base 10: 'x'")])
 
     def test_idle_start_failures(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
@@ -649,9 +792,10 @@ class PhaseRun(Folder):
         self.assertEqual(lt.run_phase(run, "bursts", 60, "bursts run 1"), "done")
         events = [e for e in lt.read_events(self.dir) if e["kind"] != "load"]
         self.assertEqual([(e["kind"], e["phase"]) for e in events[1:]], [
-            ("idle-usage", "bursts run 1"), ("phase-start", "bursts run 1"),
-            ("phase-end", "bursts run 1"), ("idle-usage", "bursts run 1 idle")])
-        self.assertEqual(lt.idle_usage([events[1], events[-1]]),
+            ("idle-usage", "bursts run 1"), ("domain-usage", "bursts run 1"),
+            ("phase-start", "bursts run 1"), ("phase-end", "bursts run 1"),
+            ("idle-usage", "bursts run 1 idle"), ("domain-usage", "bursts run 1 idle")])
+        self.assertEqual(lt.idle_usage([events[1], events[-2]]),
                          ({"state0": 40, "state1": 0}, False))
 
 
@@ -693,7 +837,7 @@ class UptimeWait(Folder):
         run = self.run_of(UptimeRun(self.dir, 5000.0))
         self.assertEqual(run.wait_uptime(3600, "bursts run 1"), "done")
         self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
-                                        "pmic", "uptime-reached"])
+                                        "pmic", "watchdog", "domain-usage", "uptime-reached"])
         events = lt.read_events(self.dir)
         self.assertEqual((events[0]["uptime_s"], events[0]["phase"]),
                          (5000.0, "bursts run 1 wait"))
@@ -713,9 +857,10 @@ class UptimeWait(Folder):
         run = self.run_of(UptimeRun(self.dir, 5000.0, resets_at=[52.0]))
         self.assertEqual(run.wait_uptime(120, "bursts run 2"), "done")
         self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
-                                        "pmic", "streams-stopped", "reset", "kernel", "pmic",
+                                        "pmic", "watchdog", "domain-usage", "streams-stopped",
+                                        "reset", "kernel", "pmic", "watchdog", "domain-usage",
                                         "uptime-reached"])
-        reset = lt.read_events(self.dir)[6]
+        reset = lt.read_events(self.dir)[8]
         self.assertEqual((reset["phase"], reset["uptime_s"], reset["boot_after"]),
                          ("bursts run 2 wait", 52.0, BOOT_C))
 
@@ -860,6 +1005,19 @@ class Commands(Folder):
             sys.stderr.close()
             sys.stderr = old
         self.assertIn("--idle-cpus needs --idle wfi", (self.dir / "stderr").read_text())
+
+    def test_repeat_passes_latency_on(self):
+        self.assertEqual(lt.main(["repeat", "--times", "2", "--phase", "bursts", "--uptime",
+                                  "120", "--latency", "5000"]), 0)
+        self.assertEqual(len(self.run.holders), 1)
+        self.assertTrue(self.run.holders[0].killed)
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["latency"], 5000)
+        self.assertEqual([e["kind"] for e in events if e["kind"].startswith("latency")],
+                         ["latency-set", "latency-released"])
+        text = lt.summary(self.run.dir)
+        self.assertIn("CPU latency limit (--latency 5000): held, reads 5000 us\n", text)
+        self.assertIn("repeat, 2 runs, --uptime 120 --latency 5000:\n", text)
 
     def test_run_waits_once(self):
         self.assertEqual(lt.main(["run", "--phase", "cpu", "--phase", "bursts", "--uptime",
@@ -1233,6 +1391,39 @@ class Summary(Folder):
         run.close()
         self.assertIn("  CPU groups: policy0 (CPUs 0-1) idle states as before, "
                       "policy2 (CPUs 2-3) WFI only\n", lt.summary(self.dir / "two"))
+
+    def test_domain_entries_and_bootstatus(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  latency=5000)
+        run.latency_us = 5000
+        run.hold_latency("start")
+        run.kernel.write(f"2026-12-01T10:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        run.phase = "bursts"
+        run.read_domains()
+        run.event("phase-start", phase="bursts", seconds=1800, uptime_s=121.0)
+        run.read_domains()
+        run.take_sample(sample())
+        run.event("reset", phase="bursts", last_sample=run.last_time, uptime_s=134.0,
+                  boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+        run.reboot()
+        run.watchdog = "0"
+        run.read_bootstatus()
+        run.hold_latency("reset")
+        run.read_domains()
+        run.phase = "bursts idle"
+        run.read_domains()
+        run.release_latency()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("  domain idle entries: system cluster-ss3 0 (rejected 2), "
+                      "cpu-cluster0 cluster-cl5 10 (rejected 2), cpu-cluster1 cluster-cl5 10 "
+                      "(rejected 2); not counted before a reset\n", text)
+        self.assertIn("  latency limit held again: ok\n"
+                      "  watchdog bootstatus: 0 (not the watchdog)\n", text)
+        run.event("domain-usage", phase="cpu", error="pm_genpd on the laptop failed")
+        self.assertEqual(lt.domain_usage_lines(lt.read_events(self.dir), ("cpu",)), [])
 
     def test_idle_not_set(self):
         run = lt.Run(self.dir, "tester")

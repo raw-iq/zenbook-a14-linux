@@ -20,6 +20,8 @@ Commands:
                                                    (WFI) on every CPU for the run
   run ... --idle wfi --idle-cpus LIST              the same, only on the CPUs listed (a
                                                    kernel CPU list such as 0-5,12)
+  run ... --latency US                             hold the CPU latency limit at US
+                                                   microseconds for the run
   repeat --times N [run options]                   the same run N times in one run directory
   sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
                                                    run one phase once per floor, in one run
@@ -28,7 +30,8 @@ Commands:
   pmic                                             print the PMIC's power-on and reset record
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
-the PMIC reader, the cpufreq reader and writer and the cpuidle reader and writer.
+the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
+domain idle state reader and the CPU latency limit holder.
 """
 
 import argparse
@@ -39,6 +42,7 @@ import json
 import os
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -63,6 +67,10 @@ STRESS = ["stress-ng", "--cpu", "0", "--cpu-method", "matrixprod", "--quiet"]
 COLUMNS = ["time", "phase", "boot_id", "uptime_s", "load1"]
 CPUFREQ = Path("/sys/devices/system/cpu/cpufreq")
 CPUS = Path("/sys/devices/system/cpu")      # cpuN/cpuidle/stateM/{name,disable,usage}
+GENPD = Path("/sys/kernel/debug/pm_genpd")  # <domain>/idle_states and idle_states_desc
+DOMAINS = ("power-domain-system", "power-domain-cpu-cluster*")   # the domains counted
+LATENCY = Path("/dev/cpu_dma_latency")      # the CPU latency QoS limit, a 32-bit microseconds
+WATCHDOG = Path("/sys/class/watchdog/watchdog0/bootstatus")
 FREQ_SLACK = 0.01   # a policy more than 1 % below its floor or above its cap has left them
 FREQ_SETTLE = 5     # seconds for written cpufreq limits to take effect
 FREQ_LIST = 10      # departures from the limits listed per phase in the summary
@@ -206,6 +214,60 @@ def laptop_idle(argv):
             (CPUS / cpu / "cpuidle" / state / "disable").write_text(value)
     print(json.dumps(laptop_idle_read()), flush=True)
     return 0
+
+
+def genpd_table(text):
+    """The rows of a pm_genpd table (a header line, then one line per state) as dicts of the
+    header's columns."""
+    lines = [line.split() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    head = lines[0]
+    return [dict(zip(head, row)) for row in lines[1:] if len(row) >= len(head)]
+
+
+def laptop_genpd_read():
+    """{"boot", "domains": {domain: {state: {"name", "usage", "rejected"}}}} from the
+    pm_genpd debugfs of the system and cluster domains."""
+    domains = {}
+    for pattern in DOMAINS:
+        for folder in sorted(GENPD.glob(pattern)):
+            names = {row["State"]: row.get("Name", "?")
+                     for row in genpd_table(read(folder / "idle_states_desc"))}
+            domains[folder.name] = {row["State"]: {"name": names.get(row["State"], "?"),
+                                                   "usage": int(row["Usage"]),
+                                                   "rejected": int(row["Rejected"])}
+                                    for row in genpd_table(read(folder / "idle_states"))}
+    if not domains:
+        raise SystemExit(f"no {' or '.join(DOMAINS)} under {GENPD}")
+    return {"boot": read("/proc/sys/kernel/random/boot_id"), "domains": domains}
+
+
+def laptop_genpd():
+    """`_genpd` (root): print the domain idle state reading."""
+    print(json.dumps(laptop_genpd_read()), flush=True)
+    return 0
+
+
+def laptop_latency(us, beat=1.0):
+    """`_latency US` (root): hold the CPU latency limit at US microseconds while this runs.
+    Prints {"requested_us", "now_us"} and then a line every beat seconds; the limit is held
+    until a line cannot be written (the SSH connection is gone) or a signal ends it."""
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    with open(LATENCY, "r+b", buffering=0) as holder:
+        holder.write(struct.pack("i", us))
+        with open(LATENCY, "rb") as current:
+            now = struct.unpack("i", current.read(4))[0]
+        try:
+            print(json.dumps({"requested_us": us, "now_us": now}), flush=True)
+            while True:
+                time.sleep(beat)
+                print("held", flush=True)
+        except (BrokenPipeError, OSError):
+            return 0
 
 
 def laptop_pmic():
@@ -533,6 +595,17 @@ def cpu_ranges(numbers):
     return ",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in ranges)
 
 
+def latency_us(text):
+    """A --latency argument: microseconds, 0 or more."""
+    try:
+        us = int(text)
+    except ValueError:
+        us = -1
+    if us < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a latency in microseconds")
+    return us
+
+
 def freq_spec(text):
     """A --freq, --floor or --cap argument: "max" or a frequency in kHz."""
     if text == "max":
@@ -739,6 +812,8 @@ class Run:
         self.idle_cpus = None       # --idle-cpus: [CPU numbers] or None for every CPU
         self.idle_before = {}       # {cpu: {state: disable}} before the run
         self.idle_wanted = {}       # {cpu: {state: disable}} the run writes
+        self.latency_us = None      # --latency: microseconds or None
+        self.holder = None          # the SSH process holding the latency limit
         self.departures = 0
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
@@ -932,6 +1007,88 @@ class Run:
             return
         self.event("idle-restored", restored=settings, ok=ok)
 
+    def latency_holder(self, us):
+        """(the process holding the limit on the laptop, its first reading)."""
+        holder = self.remote(f"sudo python3 -I - _latency {us}")
+        first = []
+        got = threading.Event()
+
+        def drain():
+            for line in holder.stdout:
+                if not first:
+                    try:
+                        reading = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(reading, dict):
+                        first.append(reading)
+                        got.set()
+            got.set()
+        threading.Thread(target=drain, daemon=True).start()
+        got.wait(60)
+        if not first:
+            holder.kill()
+            raise Failure("the latency holder on the laptop printed no reading")
+        return holder, first[0]
+
+    def hold_latency(self, why):
+        """Hold the --latency limit on the laptop (again after a reset). A failure is an
+        error at the start and an event after a reset."""
+        if self.latency_us is None:
+            return
+        self.release_latency(quiet=True)
+        try:
+            self.holder, reading = self.latency_holder(self.latency_us)
+        except Failure as error:
+            self.event("latency-set", phase=self.phase, why=why, error=str(error))
+            if why not in ("reset", "reboot"):
+                raise
+            return
+        ok = reading.get("now_us") == self.latency_us
+        self.event("latency-set", phase=self.phase, why=why, requested_us=self.latency_us,
+                   now_us=reading.get("now_us"), ok=ok)
+        if not ok and why not in ("reset", "reboot"):
+            raise Failure(f"CPU latency limit not taken: asked {self.latency_us} us, reads "
+                          f"{reading.get('now_us')} us")
+
+    def release_latency(self, quiet=False):
+        """End the holder: the limit goes when its SSH connection does."""
+        if self.holder is None:
+            return
+        self.holder.kill()
+        try:
+            self.holder.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
+        self.holder = None
+        if not quiet:
+            self.event("latency-released")
+
+    def genpd_script(self):
+        """The power domain idle state reading on the laptop."""
+        return self.root_script("pm_genpd", "_genpd")
+
+    def read_domains(self):
+        """Record the system and cluster domains' idle state counts."""
+        try:
+            reading = self.genpd_script()
+        except Failure as error:
+            self.event("domain-usage", phase=self.phase, error=str(error))
+            return
+        self.event("domain-usage", phase=self.phase, boot=reading["boot"],
+                   domains=reading["domains"])
+
+    def bootstatus(self):
+        return self.laptop(f"cat {WATCHDOG}", timeout=20).strip()
+
+    def read_bootstatus(self):
+        """Record the watchdog's bootstatus after a reset (nonzero: the watchdog reset)."""
+        try:
+            text = self.bootstatus()
+            self.event("watchdog", phase=self.phase, bootstatus=int(text))
+        except (Failure, ValueError) as error:
+            self.event("watchdog", phase=self.phase, error=str(error))
+
     def read_pmic(self):
         """Read the PMIC's PON log into events.log."""
         try:
@@ -1095,8 +1252,11 @@ class Run:
             self.uptime = None
             self.event("kernel", phase=phase, release=self.kernel_release(), boot_id=boot)
             self.read_pmic()
+            self.read_bootstatus()
             self.fix_freq(name)
             self.fix_idle(name)
+            self.hold_latency(name)
+            self.read_domains()
         self.start_streams(boot)
         return kind
 
@@ -1138,6 +1298,7 @@ def run_phase(run, name, seconds, label=None):
         device = found[1]
     run.phase = name
     run.read_idle_usage()
+    run.read_domains()
     run.event("phase-start", phase=name, seconds=seconds, uptime_s=run.uptime)
     load = run.remote(f"sudo python3 -I - _load {kind} {seconds} {device}")
 
@@ -1157,6 +1318,7 @@ def run_phase(run, name, seconds, label=None):
         result = "lost" if idle == "lost" else result
         if idle != "lost":
             run.read_idle_usage()
+            run.read_domains()
     return result
 
 
@@ -1201,6 +1363,7 @@ def load_run(args, steps, cap, extra):
     run.floor_spec, run.cap_spec = steps[0][2], cap
     run.idle_spec = getattr(args, "idle", None)
     run.idle_cpus = getattr(args, "idle_cpus", None)
+    run.latency_us = getattr(args, "latency", None)
     if run.idle_cpus is not None and run.idle_spec is None:
         raise Failure("--idle-cpus needs --idle wfi")
     boot = run.boot_id()
@@ -1211,7 +1374,8 @@ def load_run(args, steps, cap, extra):
     run.event("start", phases=[label for _, label, _, _ in steps], minutes=args.minutes,
               note=args.note or "", floor=steps[0][2] or "", cap=cap or "", uptime=uptime or "",
               idle=run.idle_spec or "",
-              idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "", **extra,
+              idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "",
+              latency=run.latency_us if run.latency_us is not None else "", **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
@@ -1220,6 +1384,7 @@ def load_run(args, steps, cap, extra):
     try:
         run.fix_freq("start")
         run.fix_idle("start")
+        run.hold_latency("start")
         run.start_streams(boot)
         run.watch(time.monotonic() + 10)
         for name, label, floor, wait in steps:
@@ -1237,11 +1402,13 @@ def load_run(args, steps, cap, extra):
         run.stop_streams()
         try:
             run.laptop("sudo pkill -f '^python3 -I - _load'; sudo pkill -x stress-ng; "
-                       "sudo pkill -x vkmark", timeout=20, check=False)
+                       "sudo pkill -x vkmark; sudo pkill -f '^python3 -I - _latency'",
+                       timeout=20, check=False)
         except Failure:
             pass
         run.restore_freq()
         run.restore_idle()
+        run.release_latency()
         run.close()
         text = summary(folder)
         (folder / "summary.txt").write_text(text)
@@ -1284,6 +1451,7 @@ def summary(folder):
         lines.append(f"note: {start['note']}")
     lines += limit_lines(events, start)
     lines += idle_lines(events, start)
+    lines += latency_lines(events, start)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
         lines += ["", f"{name}: {phase_title(name)}"]
@@ -1319,6 +1487,7 @@ def summary(folder):
             lines.append(f"  started at uptime {began['uptime_s']:.0f} s")
         lines += departure_lines([e for e in events if e.get("phase") in parts])
         lines += idle_usage_lines(events, (name, name + " idle"))
+        lines += domain_usage_lines(events, (name, name + " idle"))
         stopped = {}
         for event in events:
             if event["kind"] == "streams-stopped":
@@ -1337,7 +1506,9 @@ def summary(folder):
                 lines += reset_lines(event, rows, kernel, after(events, event, "pmic"),
                                      after(events, event, "kernel"),
                                      after(events, event, "freq-set"),
-                                     after(events, event, "idle-set"))
+                                     after(events, event, "idle-set"),
+                                     after(events, event, "latency-set"),
+                                     after(events, event, "watchdog"))
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -1472,6 +1643,53 @@ def idle_usage_lines(events, parts):
     return out
 
 
+def latency_lines(events, start):
+    """The CPU latency limit the run held."""
+    if start.get("latency") in (None, ""):
+        return []
+    head = f"CPU latency limit (--latency {start['latency']})"
+    first = next((e for e in events if e["kind"] == "latency-set"), None)
+    if first is None or "error" in first:
+        return [f"{head}: not held: {(first or {}).get('error', 'no latency-set event')}"]
+    out = [f"{head}: held, reads {first['now_us']} us"
+           + ("" if first["ok"] else " (NOT the limit asked)")]
+    if not any(e["kind"] == "latency-released" for e in events):
+        out.append("  latency limit not released at the end")
+    return out
+
+
+def short_domain(domain):
+    return domain.removeprefix("power-domain-")
+
+
+def domain_usage_lines(events, parts):
+    """A phase's entries (and rejections) of each domain idle state, from the readings at its
+    start, after its resets and at the end of its idle, counted within a boot."""
+    readings = [e for e in events if e["kind"] == "domain-usage" and e.get("phase") in parts
+                and "domains" in e]
+    if not readings:
+        return []
+    names, usage, rejected = {}, [], []
+    for reading in readings:
+        flat_usage, flat_rejected = {}, {}
+        for domain, states in reading["domains"].items():
+            for state, info in states.items():
+                key = (domain, state)
+                names.setdefault(key, info["name"])
+                flat_usage[key], flat_rejected[key] = info["usage"], info["rejected"]
+        usage.append({"boot": reading["boot"], "usage": flat_usage})
+        rejected.append({"boot": reading["boot"], "usage": flat_rejected})
+    entries, gap = idle_usage(usage)
+    if entries is None:
+        return ["  domain idle entries: not counted (no two readings on one boot)"]
+    refused, _ = idle_usage(rejected)
+    return ["  domain idle entries: " + ", ".join(
+        f"{short_domain(domain)} {names[(domain, state)]} {count} "
+        f"(rejected {refused.get((domain, state), 0)})"
+        for (domain, state), count in entries.items())
+        + ("; not counted before a reset" if gap else "")]
+
+
 def step_limits(events, name):
     """The limits a sweep step ran with: the last freq-set before its phase-start."""
     current = None
@@ -1532,7 +1750,8 @@ def repeat_lines(events, start):
     first reset and the uptime at every reset."""
     times = start["repeat"]
     options = " ".join(f"--{o.replace('_', '-')} {start[o]}"
-                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus") if start.get(o))
+                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus", "latency")
+                       if start.get(o))
     lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
     firsts, uptimes, waiting = [], [], []
     for k in range(1, times + 1):
@@ -1604,7 +1823,8 @@ def after(events, event, kind):
     return None
 
 
-def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=None):
+def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=None,
+                latency=None, watchdog=None):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -1632,6 +1852,15 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=No
             out.append("  idle states written again: " + (
                 f"failed: {idle['error']}" if "error" in idle else
                 "ok" if idle["ok"] else f"NOT TAKEN, reads {idle['now']}"))
+        if latency is not None:
+            out.append("  latency limit held again: " + (
+                f"failed: {latency['error']}" if "error" in latency else
+                "ok" if latency["ok"] else f"NOT TAKEN, reads {latency['now_us']} us"))
+        if watchdog is not None:
+            out.append("  watchdog bootstatus: " + (
+                f"not read: {watchdog['error']}" if "error" in watchdog else
+                f"{watchdog['bootstatus']} ("
+                + ("the watchdog caused it)" if watchdog["bootstatus"] else "not the watchdog)")))
         if pmic is None:
             out.append("  PMIC: no reading after this reset")
         elif "error" in pmic:
@@ -1668,6 +1897,10 @@ def main(argv=None):
         return laptop_freq(argv[1:])
     if argv[:1] == ["_idle"]:
         return laptop_idle(argv[1:])
+    if argv[:1] == ["_genpd"]:
+        return laptop_genpd()
+    if argv[:1] == ["_latency"]:
+        return laptop_latency(int(argv[1]))
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1698,6 +1931,9 @@ def main(argv=None):
                              help="with --idle wfi: only these CPUs, a kernel CPU list such "
                                   "as 0-5,12 (all by default); the others keep their idle "
                                   "states")
+        command.add_argument("--latency", type=latency_us, metavar="US",
+                             help="hold the CPU latency limit (/dev/cpu_dma_latency) at US "
+                                  "microseconds for the run")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "
