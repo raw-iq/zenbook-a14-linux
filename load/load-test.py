@@ -1452,6 +1452,7 @@ def summary(folder):
     lines += limit_lines(events, start)
     lines += idle_lines(events, start)
     lines += latency_lines(events, start)
+    lines += domain_names_lines(events)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
         lines += ["", f"{name}: {phase_title(name)}"]
@@ -1660,6 +1661,33 @@ def latency_lines(events, start):
 
 def short_domain(domain):
     return domain.removeprefix("power-domain-")
+
+
+def domain_names(reading):
+    """{domain: [state names]} of a domain idle state reading."""
+    return {domain: [info["name"] for _, info in sorted(states.items())]
+            for domain, states in reading["domains"].items()}
+
+
+def names_text(names):
+    return "; ".join(f"{short_domain(domain)} {', '.join(states) or 'none'}"
+                     for domain, states in names.items())
+
+
+def domain_names_lines(events):
+    """The domains' idle state names from the first domain reading, and each later reading
+    whose names differ, so the summary shows which device tree the run ran on."""
+    readings = [e for e in events if e["kind"] == "domain-usage" and "domains" in e]
+    if not readings:
+        return []
+    first = domain_names(readings[0])
+    out = [f"domain idle states: {names_text(first)}"]
+    for reading in readings[1:]:
+        names = domain_names(reading)
+        if names != first:
+            out.append(f"  DIFFERENT at {reading['time']} ({reading.get('phase', '?')}): "
+                       f"{names_text(names)}")
+    return out
 
 
 def domain_usage_lines(events, parts):

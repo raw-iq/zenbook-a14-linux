@@ -1425,6 +1425,34 @@ class Summary(Folder):
         run.event("domain-usage", phase="cpu", error="pm_genpd on the laptop failed")
         self.assertEqual(lt.domain_usage_lines(lt.read_events(self.dir), ("cpu",)), [])
 
+    def test_domain_state_names(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A)
+        run.phase = "bursts"
+        run.read_domains()
+        run.read_domains()
+        text = lt.summary(self.dir)
+        self.assertIn("domain idle states: system cluster-ss3; cpu-cluster0 cluster-cl5; "
+                      "cpu-cluster1 cluster-cl5\n", text)
+        self.assertNotIn("DIFFERENT", text)
+        cl4 = {"name": "cluster-cl4", "usage": 0, "rejected": 0}
+        for n in range(2):
+            states = run.genpd[f"power-domain-cpu-cluster{n}"]
+            states["S1"] = states["S0"]
+            states["S0"] = dict(cl4)
+        run.phase = "bursts idle"
+        run.read_domains()
+        run.close()
+        events = lt.read_events(self.dir)
+        lines = lt.domain_names_lines(events)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1], f"  DIFFERENT at {events[-1]['time']} (bursts idle): "
+                         "system cluster-ss3; cpu-cluster0 cluster-cl4, cluster-cl5; "
+                         "cpu-cluster1 cluster-cl4, cluster-cl5")
+        run.event("domain-usage", phase="cpu", error="pm_genpd on the laptop failed")
+        self.assertEqual(len(lt.domain_names_lines(lt.read_events(self.dir))), 2)
+        self.assertEqual(lt.domain_names_lines([]), [])
+
     def test_idle_not_set(self):
         run = lt.Run(self.dir, "tester")
         run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
