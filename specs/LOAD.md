@@ -177,6 +177,29 @@ without a reboot: 5000 us allows `cpu-sleep-0` (500) and CL5 (4000) but not SS3 
 - After each reset the run reads `/sys/class/watchdog/watchdog0/bootstatus`, and the summary
   gives it under the reset: nonzero means the watchdog caused it.
 
+## Cluster idle state CL4
+
+Test 9 stopped the resets by keeping the clusters out of CL5. The firmware's ACPI tables offer
+Windows two cluster states on every cluster, CL4 (`0x01000044`, residency 2500 us, wake latency
+500 us) and CL5 (`0x01000054`), and Windows on this laptop does not reset. The device tree for
+this SoC has only CL5, so a Linux cluster that goes idle has no other state to enter. The X1E
+device tree has CL4 below CL5. Two device tree variants of the released kernel test whether CL4
+changes the resets; they need a new device tree blob, not a new kernel.
+
+- Variant A, CL4 only: a domain idle state `cluster_cl4` (`compatible = "domain-idle-state"`,
+  `idle-state-name = "cluster-cl4"`, `arm,psci-suspend-param = <0x01000044>`, entry latency
+  350 us, exit latency 500 us, minimum residency 2500 us, the X1E values), and each cluster
+  domain's `domain-idle-states` set to `<&cluster_cl4>`. The firmware enters a system state only
+  when every cluster is in CL5, so SS3 is not entered.
+- Variant B, CL4 and CL5: the same `cluster_cl4` node, and each cluster domain's
+  `domain-idle-states` set to `<&cluster_cl4 &cluster_cl5>`, CL5 unchanged. This is the set the
+  firmware offers Windows.
+- The variant blob is built from the released kernel's source on the build machine, never on
+  the laptop, and installed in place of the released kernel's `/boot/dtb-<release>`, with the
+  original kept beside it and put back after the test. A reset then boots the same variant.
+- The summary lists the state names of each domain from the first domain reading, and marks
+  any later reading whose names differ, so a run shows which device tree it ran on.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -187,7 +210,8 @@ Tests run in their numbered order.
    `--floor` and `--cap` values for a policy from its available frequencies, the sweep summary, decoding PMIC PON log bytes
    (including a log that wraps between its two SDAMs), choosing and restoring the `--idle wfi`
    states for all CPUs or an `--idle-cpus` list, the `--latency` holder, reading the domain
-   idle state counts and the watchdog boot status, and the summary.
+   idle state counts and the watchdog boot status, the domain state names and a reading whose
+   names differ, and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -214,7 +238,12 @@ Tests run in their numbered order.
    if that resets too, test 8's run with `--idle wfi --idle-cpus L` once per cpufreq policy,
    where L is every CPU except that policy's, so `cpu-sleep-0` stays enabled on one policy at
    a time.
-10. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+10. **Unattended.** On the released kernel with variant A: `repeat --times 3 --phase bursts
+   --minutes 30 --uptime 120`. The summary shows CL4 entries on every cluster and no CL5 or SS3
+   entries, and says whether resets stop, against 3 of 3 at default (test 6).
+11. **Unattended.** The same with variant B. The summary shows CL4 and CL5 entries per cluster
+   and says whether resets stop. The original device tree blob is then put back.
+12. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
