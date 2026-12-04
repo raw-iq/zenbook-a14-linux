@@ -78,6 +78,8 @@ Each phase runs for `--minutes` (default 30), then 2 minutes idle.
    that is not llvmpipe; if there is none, the GPU does not render on this kernel, the phase is
    skipped and the summary says so.
 4. **CPU and GPU together:** phases 1 and 3 at once.
+5. **Idle:** no load, samples only. It runs only when named with `--phase idle`, not with all
+   phases.
 
 ## Fixed frequency
 
@@ -246,6 +248,35 @@ Rules for these runs:
   counted in the phase divided by the phase's seconds up to its end or its reset), next to the
   entry counts.
 
+Two more tests cover causes the variants do not:
+
+- **Clock requests to a cluster that is off:** `--freq max` stopped the resets with CL5 on
+  7.4-rc4 and rc5, and the 2.2 GHz cap cut them to 1 of 3. With fixed clocks Linux makes no clock
+  requests during the run. Variant A with `--freq max` tests whether clock requests while a
+  cluster is powered down are part of the trigger.
+- **USB-C plug events (#10):** turning a USB-C display plug over resets the laptop the same
+  silent way, and soccp handles USB-C. If the plug resets stop with cluster states kept off,
+  #10 and #12 share a cause. A phase `idle` (no load, samples only, for `--minutes`) gives the
+  owner a run to turn the plug over in; `--note` records what the owner does.
+
+## Reset capture
+
+The kernel log streamed over SSH and the samples stop 0 to 20 s before a reset, and pstore is
+empty, so the last seconds before a reset are missing. Two captures run in every run:
+
+- **netconsole:** at the start of the run and after every reset, the run loads `netconsole` on
+  the laptop and configures a target through configfs that sends every kernel message over UDP
+  to the Pi's address on the bench's USB network, with the console log level at 8 for the run
+  and the previous level restored at the end. The Pi writes the messages it receives, with its
+  own receive time, to `netconsole.log` in the run directory. netconsole sends from the
+  kernel's printk path without SSH or a user process, so it can carry messages that the SSH
+  stream loses. The summary shows, under each reset, the last 20 netconsole lines before it.
+- **Remoteproc dumps:** when the kernel log shows `crash detected in`, the run copies every
+  `/sys/class/devcoredump/devcd*/data` on the laptop to the run directory at once. The board
+  resets about 2 s after such a crash, so this is best effort; the summary says per crash
+  whether a dump was saved and its size. Dumps are firmware memory and stay on the Pi; they are
+  never committed or posted.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -258,7 +289,8 @@ Tests run in their numbered order.
    states for all CPUs or an `--idle-cpus` list, the `--latency` holder, reading the domain
    idle state counts and the watchdog boot status, the domain state names and a reading whose
    names differ, the `--freq min` values, the domain entries per second (including a phase
-   cut short by a reset), and the summary.
+   cut short by a reset), the netconsole configfs settings and the netconsole lines shown
+   before a reset, the trigger for copying remoteproc dumps, and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -299,14 +331,20 @@ Tests run in their numbered order.
 15. **Unattended.** Only if test 13 resets: test 10's `repeat` on the remoteproc variants, cdsp,
    adsp and soccp in that order, stopping at the first that has no reset. The summary names
    the remoteproc disabled and whether resets stop.
-16. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+16. **Unattended.** Variant A with `--freq max` added to test 10's `repeat`. The summary says
+   whether resets stop with the clocks fixed, against 3 of 3 for variant A.
+17. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
+18. **Owner.** On the released device tree, with a USB-C display connected: `run --phase idle
+   --minutes 10 --latency 1500`, during which the owner turns the display plug over 10 times,
+   about 30 s apart; then the same run without `--latency`. The Pi cannot turn a plug over, so
+   the owner does it, in the same session as test 17. The summary gives the resets in each run.
 
 ## Not in this test
 
-USB-C plug events (#10) are left to their own issue; if the load test resets the laptop, the two
-probably share a cause and #10 gets a note.
+USB-C plug events (#10) keep their own issue; test 18 only checks whether cluster states are
+part of them, and #10 gets a note with the result.
 
 Linux runs at EL1 under Qualcomm's hypervisor, which Windows replaces with Hyper-V. If tests
 12 to 15 leave the resets unexplained, booting Linux at EL2 is the next step; it changes how the
