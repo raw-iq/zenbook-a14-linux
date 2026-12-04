@@ -1794,8 +1794,8 @@ class Netconsole(Folder):
         out = self.dir / "net.log"
         with open(out, "w") as file:
             log = lt.NetconsoleLog(file)
-            log.feed(b"[  1.0] one\n[  1.1] tw", "T1")
-            log.feed(b"o\n", "T2")
+            self.assertEqual(log.feed(b"[  1.0] one\n[  1.1] tw", "T1"), ["[  1.0] one"])
+            self.assertEqual(log.feed(b"o\n", "T2"), ["[  1.1] two"])
             log.feed(b"[  1.2] three", "T3")
             log.flush()
             log.feed(b"", "T4")
@@ -1814,6 +1814,8 @@ class Netconsole(Folder):
         probe.close()
         run.start_receiver()
         sender = lt.socket.socket(lt.socket.AF_INET, lt.socket.SOCK_DGRAM)
+        crashes = []
+        run.kernel_line = crashes.append
         sender.sendto(b"[ 5.0] hello\n", ("127.0.0.1", lt.NETCONSOLE_PORT))
         sender.close()
         deadline = time.monotonic() + 5
@@ -1822,6 +1824,7 @@ class Netconsole(Folder):
             time.sleep(0.05)
         run.stop_receiver()
         self.assertTrue((self.dir / "netconsole.log").read_text().endswith(" [ 5.0] hello\n"))
+        self.assertEqual(crashes, ["[ 5.0] hello"])      # every line goes to the crash trigger
 
     def test_lines_shown_before_a_reset(self):
         run = lt.Run(self.dir, "tester")

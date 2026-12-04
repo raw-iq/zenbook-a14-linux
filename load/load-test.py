@@ -900,9 +900,10 @@ class NetconsoleLog:
         self.file, self.partial, self.when = file, "", None
 
     def feed(self, data, when):
+        """Write the lines a datagram completes; returns them."""
         text = data.decode("utf-8", errors="replace")
         if not text:
-            return
+            return []
         if not self.partial:
             self.when = when
         *lines, self.partial = (self.partial + text).split("\n")
@@ -910,6 +911,7 @@ class NetconsoleLog:
             self.file.write(f"{self.when} {line.rstrip(chr(13))}\n")
             self.when = when
         self.file.flush()
+        return [line.rstrip() for line in lines]
 
     def flush(self):
         if self.partial:
@@ -1280,7 +1282,9 @@ class Run:
             except OSError:
                 return
             with self.lock:
-                self.netlog.feed(data, utc())
+                lines = self.netlog.feed(data, utc())
+            for line in lines:
+                self.kernel_line(line)
 
     def stop_receiver(self):
         receiver, self.receiver = self.receiver, None
@@ -1323,8 +1327,8 @@ class Run:
         self.event("netconsole-off", ok="error" not in reading, **reading)
 
     def kernel_line(self, line):
-        """Copy the devcoredumps when a kernel log line reports a remoteproc crash, once per
-        crash line and boot."""
+        """Copy the devcoredumps when a kernel log line (from dmesg or netconsole) reports a
+        remoteproc crash, once per crash line and boot."""
         name, boot = crashed(line), self.boot
         if name is None or (boot, line) in self.crashes:
             return
