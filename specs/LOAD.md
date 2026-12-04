@@ -244,9 +244,14 @@ Rules for these runs:
   Cluster idle state CL4), one at a time, with the original blob put back after each test.
 - `--freq min` sets every policy's `scaling_min_freq` and `scaling_max_freq` to its
   `cpuinfo_min_freq`, the counterpart of `--freq max`.
+- No reading can be taken after a reset on the boot that reset, so the run also reads the
+  domain counts every 10 s over one SSH connection for the whole run and records the last of
+  these readings before each reset. It also reads them at the end of each phase's load, before
+  the idle.
 - The summary gives, per phase and per domain state, the entries per second (the entries
-  counted in the phase divided by the phase's seconds up to its end or its reset), next to the
-  entry counts.
+  counted in the phase divided by the seconds they were counted over: from the phase start to
+  its end, or to the last reading before its reset), next to the entry counts. The idle after
+  the phase gets a line of its own.
 
 Two more tests cover causes the variants do not:
 
