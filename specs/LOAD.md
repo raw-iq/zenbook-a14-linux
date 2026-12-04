@@ -200,6 +200,52 @@ changes the resets; they need a new device tree blob, not a new kernel.
 - The summary lists the state names of each domain from the first domain reading, and marks
   any later reading whose names differ, so a run shows which device tree it ran on.
 
+## Cluster entry rate
+
+Variants A and B both reset in 3 of 3 runs, so any cluster state causes the resets, not CL5
+alone. Every one of those resets was a PS_HOLD reset with no PMIC fault and a watchdog boot
+status of 0: the SoC reset itself, and no rail fault reached the PMIC. In one run TZ
+force-stopped soccp ("TZ force stop"), then the adsp and cdsp reported a fatal error from TZ,
+2 s before the reset.
+
+Windows on this laptop enters CL4 and CL5 on every cluster and runs the same bursts without a
+reset. A Windows power trace of 2 minutes idle, 2 minutes of bursts and 2 minutes idle counted
+about 100 to 230 cluster-state entries a second per cluster at idle and 60 to 90 in bursts. That
+boot had made 10.2 million cluster entries in 7 hours without a reset. Linux in test 10 made
+about 9,700 a second across the three clusters (1.85 million by the reset at uptime 190 s), so
+an idle period on Linux lasts 100 to 600 us on average. The genpd governor checks a domain
+state's minimum residency against the next timer only, so it enters a cluster state even when
+an interrupt ends the idle period long before the residency.
+
+The tests below separate the possible causes, cheapest first:
+
+- **Lost timer:** neither this device tree nor the X1E one marks `cpu-sleep-0` with
+  `local-timer-stop`, so Linux assumes each CPU's arch timer keeps running while its cluster is
+  off. If it stops, a CPU can sleep through a deadline. Variant D is variant A with
+  `local-timer-stop;` added to `cpu_c4`; Linux then wakes the CPUs through the broadcast timer
+  (`arm,armv7-timer-mem`, already in the device tree).
+- **Entry rate:** variant C is variant A with the CL4 minimum residency raised from 2500 to
+  20000 us (latencies unchanged), so the governor enters CL4 less often. It counts only if the
+  rate falls well below test 10's.
+- **Rate against current:** if variant C stops the resets, variant A runs again with every
+  policy fixed at its lowest clock. Resets that remain point at the rate of cluster entries
+  itself (a firmware handshake that fails when power-downs follow each other too fast); none
+  point at current steps when a cluster wakes into a burst.
+- **A subsystem's missing vote:** if variant C still resets, variant A runs with one remoteproc
+  at a time kept from starting: cdsp, then adsp, then soccp. Each is a variant blob with that
+  remoteproc node's `status = "disabled"`, never a driver unbind on the running system. A
+  disabled soccp also stops what it serves (battery and USB-C reports); the summary notes it.
+
+Rules for these runs:
+
+- Variants C and D, and the remoteproc variants, are built and installed as variant A is (see
+  Cluster idle state CL4), one at a time, with the original blob put back after each test.
+- `--freq min` sets every policy's `scaling_min_freq` and `scaling_max_freq` to its
+  `cpuinfo_min_freq`, the counterpart of `--freq max`.
+- The summary gives, per phase and per domain state, the entries per second (the entries
+  counted in the phase divided by the phase's seconds up to its end or its reset), next to the
+  entry counts.
+
 ## Tests
 
 Tests run in their numbered order.
@@ -211,7 +257,8 @@ Tests run in their numbered order.
    (including a log that wraps between its two SDAMs), choosing and restoring the `--idle wfi`
    states for all CPUs or an `--idle-cpus` list, the `--latency` holder, reading the domain
    idle state counts and the watchdog boot status, the domain state names and a reading whose
-   names differ, and the summary.
+   names differ, the `--freq min` values, the domain entries per second (including a phase
+   cut short by a reset), and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -243,7 +290,16 @@ Tests run in their numbered order.
    entries, and says whether resets stop, against 3 of 3 at default (test 6).
 11. **Unattended.** The same with variant B. The summary shows CL4 and CL5 entries per cluster
    and says whether resets stop. The original device tree blob is then put back.
-12. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+12. **Unattended.** Variant D: test 10's `repeat`. The summary says whether resets stop with
+   `local-timer-stop`, against 3 of 3 for variant A.
+13. **Unattended.** Variant C: test 10's `repeat`. The summary gives CL4 entries per second per
+   cluster against test 10's, and says whether resets stop.
+14. **Unattended.** Only if test 13 has no reset: variant A with `--freq min` added to test 10's
+   `repeat`. The summary says whether resets remain at the lowest clocks.
+15. **Unattended.** Only if test 13 resets: test 10's `repeat` on the remoteproc variants, cdsp,
+   adsp and soccp in that order, stopping at the first that has no reset. The summary names
+   the remoteproc disabled and whether resets stop.
+16. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
 
@@ -251,3 +307,7 @@ Tests run in their numbered order.
 
 USB-C plug events (#10) are left to their own issue; if the load test resets the laptop, the two
 probably share a cause and #10 gets a note.
+
+Linux runs at EL1 under Qualcomm's hypervisor, which Windows replaces with Hyper-V. If tests
+12 to 15 leave the resets unexplained, booting Linux at EL2 is the next step; it changes how the
+laptop boots and gets its own spec.
