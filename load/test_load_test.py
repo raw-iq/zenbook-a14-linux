@@ -191,8 +191,8 @@ POLICY6 = [355200, 883200, 2188800, 3033600, 3225600, 3436800, 4032000]
 
 
 def cpufreq():
-    return {name: {"max": table[-1], "available": table, "min_now": table[0],
-                   "max_now": table[-1]}
+    return {name: {"min": table[0], "max": table[-1], "available": table,
+                   "min_now": table[0], "max_now": table[-1]}
             for name, table in (("policy0", POLICY0), ("policy6", POLICY6),
                                 ("policy12", POLICY6))}
 
@@ -284,7 +284,8 @@ class FixedFrequency(Folder):
         root = self.dir / "cpufreq"
         for name, info in cpufreq().items():
             (root / name).mkdir(parents=True)
-            for file, text in (("cpuinfo_max_freq", info["max"]),
+            for file, text in (("cpuinfo_min_freq", info["min"]),
+                               ("cpuinfo_max_freq", info["max"]),
                                ("scaling_available_frequencies",
                                 " ".join(map(str, info["available"])) + " "),
                                ("scaling_min_freq", info["min_now"]),
@@ -461,6 +462,24 @@ class FakeRun(lt.Run):
         self.cpuidle, self.idle_boot, self.idle_writes = cpuidle(), BOOT_A, []
         self.genpd, self.watchdog, self.holders = genpd(), "0", []
         self.latency_now = None         # what the laptop reads back; None: as asked
+        self.netconsole_calls, self.printk = [], 4
+
+    def start_receiver(self):
+        self.receiver, self.pi_ip = "listening", "10.42.0.1"
+
+    def stop_receiver(self):
+        self.receiver = None
+
+    def netconsole_script(self, *args):
+        """netconsole as the laptop sets it: the level goes to what is asked."""
+        self.netconsole_calls.append(args)
+        reading = {"boot": self.idle_boot, "level_before": self.printk}
+        if args[0] == "on":
+            reading.update(settings=dict(lt.netconsole_settings(
+                "enx020000000002", "10.42.0.2", args[1], "02:00:00:00:00:01", args[2])),
+                enabled=True)
+        self.printk = int(args[-1])
+        return dict(reading, level=self.printk)
 
     def latency_holder(self, us):
         self.holders.append(FakeHolder())
@@ -794,7 +813,9 @@ class PhaseRun(Folder):
         self.assertEqual([(e["kind"], e["phase"]) for e in events[1:]], [
             ("idle-usage", "bursts run 1"), ("domain-usage", "bursts run 1"),
             ("phase-start", "bursts run 1"), ("phase-end", "bursts run 1"),
+            ("domain-usage", "bursts run 1"),
             ("idle-usage", "bursts run 1 idle"), ("domain-usage", "bursts run 1 idle")])
+        self.assertEqual(events[5]["at"], "phase-end")
         self.assertEqual(lt.idle_usage([events[1], events[-2]]),
                          ({"state0": 40, "state1": 0}, False))
 
@@ -1027,6 +1048,49 @@ class Commands(Folder):
         self.phases.clear()
         self.assertEqual(lt.main(["run", "--phase", "cpu"]), 0)
         self.assertEqual([p[0] for p in self.phases], ["cpu"])
+
+    def test_freq_min_and_idle_phase(self):
+        self.assertEqual(lt.main(["run", "--phase", "idle", "--minutes", "10", "--freq",
+                                  "min"]), 0)
+        self.assertEqual(self.phases[0][:5], ("idle", 600, "idle", "min", "min"))
+        self.assertEqual(self.run.freq_writes[0], "policy0=355200:355200,"
+                                                  "policy6=355200:355200,"
+                                                  "policy12=355200:355200")
+        self.assertEqual(self.run.freq_writes[-1], "policy0=355200:3417600,"
+                                                   "policy6=355200:4032000,"
+                                                   "policy12=355200:4032000")
+        self.phases.clear()
+        self.assertEqual(lt.main(["run"]), 0)       # all phases but idle
+        self.assertEqual([p[0] for p in self.phases], ["cpu", "bursts", "gpu", "cpu+gpu"])
+
+    def test_run_sets_netconsole_and_restores_the_level(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts"]), 0)
+        self.assertEqual(self.run.netconsole_calls, [("on", "10.42.0.1", "6666", "8"),
+                                                     ("off", "4")])
+        self.assertEqual(self.run.printk, 4)
+        events = lt.read_events(self.run.dir)
+        on = next(e for e in events if e["kind"] == "netconsole-set")
+        self.assertEqual((on["why"], on["ok"], on["level"], on["level_before"]),
+                         ("start", True, 8, 4))
+        self.assertEqual(events[-1]["kind"], "netconsole-off")
+        self.assertIsNone(self.run.receiver)
+        self.assertIn("netconsole: enx020000000002 10.42.0.2 -> 10.42.0.1:6666, console log "
+                      "level 8 (was 4)\n", lt.summary(self.run.dir))
+
+    def test_netconsole_failure_stops_the_start(self):
+        old = FakeRun.netconsole_script
+        self.addCleanup(setattr, FakeRun, "netconsole_script", old)
+        FakeRun.netconsole_script = lambda run, *args: {"boot": BOOT_A, "level_before": 4,
+                                                        "error": "no ARP entry for 10.42.0.1"}
+        sys.stderr, err = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            self.assertEqual(lt.main(["run", "--phase", "bursts"]), 1)
+        finally:
+            sys.stderr.close()
+            sys.stderr = err
+        self.assertEqual(self.phases, [])
+        self.assertIn("netconsole: not set: no ARP entry for 10.42.0.1",
+                      lt.summary(self.run.dir))
 
     def test_bad_combinations(self):
         sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
@@ -1417,9 +1481,10 @@ class Summary(Folder):
         run.release_latency()
         run.close()
         text = lt.summary(self.dir)
-        self.assertIn("  domain idle entries: system cluster-ss3 0 (rejected 2), "
-                      "cpu-cluster0 cluster-cl5 10 (rejected 2), cpu-cluster1 cluster-cl5 10 "
-                      "(rejected 2); not counted before a reset\n", text)
+        self.assertIn("  domain idle entries (0 s counted): system cluster-ss3 0 (? /s, "
+                      "rejected 2), cpu-cluster0 cluster-cl5 10 (? /s, rejected 2), "
+                      "cpu-cluster1 cluster-cl5 10 (? /s, rejected 2); not counted across a "
+                      "reset\n", text)
         self.assertIn("  latency limit held again: ok\n"
                       "  watchdog bootstatus: 0 (not the watchdog)\n", text)
         run.event("domain-usage", phase="cpu", error="pm_genpd on the laptop failed")
@@ -1470,6 +1535,383 @@ class Summary(Folder):
         run.close()
         text = lt.summary(self.dir)
         self.assertTrue(text.endswith("no reset in the load test\n"))
+
+
+class FreqMin(unittest.TestCase):
+    def test_min_spec(self):
+        self.assertEqual(lt.freq_spec("min"), "min")
+        self.assertEqual(lt.floor_list("min,1000000,max"), ["min", 1000000, "max"])
+        self.assertEqual(lt.fixed_freq("min", cpufreq()["policy0"]), 355200)
+        self.assertEqual(lt.fixed_freq("max", cpufreq()["policy6"]), 4032000)
+        with self.assertRaises(lt.argparse.ArgumentTypeError):
+            lt.freq_spec("lowest")
+
+
+class IdlePhase(Folder):
+    def test_idle_phase_runs_no_load(self):
+        out = self.dir / "out"
+        old = sys.stdout
+        sys.stdout = open(out, "w")
+        try:
+            self.assertEqual(lt.laptop_load("idle", 0.2, "-"), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = old
+        self.assertEqual(out.read_text(), "started no load\nfinished\n")
+        self.assertEqual(lt.phase_title("idle run 1"), "Idle, run 1")
+
+
+def write_events(folder, lines):
+    """events.log from (time, kind, data) with chosen times."""
+    with open(Path(folder) / "events.log", "w") as events:
+        for when, kind, data in lines:
+            events.write(f"{when} {kind} {json.dumps(data)}\n")
+
+
+def domains(cl4, ss3=0):
+    """A domain reading with cl4 entries on each of two clusters."""
+    out = {"power-domain-system": {"S0": {"name": "cluster-ss3", "usage": ss3, "rejected": 0}}}
+    for n in range(2):
+        out[f"power-domain-cpu-cluster{n}"] = {"S0": {"name": "cluster-cl4", "usage": cl4 * (n + 1),
+                                                      "rejected": 1}}
+    return out
+
+
+class DomainRate(Folder):
+    def test_entries_per_second_load_and_idle(self):
+        write_events(self.dir, [
+            ("2026-12-04T10:00:00Z", "start", {"phases": ["bursts"], "minutes": 30,
+                                               "kernel": "k", "boot_id": BOOT_A}),
+            ("2026-12-04T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(1000)}),
+            ("2026-12-04T10:00:00Z", "phase-start", {"phase": "bursts", "seconds": 1800}),
+            ("2026-12-04T10:30:00Z", "phase-end", {"phase": "bursts", "result": "done"}),
+            ("2026-12-04T10:30:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(1000 + 1800 * 50),
+                                                      "at": "phase-end"}),
+            ("2026-12-04T10:32:00Z", "domain-usage", {"phase": "bursts idle", "boot": BOOT_A,
+                                                      "domains": domains(91000 + 120 * 200)})])
+        lines = lt.domain_usage_lines(lt.read_events(self.dir), ("bursts", "bursts idle"))
+        self.assertEqual(lines, [
+            "  domain idle entries (1800 s counted): system cluster-ss3 0 (0.0/s, rejected 0), "
+            "cpu-cluster0 cluster-cl4 90000 (50/s, rejected 0), cpu-cluster1 cluster-cl4 "
+            "180000 (100/s, rejected 0)",
+            "  domain idle entries in the idle after it (120 s counted): system cluster-ss3 0 "
+            "(0.0/s, rejected 0), cpu-cluster0 cluster-cl4 24000 (200/s, rejected 0), "
+            "cpu-cluster1 cluster-cl4 48000 (400/s, rejected 0)"])
+
+    def test_phase_cut_short_by_a_reset(self):
+        write_events(self.dir, [
+            ("2026-12-04T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(0)}),
+            ("2026-12-04T10:01:15Z", "streams-stopped", {"phase": "bursts"}),
+            ("2026-12-04T10:01:16Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(9700 * 70),
+                                                      "at": "last-reading",
+                                                      "read_at": "2026-12-04T10:01:10Z"}),
+            ("2026-12-04T10:02:00Z", "reset", {"phase": "bursts"}),
+            ("2026-12-04T10:02:05Z", "domain-usage", {"phase": "bursts", "boot": BOOT_B,
+                                                      "domains": domains(5000)}),
+            ("2026-12-04T10:02:05Z", "domain-usage", {"phase": "bursts", "boot": BOOT_B,
+                                                      "domains": domains(5000),
+                                                      "at": "phase-end"}),
+            ("2026-12-04T10:04:05Z", "domain-usage", {"phase": "bursts idle", "boot": BOOT_B,
+                                                      "domains": domains(5000 + 120 * 100)})])
+        lines = lt.domain_usage_lines(lt.read_events(self.dir), ("bursts", "bursts idle"))
+        self.assertEqual(lines[0], "  domain idle entries (70 s counted): system cluster-ss3 0 "
+                         "(0.0/s, rejected 0), cpu-cluster0 cluster-cl4 679000 (9700/s, "
+                         "rejected 0), cpu-cluster1 cluster-cl4 1358000 (19400/s, rejected 0); "
+                         "not counted across a reset")
+        self.assertIn("cpu-cluster0 cluster-cl4 12000 (100/s, rejected 0)", lines[1])
+
+    def test_runs_without_a_phase_end_reading_get_one_line(self):
+        write_events(self.dir, [
+            ("2026-12-04T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(0)}),
+            ("2026-12-04T10:32:00Z", "domain-usage", {"phase": "bursts idle", "boot": BOOT_A,
+                                                      "domains": domains(1920 * 10)})])
+        self.assertEqual(lt.domain_usage_lines(lt.read_events(self.dir),
+                                               ("bursts", "bursts idle")),
+                         ["  domain idle entries (1920 s counted): system cluster-ss3 0 (0.0/s, "
+                          "rejected 0), cpu-cluster0 cluster-cl4 19200 (10/s, rejected 0), "
+                          "cpu-cluster1 cluster-cl4 38400 (20/s, rejected 0)"])
+
+
+def quick_watch(test):
+    """Short stalls and sleeps for watch() in a test."""
+    old = lt.STALL, lt.WAIT_SSH, lt.time.sleep
+    lt.STALL, lt.WAIT_SSH = 0.2, 1
+    lt.time.sleep = lambda s: old[2](min(s, 0.05))
+    test.addCleanup(lambda: setattr(lt, "STALL", old[0]) or setattr(lt, "WAIT_SSH", old[1])
+                    or setattr(lt.time, "sleep", old[2]))
+
+
+class DomainStream(Folder):
+    def setUp(self):
+        super().setUp()
+        quick_watch(self)
+
+    def feed(self, run, boot, count):
+        for _ in range(count):
+            run.take_sample(sample(boot=boot))
+
+    def test_last_reading_before_a_reset_is_recorded(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.phase = "bursts"
+        run.read_domains()
+        self.feed(run, BOOT_A, 2)
+        stream = {"boot": BOOT_A, "domains": domains(700)}
+        run.domain_last = ("2026-12-04T10:01:10Z", time.monotonic(), stream)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "domain-usage", "streams-stopped", "domain-usage", "reset", "kernel", "pmic",
+            "watchdog", "domain-usage"])
+        last = events[2]
+        self.assertEqual((last["phase"], last["boot"], last["at"], last["read_at"]),
+                         ("bursts", BOOT_A, "last-reading", "2026-12-04T10:01:10Z"))
+        self.assertEqual(last["domains"], stream["domains"])
+
+    def test_older_or_other_boot_readings_are_not_recorded(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.phase = "bursts"
+        run.domain_last = ("2026-12-04T10:01:10Z", time.monotonic(),
+                           {"boot": BOOT_A, "domains": domains(1)})
+        run.read_domains()                  # newer than the stream's reading
+        run.last_domains("bursts", BOOT_A)
+        run.domain_last = ("2026-12-04T10:01:20Z", time.monotonic(),
+                           {"boot": BOOT_B, "domains": domains(1)})
+        run.last_domains("bursts", BOOT_A)
+        self.assertEqual([e.get("at") for e in lt.read_events(self.dir)], [None])
+
+    def test_genpd_stream_prints_until_the_pipe_breaks(self):
+        printed = []
+        old_read, old_sleep = lt.laptop_genpd_read, lt.time.sleep
+        self.addCleanup(setattr, lt, "laptop_genpd_read", old_read)
+        lt.laptop_genpd_read = lambda: {"boot": BOOT_A, "domains": {}}
+
+        def sleep(seconds):
+            printed.append(seconds)
+            if len(printed) == 3:
+                raise BrokenPipeError
+        lt.time.sleep = sleep
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            self.assertEqual(lt.laptop_genpd(["10"]), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+            lt.time.sleep = old_sleep
+        self.assertEqual(printed, [10.0, 10.0, 10.0])
+        self.assertEqual(len((self.dir / "out").read_text().splitlines()), 3)
+
+
+ARP_TABLE = """IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.1         0x1         0x2         52:54:00:00:00:01     *        wlan0
+10.42.0.1        0x1         0x2         02:00:00:00:00:01     *        enx020000000002
+10.42.0.9        0x1         0x0         00:00:00:00:00:00     *        enx020000000002
+"""
+
+
+class Netconsole(Folder):
+    def test_configfs_settings(self):
+        self.assertEqual(lt.netconsole_settings("enx020000000002", "10.42.0.2", "10.42.0.1",
+                                                "02:00:00:00:00:01", 6666), [
+            ("dev_name", "enx020000000002"), ("local_ip", "10.42.0.2"),
+            ("remote_ip", "10.42.0.1"), ("remote_mac", "02:00:00:00:00:01"),
+            ("remote_port", "6666")])
+        self.assertNotIn("remote_mac", dict(lt.netconsole_settings("usb0", "a", "b", None, 1)))
+        self.assertEqual(lt.arp_entry(ARP_TABLE, "10.42.0.1"),
+                         ("enx020000000002", "02:00:00:00:00:01"))
+        self.assertIsNone(lt.arp_entry(ARP_TABLE, "10.42.0.9"))     # incomplete entry
+        self.assertIsNone(lt.arp_entry(ARP_TABLE, "10.42.0.7"))
+
+    def laptop(self, *argv):
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            self.assertEqual(lt.laptop_netconsole(list(argv)), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+        return json.loads((self.dir / "out").read_text())
+
+    def test_laptop_sets_and_removes_the_target(self):
+        root, printk, arp, kmsg = (self.dir / "netconsole", self.dir / "printk",
+                                   self.dir / "arp", self.dir / "kmsg")
+        root.mkdir()
+        printk.write_text("4\t4\t1\t7\n")
+        arp.write_text(ARP_TABLE.replace("10.42.0.1 ", "127.0.0.1 "))
+        modprobe = []
+        for name, value in (("NETCONSOLE", root), ("PRINTK", printk), ("ARP", arp),
+                            ("KMSG", kmsg)):
+            self.addCleanup(setattr, lt, name, getattr(lt, name))
+            setattr(lt, name, value)
+        self.addCleanup(setattr, lt.subprocess, "run", lt.subprocess.run)
+        lt.subprocess.run = lambda argv, **k: modprobe.append(argv) or type(
+            "Done", (), {"returncode": 0, "stdout": ""})()
+        reading = self.laptop("on", "127.0.0.1", "6666", "8")
+        self.assertNotIn("error", reading)
+        self.assertEqual(modprobe, [["modprobe", "netconsole"]])
+        target = root / "load"
+        self.assertEqual({f.name: f.read_text() for f in target.iterdir()}, {
+            "dev_name": "enx020000000002", "local_ip": "127.0.0.1", "remote_ip": "127.0.0.1",
+            "remote_mac": "02:00:00:00:00:01", "remote_port": "6666", "enabled": "1"})
+        self.assertEqual((reading["level_before"], reading["level"], reading["enabled"]),
+                         (4, 8, True))
+        self.assertEqual(kmsg.read_text(), "load-test: netconsole to 127.0.0.1:6666\n")
+        self.assertEqual(printk.read_text(), "8")
+        for f in target.iterdir():          # configfs removes the attributes with the folder
+            f.unlink()
+        reading = self.laptop("off", "4")
+        self.assertEqual((reading["level_before"], reading["level"]), (8, 4))
+        self.assertFalse(target.exists())
+        arp.write_text("")
+        self.assertEqual(self.laptop("on", "127.0.0.1", "6666", "8")["error"],
+                         "no ARP entry for 127.0.0.1")
+
+    def test_reset_sets_netconsole_again(self):
+        quick_watch(self)
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.start_receiver()
+        run.netconsole_on("start", BOOT_A)
+        run.phase = "bursts"
+        run.take_sample(sample())
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        run.netconsole_off()
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "netconsole-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+            "netconsole-set", "domain-usage", "netconsole-off"])
+        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual(run.netconsole_calls[-1], ("off", "4"))
+        self.assertEqual([line.split(" ", 1)[1] for line in
+                          (self.dir / "netconsole.log").read_text().splitlines()],
+                         [f"=== netconsole boot_id={BOOT_A}", f"=== netconsole boot_id={BOOT_B}"])
+
+    def test_datagrams_become_lines(self):
+        out = self.dir / "net.log"
+        with open(out, "w") as file:
+            log = lt.NetconsoleLog(file)
+            log.feed(b"[  1.0] one\n[  1.1] tw", "T1")
+            log.feed(b"o\n", "T2")
+            log.feed(b"[  1.2] three", "T3")
+            log.flush()
+            log.feed(b"", "T4")
+        self.assertEqual(out.read_text(), "T1 [  1.0] one\nT1 [  1.1] two\nT3 [  1.2] three\n")
+
+    def test_receiver_writes_what_arrives(self):
+        run = self.run_of(lt.Run(self.dir, "tester"))
+        old = lt.LAPTOP
+        self.addCleanup(setattr, lt, "LAPTOP", old)
+        lt.LAPTOP = "127.0.0.1"
+        port = lt.NETCONSOLE_PORT
+        self.addCleanup(setattr, lt, "NETCONSOLE_PORT", port)
+        probe = lt.socket.socket(lt.socket.AF_INET, lt.socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        lt.NETCONSOLE_PORT = probe.getsockname()[1]
+        probe.close()
+        run.start_receiver()
+        sender = lt.socket.socket(lt.socket.AF_INET, lt.socket.SOCK_DGRAM)
+        sender.sendto(b"[ 5.0] hello\n", ("127.0.0.1", lt.NETCONSOLE_PORT))
+        sender.close()
+        deadline = time.monotonic() + 5
+        while "hello" not in (self.dir / "netconsole.log").read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        run.stop_receiver()
+        self.assertTrue((self.dir / "netconsole.log").read_text().endswith(" [ 5.0] hello\n"))
+
+    def test_lines_shown_before_a_reset(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A)
+        run.event("netconsole-set", phase="start", why="start", ok=True, boot=BOOT_A,
+                  level_before=4, level=8, enabled=True,
+                  settings={"dev_name": "usb", "local_ip": "10.42.0.2",
+                            "remote_ip": "10.42.0.1", "remote_port": "6666"})
+        run.phase = "bursts"
+        run.take_sample(sample())
+        with open(self.dir / "netconsole.log", "w") as log:
+            log.write(f"2026-12-04T10:00:00Z === netconsole boot_id={BOOT_A}\n")
+            for n in range(30):
+                log.write(f"2026-12-04T10:01:{n:02d}Z [ {n}.0] line {n}\n")
+            log.write(f"2026-12-04T10:03:00Z === netconsole boot_id={BOOT_B}\n")
+            log.write("2026-12-04T10:03:01Z [ 9.0] load-test: netconsole to 10.42.0.1:6666\n")
+        run.event("reset", phase="bursts", last_sample=run.last_time, boot_before=BOOT_A,
+                  boot_after=BOOT_B, ssh_back_after_s=40)
+        run.event("netconsole-set", phase="bursts", why="reset", ok=False,
+                  error="no ARP entry for 10.42.0.1")
+        run.close()
+        text = lt.summary(self.dir)
+        shown = text.split("  last 20 netconsole lines:\n", 1)[1].split("\n  kernel after")[0]
+        self.assertEqual(shown.splitlines(), [f"    2026-12-04T10:01:{n:02d}Z [ {n}.0] line {n}"
+                                              for n in range(10, 30)])
+        self.assertIn("  netconsole set again: failed: no ARP entry for 10.42.0.1\n", text)
+
+
+class Dumps(Folder):
+    def test_crash_trigger(self):
+        self.assertEqual(lt.crashed("[  190.1] remoteproc remoteproc1: crash detected in adsp: "
+                                    "type fatal error"), "adsp")
+        self.assertEqual(lt.crashed("2026-12-03T05:34:36Z [ 1.0] remoteproc remoteproc2: "
+                                    "crash detected in cdsp: type watchdog"), "cdsp")
+        self.assertIsNone(lt.crashed("[ 1.0] qcom_q6v5_pas: TZ force stop"))
+        self.assertIsNone(lt.crashed("[ 1.0] remoteproc remoteproc0: recovering soccp"))
+
+    def dumping_run(self, present):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.boot, run.phase = BOOT_A, "bursts"
+        run.devcd_names = lambda: list(present)
+        copied = []
+
+        def copy(devcd, path):
+            copied.append(devcd)
+            path.write_bytes(b"x" * 1000)
+            return 1000
+        run.copy_devcd = copy
+        old = lt.DUMP_GAP
+        self.addCleanup(setattr, lt, "DUMP_GAP", old)
+        lt.DUMP_GAP = 0.01
+        return run, copied
+
+    def test_crash_copies_every_dump_once(self):
+        run, copied = self.dumping_run(["devcd1", "devcd2"])
+        line = "[ 190.1] remoteproc remoteproc1: crash detected in adsp: type fatal error"
+        run.copy_dumps("adsp", line, BOOT_A, "bursts")
+        run.copy_dumps("cdsp", line.replace("adsp", "cdsp"), BOOT_A, "bursts")
+        self.assertEqual(copied, ["devcd1", "devcd2"])
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], ["crash", "dumps", "crash", "dumps"])
+        self.assertEqual(sorted(n.split("-adsp-")[1] for n in events[1]["saved"]),
+                         ["devcd1.bin", "devcd2.bin"])
+        self.assertEqual(len(list((self.dir / "dumps").iterdir())), 2)
+        lines = lt.crash_lines(events, ("bursts", "bursts idle"))
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith(f"  crash detected in adsp at {events[0]['time']}: "
+                                            "dump saved: dumps/"))
+        self.assertIn("-adsp-devcd2.bin 1000 B", lines[0])
+        self.assertEqual(lines[1], f"  crash detected in cdsp at {events[2]['time']}: "
+                                   "no dump saved")
+
+    def test_no_dump_appears(self):
+        run, copied = self.dumping_run([])
+        run.copy_dumps("soccp", "crash detected in soccp: type fatal error", BOOT_A, "bursts")
+        self.assertEqual(copied, [])
+        self.assertEqual(lt.read_events(self.dir)[-1]["saved"], {})
+
+    def test_kernel_line_triggers_once_per_line(self):
+        run, copied = self.dumping_run(["devcd0"])
+        started = []
+        run.copy_dumps = lambda *args: started.append(args)
+        line = "[ 190.1] remoteproc remoteproc1: crash detected in adsp: type fatal error"
+        run.kernel_line("[ 190.0] qcom_q6v5_pas: TZ force stop")
+        run.kernel_line(line)
+        run.kernel_line(line)           # the same line again after the stream restarts
+        deadline = time.monotonic() + 2
+        while not started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(started, [("adsp", line, BOOT_A, "bursts")])
 
 
 def tearDownModule():

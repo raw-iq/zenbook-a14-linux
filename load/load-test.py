@@ -9,10 +9,11 @@ when both streams stop and the laptop answers SSH again with a new boot ID.
 
 Commands:
   run [--phase P]... [--minutes N] [--freq F | --floor F --cap F] [--note TEXT]
-                                                   run the phases (all by default) and write
-                                                   /srv/bench/load/<UTC time>/; F is max or
-                                                   kHz: --floor sets scaling_min_freq, --cap
-                                                   scaling_max_freq, --freq both
+                                                   run the phases (all but idle by default)
+                                                   and write /srv/bench/load/<UTC time>/; F
+                                                   is min, max or kHz: --floor sets
+                                                   scaling_min_freq, --cap scaling_max_freq,
+                                                   --freq both
   run ... --uptime S                               start the first phase when the laptop
                                                    has been up S seconds (rebooting it first
                                                    if it has been up longer)
@@ -29,9 +30,13 @@ Commands:
   report DIR                                       print the summary of a run directory again
   pmic                                             print the PMIC's power-on and reset record
 
+Every run also has the laptop's netconsole send each kernel message over UDP to the Pi
+(netconsole.log), and copies the devcoredump data to the run directory when a remoteproc crashes
+(dumps/; firmware memory, kept on the Pi).
+
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
 the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
-domain idle state reader and the CPU latency limit holder.
+domain idle state reader, the CPU latency limit holder and the netconsole setup.
 """
 
 import argparse
@@ -41,6 +46,7 @@ import datetime
 import json
 import os
 import signal
+import socket
 import statistics
 import struct
 import subprocess
@@ -56,7 +62,8 @@ SETTINGS = Path("/etc/bench-settings/settings.json")
 LAPTOP = "10.42.0.2"
 
 PHASES = {"cpu": "CPU sustained", "bursts": "CPU bursts", "gpu": "GPU",
-          "cpu+gpu": "CPU and GPU together"}
+          "cpu+gpu": "CPU and GPU together", "idle": "Idle"}
+ALL_PHASES = ["cpu", "bursts", "gpu", "cpu+gpu"]   # the phases run without --phase
 IDLE = 120          # seconds idle after each phase
 STALL = 5           # seconds without a sample before the streams count as stopped
 WAIT_SSH = 300      # seconds to wait for SSH after the streams stop
@@ -74,6 +81,19 @@ WATCHDOG = Path("/sys/class/watchdog/watchdog0/bootstatus")
 FREQ_SLACK = 0.01   # a policy more than 1 % below its floor or above its cap has left them
 FREQ_SETTLE = 5     # seconds for written cpufreq limits to take effect
 FREQ_LIST = 10      # departures from the limits listed per phase in the summary
+DOMAIN_EVERY = 10   # seconds between the domain idle state readings streamed during a run
+NETCONSOLE = Path("/sys/kernel/config/netconsole")
+NETCONSOLE_TARGET = "load"
+NETCONSOLE_PORT = 6666
+CONSOLE_LEVEL = 8   # the console log level for the run: every message reaches netconsole
+PRINTK = Path("/proc/sys/kernel/printk")
+ARP = Path("/proc/net/arp")
+KMSG = Path("/dev/kmsg")
+NETCONSOLE_LINES = 20   # netconsole lines shown under a reset
+DEVCD = Path("/sys/class/devcoredump")
+CRASH = "crash detected in "    # remoteproc_core.c: "crash detected in %s: type %s"
+DUMP_TRIES = 10     # devcoredump listings after a crash, DUMP_GAP seconds apart
+DUMP_GAP = 0.5
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -146,10 +166,11 @@ def policy_paths():
 
 
 def laptop_freq_read():
-    """{policy: {"max", "available", "min_now", "max_now"}} in kHz, from cpufreq."""
+    """{policy: {"min", "max", "available", "min_now", "max_now"}} in kHz, from cpufreq."""
     out = {}
     for policy in policy_paths():
         out[policy.name] = {
+            "min": int(read(policy / "cpuinfo_min_freq")),
             "max": int(read(policy / "cpuinfo_max_freq")),
             "available": [int(f) for f in (read(policy / "scaling_available_frequencies")
                                            or "").split()],
@@ -243,9 +264,85 @@ def laptop_genpd_read():
     return {"boot": read("/proc/sys/kernel/random/boot_id"), "domains": domains}
 
 
-def laptop_genpd():
-    """`_genpd` (root): print the domain idle state reading."""
-    print(json.dumps(laptop_genpd_read()), flush=True)
+def laptop_genpd(argv):
+    """`_genpd` (root): print the domain idle state reading; `_genpd S`: print one every S
+    seconds until the line cannot be written (the SSH connection is gone)."""
+    if not argv:
+        print(json.dumps(laptop_genpd_read()), flush=True)
+        return 0
+    try:
+        while True:
+            print(json.dumps(laptop_genpd_read()), flush=True)
+            time.sleep(float(argv[0]))
+    except (BrokenPipeError, OSError):
+        return 0
+
+
+def netconsole_settings(dev, local_ip, remote_ip, remote_mac, port):
+    """The configfs attributes of the netconsole target, in the order they are written; no
+    remote_mac leaves the kernel's default (broadcast)."""
+    settings = [("dev_name", dev), ("local_ip", local_ip), ("remote_ip", remote_ip)]
+    if remote_mac:
+        settings.append(("remote_mac", remote_mac))
+    return settings + [("remote_port", str(port))]
+
+
+def arp_entry(table, address):
+    """(interface, MAC) of address in /proc/net/arp, or None."""
+    for line in table.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 6 and fields[0] == address and fields[3] != "00:00:00:00:00:00":
+            return fields[5], fields[3]
+    return None
+
+
+def laptop_netconsole(argv):
+    """`_netconsole on REMOTE_IP PORT LEVEL` (root): load netconsole, point the configfs target
+    at REMOTE_IP:PORT through the interface that reaches it and set the console log level to
+    LEVEL; `_netconsole off LEVEL`: disable and remove the target and set the level to LEVEL.
+    Prints {"boot", "level_before", "level", "settings" or "error"}."""
+    out = {"boot": read("/proc/sys/kernel/random/boot_id"),
+           "level_before": int((read(PRINTK) or "0").split()[0])}
+    target = NETCONSOLE / NETCONSOLE_TARGET
+    try:
+        if argv[0] == "on":
+            remote_ip, port, level = argv[1], int(argv[2]), argv[3]
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.connect((remote_ip, port))
+            local_ip = probe.getsockname()[0]
+            probe.close()
+            found = arp_entry(read(ARP) or "", remote_ip)
+            if found is None:
+                raise OSError(f"no ARP entry for {remote_ip}")
+            dev, mac = found
+            loaded = subprocess.run(["modprobe", "netconsole"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            if loaded.returncode != 0:
+                raise OSError(f"modprobe netconsole: {loaded.stdout.strip()}")
+            if not target.is_dir():
+                target.mkdir()
+            elif read(target / "enabled") == "1":
+                (target / "enabled").write_text("0")
+            settings = netconsole_settings(dev, local_ip, remote_ip, mac, port)
+            for name, value in settings:
+                (target / name).write_text(value)
+            (target / "enabled").write_text("1")
+            out["settings"] = dict(settings)
+            out["enabled"] = read(target / "enabled") == "1"
+        else:
+            level = argv[1]
+            if target.is_dir():
+                if read(target / "enabled") == "1":
+                    (target / "enabled").write_text("0")
+                target.rmdir()
+        PRINTK.write_text(level)
+        out["level"] = int(read(PRINTK).split()[0])
+        if argv[0] == "on":
+            # with no newline the record stays open and reaches no reader until the next one
+            KMSG.write_text(f"load-test: netconsole to {remote_ip}:{port}\n")
+    except (OSError, IndexError, ValueError) as error:
+        out["error"] = str(error)
+    print(json.dumps(out), flush=True)
     return 0
 
 
@@ -321,7 +418,8 @@ def laptop_load(kind, seconds, device):
         if kind in ("gpu", "cpu+gpu"):
             children.append(subprocess.Popen(["vkmark", "--winsys", "headless", "--run-forever",
                                               "-D", device], **quiet))
-        print(f"started {' and '.join(c.args[0] for c in children)}", flush=True)
+        print(f"started {' and '.join(c.args[0] for c in children) or 'no load'}",
+              flush=True)
         deadline, running = time.monotonic() + seconds, True
         while (left := deadline - time.monotonic()) > 0:
             time.sleep(min(BURST, left))
@@ -607,15 +705,15 @@ def latency_us(text):
 
 
 def freq_spec(text):
-    """A --freq, --floor or --cap argument: "max" or a frequency in kHz."""
-    if text == "max":
+    """A --freq, --floor or --cap argument: "min", "max" or a frequency in kHz."""
+    if text in ("min", "max"):
         return text
     try:
         khz = int(text)
     except ValueError:
         khz = 0
     if khz <= 0:
-        raise argparse.ArgumentTypeError(f"{text!r} is neither max nor a frequency in kHz")
+        raise argparse.ArgumentTypeError(f"{text!r} is not min, max or a frequency in kHz")
     return khz
 
 
@@ -626,10 +724,10 @@ def floor_list(text):
 
 def fixed_freq(spec, policy):
     """The kHz a --freq, --floor or --cap spec sets for a policy, from its read-out
-    {"max", "available", ...}: cpuinfo_max_freq for max, else the highest available frequency
-    not above spec."""
-    if spec == "max":
-        return policy["max"]
+    {"min", "max", "available", ...}: cpuinfo_min_freq for min, cpuinfo_max_freq for max, else
+    the highest available frequency not above spec."""
+    if spec in ("min", "max"):
+        return policy[spec]
     below = [khz for khz in policy["available"] if khz <= spec]
     if not below:
         raise ValueError(f"no available frequency at or below {spec} kHz "
@@ -768,16 +866,56 @@ def read_events(folder):
     return events
 
 
-def read_kernel(folder):
+def read_kernel(folder, name="kernel.log", marker=" === dmesg boot_id="):
     """Kernel log lines per boot ID, in order."""
     boots, boot = collections.defaultdict(list), None
-    path = Path(folder) / "kernel.log"
+    path = Path(folder) / name
     for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
-        if " === dmesg boot_id=" in line:
+        if marker in line:
             boot = line.split("boot_id=", 1)[1].split()[0]
         else:
             boots[boot].append(line)
     return boots
+
+
+def read_netconsole(folder):
+    """netconsole.log lines per boot ID, in order: the lines after each boot's marker."""
+    return read_kernel(folder, "netconsole.log", " === netconsole boot_id=")
+
+
+def crashed(line):
+    """The remoteproc named in a kernel log line that reports its crash, or None."""
+    if CRASH not in line:
+        return None
+    return line.split(CRASH, 1)[1].split(":", 1)[0].strip() or None
+
+
+class NetconsoleLog:
+    """Datagrams from the laptop's netconsole written as lines, each with the Pi's receive
+    time. netconsole splits long messages across datagrams, so a datagram that does not end
+    in a newline leaves a partial line for the next one to complete; flush() writes it alone
+    when nothing more comes."""
+
+    def __init__(self, file):
+        self.file, self.partial, self.when = file, "", None
+
+    def feed(self, data, when):
+        text = data.decode("utf-8", errors="replace")
+        if not text:
+            return
+        if not self.partial:
+            self.when = when
+        *lines, self.partial = (self.partial + text).split("\n")
+        for line in lines:
+            self.file.write(f"{self.when} {line.rstrip(chr(13))}\n")
+            self.when = when
+        self.file.flush()
+
+    def flush(self):
+        if self.partial:
+            self.file.write(f"{self.when} {self.partial.rstrip(chr(13))}\n")
+            self.partial = ""
+            self.file.flush()
 
 
 # On the Pi: the run
@@ -815,12 +953,23 @@ class Run:
         self.latency_us = None      # --latency: microseconds or None
         self.holder = None          # the SSH process holding the latency limit
         self.departures = 0
+        self.domain_last = None     # (UTC, monotonic, reading) from the domain stream
+        self.domains_read = 0.0     # monotonic time of the last domain-usage event
+        self.receiver = None        # the UDP socket netconsole sends to, while it runs
+        self.pi_ip = None           # the Pi's address on the bench's USB network
+        self.level_before = None    # the console log level before the run
+        self.crashes = set()        # (boot, kernel log line) of the crashes handled
+        self.copied = set()         # (boot, devcdN) copied
+        self.dump_lock = threading.Lock()
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
+        self.netlog = NetconsoleLog(open(self.dir / "netconsole.log", "a", errors="replace"))
 
     def close(self):
         self.samples.close()
         self.kernel.close()
+        self.netlog.flush()
+        self.netlog.file.close()
 
     # Connections to the laptop
 
@@ -1068,15 +1217,164 @@ class Run:
         """The power domain idle state reading on the laptop."""
         return self.root_script("pm_genpd", "_genpd")
 
-    def read_domains(self):
-        """Record the system and cluster domains' idle state counts."""
+    def read_domains(self, at=None):
+        """Record the system and cluster domains' idle state counts; at marks a reading
+        (phase-end: the end of a phase's load, before its idle)."""
         try:
             reading = self.genpd_script()
         except Failure as error:
             self.event("domain-usage", phase=self.phase, error=str(error))
             return
+        self.domains_read = time.monotonic()
         self.event("domain-usage", phase=self.phase, boot=reading["boot"],
-                   domains=reading["domains"])
+                   domains=reading["domains"], **({"at": at} if at else {}))
+
+    def last_domains(self, phase, boot):
+        """Record the domain stream's last reading of boot, taken before the streams stopped,
+        if it is newer than the last one recorded: a phase cut short by a reset keeps its
+        entries up to that reading."""
+        last = self.domain_last
+        if last is None or last[1] <= self.domains_read or last[2].get("boot") != boot:
+            return
+        self.domains_read = last[1]
+        self.event("domain-usage", phase=phase, boot=boot, domains=last[2]["domains"],
+                   at="last-reading", read_at=last[0])
+
+    def read_domain_stream(self, stream):
+        for line in stream.stdout:
+            try:
+                reading = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reading, dict) and "domains" in reading:
+                self.domain_last = (utc(), time.monotonic(), reading)
+
+    # Reset capture
+
+    def start_receiver(self):
+        """Listen for the laptop's netconsole on the Pi's address on the bench network."""
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect((LAPTOP, NETCONSOLE_PORT))
+            self.pi_ip = probe.getsockname()[0]
+        finally:
+            probe.close()
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            receiver.bind((self.pi_ip, NETCONSOLE_PORT))
+        except OSError as error:
+            receiver.close()
+            raise Failure(f"netconsole: UDP {self.pi_ip}:{NETCONSOLE_PORT} on the Pi: {error}")
+        receiver.settimeout(1.0)
+        self.receiver = receiver
+        threading.Thread(target=self.receive, args=(receiver,), daemon=True).start()
+
+    def receive(self, receiver):
+        while self.receiver is receiver:
+            try:
+                data = receiver.recv(65535)
+            except socket.timeout:
+                with self.lock:
+                    self.netlog.flush()
+                continue
+            except OSError:
+                return
+            with self.lock:
+                self.netlog.feed(data, utc())
+
+    def stop_receiver(self):
+        receiver, self.receiver = self.receiver, None
+        if receiver is not None:
+            time.sleep(1.5)
+            receiver.close()
+
+    def netconsole_script(self, *args):
+        return self.root_script("netconsole", "_netconsole", *args)
+
+    def netconsole_on(self, why, boot):
+        """Point the laptop's netconsole at the Pi (again after a reset) at console log level
+        8. A failure is an error at the start and an event after a reset."""
+        if self.receiver is None:
+            return
+        with self.lock:
+            self.netlog.flush()
+            self.netlog.file.write(f"{utc()} === netconsole boot_id={boot}\n")
+            self.netlog.file.flush()
+        try:
+            reading = self.netconsole_script("on", self.pi_ip, str(NETCONSOLE_PORT),
+                                             str(CONSOLE_LEVEL))
+        except Failure as error:
+            reading = {"error": str(error)}
+        if self.level_before is None and "level_before" in reading:
+            self.level_before = reading["level_before"]
+        ok = ("error" not in reading and reading.get("enabled") is True
+              and reading.get("level") == CONSOLE_LEVEL)
+        self.event("netconsole-set", phase=self.phase, why=why, ok=ok, **reading)
+        if not ok and why not in ("reset", "reboot"):
+            raise Failure(f"netconsole not set: {reading.get('error', reading)}")
+
+    def netconsole_off(self):
+        if self.level_before is None:
+            return
+        try:
+            reading = self.netconsole_script("off", str(self.level_before))
+        except Failure as error:
+            reading = {"error": str(error)}
+        self.event("netconsole-off", ok="error" not in reading, **reading)
+
+    def kernel_line(self, line):
+        """Copy the devcoredumps when a kernel log line reports a remoteproc crash, once per
+        crash line and boot."""
+        name, boot = crashed(line), self.boot
+        if name is None or (boot, line) in self.crashes:
+            return
+        self.crashes.add((boot, line))
+        threading.Thread(target=self.copy_dumps, args=(name, line, boot, self.phase),
+                         daemon=True).start()
+
+    def devcd_names(self):
+        """The devcoredumps on the laptop: [devcdN]."""
+        listing = self.laptop(f"ls {DEVCD}", timeout=10, check=False)
+        return sorted(n for n in listing.split() if n.startswith("devcd"))
+
+    def copy_devcd(self, name, path):
+        """Copy one devcoredump's data to path: its size in bytes."""
+        with open(path, "wb") as out:
+            try:
+                subprocess.run(ssh_argv(self.user, f"sudo cat {DEVCD}/{name}/data"), stdout=out,
+                               stderr=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise Failure(f"{name}: no end of data in 120 s")
+        return path.stat().st_size
+
+    def copy_dumps(self, name, line, boot, phase):
+        """Copy every devcoredump not yet copied to dumps/ in the run directory, looking for
+        them DUMP_TRIES times after the crash (best effort: the board may reset first)."""
+        self.event("crash", phase=phase, remoteproc=name, line=line, boot=boot)
+        saved, errors = {}, []
+        with self.dump_lock:
+            for _ in range(DUMP_TRIES):
+                try:
+                    names = self.devcd_names()
+                except Failure as error:
+                    errors.append(str(error))
+                    break
+                for devcd in names:
+                    if (boot, devcd) in self.copied:
+                        continue
+                    self.copied.add((boot, devcd))
+                    folder = self.dir / "dumps"
+                    folder.mkdir(exist_ok=True)
+                    path = folder / f"{utc()}-{name}-{devcd}.bin"
+                    try:
+                        saved[path.name] = self.copy_devcd(devcd, path)
+                    except (Failure, OSError) as error:
+                        errors.append(str(error))
+                if saved:
+                    break
+                time.sleep(DUMP_GAP)
+        self.event("dumps", phase=phase, remoteproc=name, boot=boot, saved=saved,
+                   errors=errors)
 
     def bootstatus(self):
         return self.laptop(f"cat {WATCHDOG}", timeout=20).strip()
@@ -1109,12 +1407,15 @@ class Run:
             self.kernel.write(f"{utc()} === dmesg boot_id={boot}\n")
             self.kernel.flush()
             self.last_sample = time.monotonic()
+        self.boot = boot
         sampler = self.remote("python3 -I - _sample")
         kernel = subprocess.Popen(ssh_argv(self.user, "sudo dmesg -w"), stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, errors="replace")
-        self.streams = [sampler, kernel]
+        domains = self.remote(f"sudo python3 -I - _genpd {DOMAIN_EVERY}")
+        self.streams = [sampler, kernel, domains]
         threading.Thread(target=self.read_samples, args=(sampler,), daemon=True).start()
         threading.Thread(target=self.read_kernel_stream, args=(kernel,), daemon=True).start()
+        threading.Thread(target=self.read_domain_stream, args=(domains,), daemon=True).start()
 
     def stop_streams(self, wait=0):
         deadline = time.monotonic() + wait
@@ -1135,6 +1436,7 @@ class Run:
             with self.lock:
                 self.kernel.write(f"{utc()} {line.rstrip()}\n")
                 self.kernel.flush()
+            self.kernel_line(line.rstrip())
 
     # Records
 
@@ -1234,6 +1536,7 @@ class Run:
         before, last, phase, uptime = self.boot, self.last_time, self.phase, self.uptime
         self.stop_streams(wait=15)
         self.event("streams-stopped", phase=phase, last_sample=last, boot_id=before)
+        self.last_domains(phase, before)
         started = time.monotonic()
         while (boot := self.boot_id()) is None:
             if time.monotonic() - started > WAIT_SSH:
@@ -1256,6 +1559,7 @@ class Run:
             self.fix_freq(name)
             self.fix_idle(name)
             self.hold_latency(name)
+            self.netconsole_on(name, boot)
             self.read_domains()
         self.start_streams(boot)
         return kind
@@ -1313,6 +1617,7 @@ def run_phase(run, name, seconds, label=None):
         load.kill()
     run.event("phase-end", phase=name, result=result)
     if result != "lost":
+        run.read_domains(at="phase-end")
         run.phase = name + " idle"
         idle = run.watch(time.monotonic() + IDLE)
         result = "lost" if idle == "lost" else result
@@ -1328,7 +1633,7 @@ def cmd_run(args):
         if floor is not None or cap is not None:
             raise Failure("--freq is --floor and --cap at once; give one or the other")
         floor = cap = args.freq
-    phases = args.phase or list(PHASES)
+    phases = args.phase or ALL_PHASES
     times = getattr(args, "times", None)
     if times is None:
         return load_run(args, [(name, name, floor, n == 0) for n, name in enumerate(phases)],
@@ -1382,6 +1687,8 @@ def load_run(args, steps, cap, extra):
     run.read_pmic()
     install_packages(run)
     try:
+        run.start_receiver()
+        run.netconsole_on("start", boot)
         run.fix_freq("start")
         run.fix_idle("start")
         run.hold_latency("start")
@@ -1402,13 +1709,16 @@ def load_run(args, steps, cap, extra):
         run.stop_streams()
         try:
             run.laptop("sudo pkill -f '^python3 -I - _load'; sudo pkill -x stress-ng; "
-                       "sudo pkill -x vkmark; sudo pkill -f '^python3 -I - _latency'",
+                       "sudo pkill -x vkmark; sudo pkill -f '^python3 -I - _latency'; "
+                       "sudo pkill -f '^python3 -I - _genpd'",
                        timeout=20, check=False)
         except Failure:
             pass
         run.restore_freq()
         run.restore_idle()
         run.release_latency()
+        run.netconsole_off()
+        run.stop_receiver()
         run.close()
         text = summary(folder)
         (folder / "summary.txt").write_text(text)
@@ -1453,6 +1763,8 @@ def summary(folder):
     lines += idle_lines(events, start)
     lines += latency_lines(events, start)
     lines += domain_names_lines(events)
+    lines += netconsole_lines(events)
+    netconsole = read_netconsole(folder)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
         lines += ["", f"{name}: {phase_title(name)}"]
@@ -1489,6 +1801,7 @@ def summary(folder):
         lines += departure_lines([e for e in events if e.get("phase") in parts])
         lines += idle_usage_lines(events, (name, name + " idle"))
         lines += domain_usage_lines(events, (name, name + " idle"))
+        lines += crash_lines(events, parts)
         stopped = {}
         for event in events:
             if event["kind"] == "streams-stopped":
@@ -1509,7 +1822,9 @@ def summary(folder):
                                      after(events, event, "freq-set"),
                                      after(events, event, "idle-set"),
                                      after(events, event, "latency-set"),
-                                     after(events, event, "watchdog"))
+                                     after(events, event, "watchdog"),
+                                     netconsole if netconsole_lines(events) else None,
+                                     after(events, event, "netconsole-set"))
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -1674,6 +1989,38 @@ def names_text(names):
                      for domain, states in names.items())
 
 
+def netconsole_lines(events):
+    """How netconsole was set at the start of the run."""
+    first = next((e for e in events if e["kind"] == "netconsole-set"), None)
+    if first is None:
+        return []
+    if not first["ok"]:
+        return [f"netconsole: not set: {first.get('error') or first}"]
+    settings = first.get("settings", {})
+    return [f"netconsole: {settings.get('dev_name')} {settings.get('local_ip')} -> "
+            f"{settings.get('remote_ip')}:{settings.get('remote_port')}, console log level "
+            f"{first.get('level')} (was {first.get('level_before')})"]
+
+
+def crash_lines(events, parts):
+    """A phase's remoteproc crashes and the dumps copied for each."""
+    out = []
+    for crash in [e for e in events if e["kind"] == "crash" and e.get("phase") in parts]:
+        done = next((e for e in events[events.index(crash) + 1:] if e["kind"] == "dumps"
+                     and e.get("remoteproc") == crash["remoteproc"]
+                     and e.get("boot") == crash.get("boot")), None)
+        if done is None:
+            what = "dump copy not finished"
+        elif done["saved"]:
+            what = "dump saved: " + ", ".join(f"dumps/{name} {size} B"
+                                              for name, size in done["saved"].items())
+        else:
+            what = "no dump saved" + (f" ({'; '.join(done['errors'])})" if done["errors"]
+                                      else "")
+        out.append(f"  crash detected in {crash['remoteproc']} at {crash['time']}: {what}")
+    return out
+
+
 def domain_names_lines(events):
     """The domains' idle state names from the first domain reading, and each later reading
     whose names differ, so the summary shows which device tree the run ran on."""
@@ -1690,13 +2037,17 @@ def domain_names_lines(events):
     return out
 
 
-def domain_usage_lines(events, parts):
-    """A phase's entries (and rejections) of each domain idle state, from the readings at its
-    start, after its resets and at the end of its idle, counted within a boot."""
-    readings = [e for e in events if e["kind"] == "domain-usage" and e.get("phase") in parts
-                and "domains" in e]
-    if not readings:
-        return []
+def reading_time(reading):
+    """When a domain reading was taken: its read_at, or the time of its event."""
+    when = reading.get("read_at") or reading["time"]
+    return datetime.datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ")
+
+
+def domain_counts(readings):
+    """(names {(domain, state): name}, entries, rejected, seconds, gap) between domain readings
+    (in order) on the same boot: entries and rejected {(domain, state): count} summed, seconds
+    the time they were counted over, gap True if a reset left a stretch uncounted; entries is
+    None with no two readings on one boot."""
     names, usage, rejected = {}, [], []
     for reading in readings:
         flat_usage, flat_rejected = {}, {}
@@ -1708,14 +2059,49 @@ def domain_usage_lines(events, parts):
         usage.append({"boot": reading["boot"], "usage": flat_usage})
         rejected.append({"boot": reading["boot"], "usage": flat_rejected})
     entries, gap = idle_usage(usage)
-    if entries is None:
-        return ["  domain idle entries: not counted (no two readings on one boot)"]
     refused, _ = idle_usage(rejected)
-    return ["  domain idle entries: " + ", ".join(
+    seconds = sum((reading_time(later) - reading_time(earlier)).total_seconds()
+                  for earlier, later in zip(readings, readings[1:])
+                  if earlier["boot"] == later["boot"])
+    return names, entries, refused or {}, seconds, gap
+
+
+def rate_text(count, seconds):
+    if not seconds:
+        return "? /s"
+    rate = count / seconds
+    return f"{rate:.0f}/s" if rate >= 10 else f"{rate:.1f}/s"
+
+
+def domain_line(title, readings):
+    """One summary line of the domain idle state entries, their rate and rejections."""
+    names, entries, refused, seconds, gap = domain_counts(readings)
+    if entries is None:
+        return f"  {title}: not counted (no two readings on one boot)"
+    return (f"  {title} ({seconds:.0f} s counted): " + ", ".join(
         f"{short_domain(domain)} {names[(domain, state)]} {count} "
-        f"(rejected {refused.get((domain, state), 0)})"
+        f"({rate_text(count, seconds)}, rejected {refused.get((domain, state), 0)})"
         for (domain, state), count in entries.items())
-        + ("; not counted before a reset" if gap else "")]
+        + ("; not counted across a reset" if gap else ""))
+
+
+def domain_usage_lines(events, parts):
+    """A phase's entries (and rejections) of each domain idle state and the entries per
+    second, from the readings at its start, before and after its resets, at its end and at the
+    end of its idle, counted within a boot. With a reading at the end of the load, the load and
+    the idle after it get a line each; runs without one get one line for both."""
+    readings = [e for e in events if e["kind"] == "domain-usage" and e.get("phase") in parts
+                and "domains" in e]
+    if not readings:
+        return []
+    name, idle = parts
+    ends = [n for n, e in enumerate(readings) if e.get("at") == "phase-end"]
+    if not ends:
+        return [domain_line("domain idle entries", readings)]
+    load = [e for e in readings if e["phase"] == name]
+    rest = readings[ends[-1]:]
+    return [domain_line("domain idle entries", load),
+            domain_line("domain idle entries in the idle after it", rest)]
 
 
 def step_limits(events, name):
@@ -1765,7 +2151,7 @@ def sweep_lines(events, start):
                      f"{seconds_between(began['time'], last) if last else '?'} s after the "
                      f"step started{where}")
     if clean:
-        lowest = min(clean, key=lambda f: float("inf") if f == "max" else f)
+        lowest = min(clean, key=lambda f: {"min": 0, "max": float("inf")}.get(f, f))
         lines.append(f"lowest floor with no reset: {lowest}")
     else:
         lines.append("every floor reset")
@@ -1852,7 +2238,7 @@ def after(events, event, kind):
 
 
 def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=None,
-                latency=None, watchdog=None):
+                latency=None, watchdog=None, netconsole=None, netconsole_set=None):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -1869,6 +2255,9 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=No
         out += ["    " + ",".join(r.values()) for r in last]
     out.append("  last 50 kernel log lines:")
     out += ["    " + line for line in kernel.get(before, [])[-50:]]
+    if netconsole is not None:
+        out.append(f"  last {NETCONSOLE_LINES} netconsole lines:")
+        out += ["    " + line for line in netconsole.get(before, [])[-NETCONSOLE_LINES:]]
     if event["kind"] == "reset":
         out.append(f"  kernel after the reset: "
                    f"{release['release'] if release else 'not recorded'}")
@@ -1884,6 +2273,10 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=No
             out.append("  latency limit held again: " + (
                 f"failed: {latency['error']}" if "error" in latency else
                 "ok" if latency["ok"] else f"NOT TAKEN, reads {latency['now_us']} us"))
+        if netconsole_set is not None:
+            out.append("  netconsole set again: " + (
+                "ok" if netconsole_set["ok"] else
+                f"failed: {netconsole_set.get('error') or netconsole_set}"))
         if watchdog is not None:
             out.append("  watchdog bootstatus: " + (
                 f"not read: {watchdog['error']}" if "error" in watchdog else
@@ -1926,7 +2319,9 @@ def main(argv=None):
     if argv[:1] == ["_idle"]:
         return laptop_idle(argv[1:])
     if argv[:1] == ["_genpd"]:
-        return laptop_genpd()
+        return laptop_genpd(argv[1:])
+    if argv[:1] == ["_netconsole"]:
+        return laptop_netconsole(argv[1:])
     if argv[:1] == ["_latency"]:
         return laptop_latency(int(argv[1]))
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
@@ -1938,16 +2333,16 @@ def main(argv=None):
     repeat.add_argument("--times", type=int, required=True, help="how many runs")
     for command in (run, repeat):
         command.add_argument("--phase", action="append", choices=list(PHASES),
-                             help="a phase to run (repeatable; all by default)")
+                             help="a phase to run (repeatable; all but idle by default)")
         command.add_argument("--minutes", type=float, default=30, help="minutes per phase (30)")
         command.add_argument("--freq", type=freq_spec,
-                             help="hold the CPU clocks fixed: max (each policy's "
-                                  "cpuinfo_max_freq) or KHZ (the highest available frequency "
-                                  "not above it)")
+                             help="hold the CPU clocks fixed: min or max (each policy's "
+                                  "cpuinfo_min_freq or cpuinfo_max_freq) or KHZ (the highest "
+                                  "available frequency not above it)")
         command.add_argument("--floor", type=freq_spec,
-                             help="set only scaling_min_freq: max or KHZ, as for --freq")
+                             help="set only scaling_min_freq: min, max or KHZ, as for --freq")
         command.add_argument("--cap", type=freq_spec,
-                             help="set only scaling_max_freq: max or KHZ, as for --freq")
+                             help="set only scaling_max_freq: min, max or KHZ, as for --freq")
         command.add_argument("--uptime", type=int,
                              help="start the first phase (of each run) when the laptop has been "
                                   "up this many seconds, rebooting it first if it has been up "
@@ -1970,7 +2365,7 @@ def main(argv=None):
                        help="the phase to run")
     sweep.add_argument("--minutes", type=float, required=True, help="minutes per floor")
     sweep.add_argument("--floor", type=floor_list, required=True,
-                       help="floors in order, separated by commas: max or KHZ each")
+                       help="floors in order, separated by commas: min, max or KHZ each")
     sweep.add_argument("--cap", type=freq_spec, help="scaling_max_freq for every step")
     sweep.add_argument("--note", help="a line for events.log")
     report = commands.add_parser("report", help="print the summary of a run directory again")
