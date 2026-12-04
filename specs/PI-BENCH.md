@@ -149,6 +149,15 @@ controller's shared receive FIFO and stall every OUT endpoint, the network's inc
 starts with the gadget, and `gadget down` stops it first, because removing the serial function
 waits for the port to close.
 
+**Remote wakeup:** the configuration's `bmAttributes` is `0xe0` (self-powered, remote wakeup),
+so the host can arm the keyboard to wake it from sleep, as it does a USB keyboard. When the host
+sleeps it suspends the bus and the UDC state reads `suspended`; a key written then never arrives.
+`bench key` and `bench type` check the UDC state first: when it is `suspended` they request remote
+wakeup by writing `1` to `/sys/class/udc/<udc>/srp` (which calls the controller's wakeup), wait up
+to 10 s for the state to return to `configured`, and then send the keys. If the host does not wake,
+they exit with one line of reason (the host has not armed the keyboard for wakeup, or the
+controller cannot send it). `bench wake` does only the wakeup.
+
 The gadget is started after `/srv/bench` is mounted. It stays bound when the host reboots, sleeps or is switched off; the host enumerates it
 again by itself when it comes back. `bench gadget down` unbinds and removes it.
 
@@ -173,6 +182,7 @@ Class Definition for HID 1.11, Appendix B.1), named in the code.
 | `bench gadget up` / `down` | create and bind, or unbind and remove, the gadget |
 | `bench key <name>...` | press and release each named key in turn: letters, digits, `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`, `right`, `f1` to `f12`, `del`, and chords written with `+` (`ctrl+alt+del`). `--hold <ms>` holds each key; `--gap <ms>` waits between keys (defaults 50 and 100 ms). |
 | `bench type <text>` | type a text string (US layout) |
+| `bench wake` | wake a sleeping host by USB remote wakeup (see Remote wakeup); exits 0 at once if the host is awake |
 | `bench drive load <file>` | present `<file>` as the drive's medium (the host sees a media change) |
 | `bench drive eject` | remove the medium |
 | `bench drive status` | the loaded file or none |
@@ -311,7 +321,8 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
 **unattended**.
 
 1. **Unattended.** The workflow runs the unit tests of `bench.py` (the keyboard descriptor equals
-   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports; the update
+   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports; the remote
+   wakeup decision for each UDC state, against a faked `/sys/class/udc`; the update
    logic: reading an image's partition table, choosing the other slot, writing `config.txt` and
    `tryboot.txt`, the commit by rename, and the health check's decision for each failure; the
    settings: a change is written by rename, `show` prints no password, the two refusals) and of
@@ -376,9 +387,14 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
     file from the internet through the Pi with a matching SHA-256. With sharing off and the lease
     renewed again, the laptop has no route through the Pi; with its Wi-Fi back on, its routes are
     as before the test. After a reboot of the Pi, sharing is off.
-16. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
+16. **Unattended.** The laptop's `lsusb -v` shows the gadget's configuration with `Remote Wakeup`,
+    and its `power/wakeup` for the gadget reads `enabled`. The laptop is put to sleep
+    (`systemctl suspend` over SSH); once `bench status` shows the host suspended, `bench key shift`
+    wakes it: SSH answers within 60 s and the laptop's journal shows the resume. Then `bench wake`
+    alone does the same. With the laptop awake, `bench wake` exits 0 and sends nothing.
+17. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
     image it links exists; `exiftool` finds no camera make, model, GPS or date in any photo.
-17. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
+18. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
     `flash.py` again without `--new-settings`: it asks no questions and names the kept settings.
     Back in the Pi, it comes up with the same host key fingerprint, host name, user and Wi-Fi.
 
