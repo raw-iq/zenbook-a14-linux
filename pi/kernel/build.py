@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Builds the bench kernel as a Debian package: the Raspberry Pi kernel at the
 commit in pi/kernel/base, with the patches in pi/kernel/ applied in name
-order, configured with bcm2711_defconfig and the release suffix -v8-bench.
+order, configured with bcm2711_defconfig (CONFIG_LOCALVERSION "-v8") and built with
+LOCALVERSION=-bench, so the release is <version>-v8-bench.
 Runs on an arm64 Linux host with the kernel build packages installed.
 
     build.py --src <dir> --out <dir> [--build <n>]
@@ -21,7 +22,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFCONFIG = "bcm2711_defconfig"
-LOCALVERSION = "-v8-bench"
+LOCALVERSION = "-bench"  # after the defconfig's CONFIG_LOCALVERSION "-v8"
 
 
 def run(cmd, cwd, **kw):
@@ -58,10 +59,9 @@ def apply_patches(src):
 
 def configure(src):
     run(["make", "-s", DEFCONFIG], src)
-    run(["scripts/config", "--set-str", "LOCALVERSION", LOCALVERSION], src)
-    run(["make", "-s", "olddefconfig"], src)
-    # LOCALVERSION= on the command line: no "+" for a tree that is not at a tag
-    release = output(["make", "-s", "LOCALVERSION=", "kernelrelease"], src)
+    # LOCALVERSION on the command line also keeps setlocalversion from adding
+    # "+" for a tree that is not at a tag
+    release = output(["make", "-s", "LOCALVERSION=" + LOCALVERSION, "kernelrelease"], src)
     if not release.endswith("-bench"):
         sys.exit("kernel release %s does not end in -bench" % release)
     return release
@@ -69,7 +69,7 @@ def configure(src):
 
 def build(src, out, release, number):
     version = output(["make", "-s", "kernelversion"], src)
-    cmd = ["make", "-j%d" % os.cpu_count(), "LOCALVERSION=", "KDEB_PKGVERSION=%s-%s" % (version, number), "bindeb-pkg"]
+    cmd = ["make", "-j%d" % os.cpu_count(), "LOCALVERSION=" + LOCALVERSION, "KDEB_PKGVERSION=%s-%s" % (version, number), "bindeb-pkg"]
     log = os.path.join(out, "build.log")
     print("+ " + " ".join(cmd) + " > " + log, flush=True)
     with open(log, "w") as f:
