@@ -1,0 +1,128 @@
+From 02896abe41634430bdc12d419a5fa7a2694046a4 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Fri, 4 Dec 2026 17:21:32 +0100
+Subject: [PATCH 1/2] usb: dwc2: gadget: report the suspended state
+
+dwc2 calls the gadget driver's suspend and resume callbacks when the host
+suspends and resumes the bus, but it never changes the gadget state. The
+UDC's state attribute therefore reads "configured" while the bus is
+suspended, and user space cannot tell that a write to a function, such as
+a HID report, will not reach the host until the bus resumes.
+
+Set the gadget state to USB_STATE_SUSPENDED when the bus is suspended and
+return it to the previous state when the bus resumes, as the aspeed and
+gr_udc drivers do. A bus reset while suspended moves the state on through
+usb_gadget_udc_reset() as before.
+---
+ drivers/usb/dwc2/core.h      |  6 ++++++
+ drivers/usb/dwc2/core_intr.c |  2 ++
+ drivers/usb/dwc2/gadget.c    | 35 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 43 insertions(+)
+
+diff --git a/drivers/usb/dwc2/core.h b/drivers/usb/dwc2/core.h
+index 34127b890..d3f068391 100644
+--- a/drivers/usb/dwc2/core.h
++++ b/drivers/usb/dwc2/core.h
+@@ -1015,6 +1015,7 @@ struct dwc2_hregs_backup {
+  * @test_mode:          USB test mode requested by the host
+  * @remote_wakeup_allowed: True if device is allowed to wake-up host by
+  *                      remote-wakeup signalling
++ * @resume_state:       Gadget state to return to when a suspended bus resumes
+  * @setup_desc_dma:	EP0 setup stage desc chain DMA address
+  * @setup_desc:		EP0 setup stage desc chain pointer
+  * @ctrl_in_desc_dma:	EP0 IN data phase desc chain DMA address
+@@ -1222,6 +1223,7 @@ struct dwc2_hsotg {
+ 	unsigned int enabled:1;
+ 	unsigned int connected:1;
+ 	unsigned int remote_wakeup_allowed:1;
++	enum usb_device_state resume_state;
+ 	struct dwc2_hsotg_ep *eps_in[MAX_EPS_CHANNELS];
+ 	struct dwc2_hsotg_ep *eps_out[MAX_EPS_CHANNELS];
+ #endif /* CONFIG_USB_DWC2_PERIPHERAL || CONFIG_USB_DWC2_DUAL_ROLE */
+@@ -1435,6 +1437,8 @@ int dwc2_gadget_exit_partial_power_down(struct dwc2_hsotg *hsotg,
+ void dwc2_gadget_enter_clock_gating(struct dwc2_hsotg *hsotg);
+ void dwc2_gadget_exit_clock_gating(struct dwc2_hsotg *hsotg,
+ 				   int rem_wakeup);
++void dwc2_gadget_state_suspend(struct dwc2_hsotg *hsotg);
++void dwc2_gadget_state_resume(struct dwc2_hsotg *hsotg);
+ int dwc2_hsotg_tx_fifo_count(struct dwc2_hsotg *hsotg);
+ int dwc2_hsotg_tx_fifo_total_depth(struct dwc2_hsotg *hsotg);
+ int dwc2_hsotg_tx_fifo_average_depth(struct dwc2_hsotg *hsotg);
+@@ -1482,6 +1486,8 @@ static inline int dwc2_gadget_exit_partial_power_down(struct dwc2_hsotg *hsotg,
+ static inline void dwc2_gadget_enter_clock_gating(struct dwc2_hsotg *hsotg) {}
+ static inline void dwc2_gadget_exit_clock_gating(struct dwc2_hsotg *hsotg,
+ 						 int rem_wakeup) {}
++static inline void dwc2_gadget_state_suspend(struct dwc2_hsotg *hsotg) {}
++static inline void dwc2_gadget_state_resume(struct dwc2_hsotg *hsotg) {}
+ static inline int dwc2_hsotg_tx_fifo_count(struct dwc2_hsotg *hsotg)
+ { return 0; }
+ static inline int dwc2_hsotg_tx_fifo_total_depth(struct dwc2_hsotg *hsotg)
+diff --git a/drivers/usb/dwc2/core_intr.c b/drivers/usb/dwc2/core_intr.c
+index 7d3e64180..efc1e9148 100644
+--- a/drivers/usb/dwc2/core_intr.c
++++ b/drivers/usb/dwc2/core_intr.c
+@@ -452,6 +452,7 @@ static void dwc2_handle_wakeup_detected_intr(struct dwc2_hsotg *hsotg)
+ 			/* Change to L0 state */
+ 			hsotg->lx_state = DWC2_L0;
+ 		}
++		dwc2_gadget_state_resume(hsotg);
+ 	} else {
+ 		if (hsotg->lx_state == DWC2_L2) {
+ 			if (hsotg->in_ppd) {
+@@ -574,6 +575,7 @@ static void dwc2_handle_usb_suspend_intr(struct dwc2_hsotg *hsotg)
+ 			 * spinlock
+ 			 */
+ 			hsotg->lx_state = DWC2_L2;
++			dwc2_gadget_state_suspend(hsotg);
+ 
+ 			/* Call gadget suspend callback */
+ 			call_gadget(hsotg, suspend);
+diff --git a/drivers/usb/dwc2/gadget.c b/drivers/usb/dwc2/gadget.c
+index 94e73c82f..6c208a9f9 100644
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -4638,6 +4638,41 @@ static int dwc2_hsotg_udc_stop(struct usb_gadget *gadget)
+ 	return 0;
+ }
+ 
++/**
++ * dwc2_gadget_state_suspend() - Show a suspended bus in the gadget state.
++ *
++ * @hsotg: Programming view of the DWC_otg controller
++ *
++ * Saves the gadget state for dwc2_gadget_state_resume() and sets it to
++ * USB_STATE_SUSPENDED, so the UDC's state attribute shows that the host
++ * has suspended the bus.
++ */
++void dwc2_gadget_state_suspend(struct dwc2_hsotg *hsotg)
++{
++	if (hsotg->gadget.state == USB_STATE_SUSPENDED)
++		return;
++
++	hsotg->resume_state = hsotg->gadget.state;
++	usb_gadget_set_state(&hsotg->gadget, USB_STATE_SUSPENDED);
++}
++
++/**
++ * dwc2_gadget_state_resume() - Restore the gadget state the bus suspended.
++ *
++ * @hsotg: Programming view of the DWC_otg controller
++ *
++ * Returns the gadget state to the one saved by dwc2_gadget_state_suspend().
++ * Does nothing if the state has changed since, for example to
++ * USB_STATE_DEFAULT by a bus reset.
++ */
++void dwc2_gadget_state_resume(struct dwc2_hsotg *hsotg)
++{
++	if (hsotg->gadget.state != USB_STATE_SUSPENDED)
++		return;
++
++	usb_gadget_set_state(&hsotg->gadget, hsotg->resume_state);
++}
++
+ /**
+  * dwc2_hsotg_gadget_getframe - read the frame number
+  * @gadget: The usb gadget state
+-- 
+2.53.0
+

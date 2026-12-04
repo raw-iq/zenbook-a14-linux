@@ -1,0 +1,40 @@
+#!/bin/bash
+# Replaces Raspberry Pi OS's kernel with the bench kernel the workflow built
+# (pi/kernel/build.py, package in IGconf_bench_kernel): removes the stock
+# kernel packages, installs the bench kernel package (its postinst makes the
+# initramfs) and holds it, then copies its kernel, initramfs, device trees and
+# overlays to the boot partition, because Raspberry Pi OS's copy hook handles
+# only kernels named *-rpi-<flavour>. A late hook, so it runs after the
+# built-in initramfs-tools hook has written its configuration.
+
+set -eu
+
+root=$1
+fw=$root/boot/firmware
+deb=${IGconf_bench_kernel:-}
+
+[[ -n $deb && -s $deb ]] || { echo "customize50-kernel: no kernel package at '$deb' (IGconf_bench_kernel)" >&2; exit 1; }
+package=$(dpkg-deb -f "$deb" Package)
+release=${package#linux-image-}
+[[ $package == linux-image-* && $release == *-bench ]] || { echo "customize50-kernel: $package is not a -bench kernel image" >&2; exit 1; }
+
+stock=$(chroot "$root" dpkg-query -W -f '${Package}\n' 'linux-image-*' 'linux-base-*' 2>/dev/null | grep -E -- '-rpi-v8$' || true)
+echo "customize50-kernel: removing $(echo $stock)"
+[[ -z $stock ]] || chroot "$root" dpkg --purge $stock
+
+cp "$deb" "$root/var/tmp/"
+chroot "$root" dpkg -i "/var/tmp/$(basename "$deb")"
+rm "$root/var/tmp/$(basename "$deb")"
+chroot "$root" apt-mark hold "$package"
+
+lib=$root/usr/lib/linux-image-$release
+[[ -s $root/boot/vmlinuz-$release && -s $root/boot/initrd.img-$release ]] || { echo "customize50-kernel: no kernel or initramfs for $release in /boot" >&2; exit 1; }
+rm -f "$fw"/kernel*.img "$fw"/initramfs* "$fw"/*.dtb
+rm -rf "$fw/overlays"
+mkdir -p "$fw/overlays"
+cp "$root/boot/vmlinuz-$release" "$fw/kernel8.img"
+cp "$root/boot/initrd.img-$release" "$fw/initramfs8"
+cp "$lib"/broadcom/bcm27*.dtb "$fw/"
+cp "$lib"/overlays/*.dtbo "$fw/overlays/"
+[[ ! -f $lib/overlays/README ]] || cp "$lib/overlays/README" "$fw/overlays/"
+echo "customize50-kernel: $release, $(ls "$fw"/*.dtb | wc -l) device trees, $(ls "$fw"/overlays/*.dtbo | wc -l) overlays"

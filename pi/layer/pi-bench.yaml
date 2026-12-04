@@ -13,6 +13,16 @@
 #  openssh-server,
 #  systemd-timesyncd,
 #  wireless-regulatory
+#
+# X-Env-VarPrefix: bench
+#
+# X-Env-Var-kernel:
+# X-Env-Var-kernel-Desc: The bench kernel's linux-image package, built by
+#  pi/kernel/build.py. The late customize hook installs it in place of the
+#  stock kernel.
+# X-Env-Var-kernel-Required: n
+# X-Env-Var-kernel-Valid: string-or-empty
+# X-Env-Var-kernel-Set: y
 # METAEND
 ---
 mmdebstrap:

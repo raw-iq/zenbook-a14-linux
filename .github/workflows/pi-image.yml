@@ -1,7 +1,9 @@
-# Runs the unit tests of pi/bench.py and pi/flash.py, then builds the Raspberry Pi Zero 2 W bench image
-# (Raspberry Pi OS Lite, 64-bit, Debian trixie) with rpi-image-gen from
-# pi/config, pi/layer and pi/bench.py, checks it for secrets, boots slot A in
-# QEMU and uploads it as pi-bench-<branch>-<run number>.
+# Runs the unit tests of pi/bench.py and pi/flash.py and builds the bench
+# kernel (pi/kernel/build.py) side by side, then builds the Raspberry Pi Zero 2
+# W bench image (Raspberry Pi OS Lite, 64-bit, Debian trixie) with
+# rpi-image-gen from pi/config, pi/layer, pi/bench.py and that kernel, checks
+# it for secrets, boots slot A in QEMU and uploads it as
+# pi-bench-<branch>-<run number>.
 name: pi-image
 
 on:
@@ -20,9 +22,67 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  unit:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install Python and git
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3
+
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Unit tests of bench.py and flash.py
+        run: python3 -m unittest discover -s pi -p 'test_*.py' -v
+
+  kernel:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    container:
+      image: debian:trixie
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Start the clock
+        run: date +%s > "$RUNNER_TEMP/start"
+
+      - name: Install the kernel build packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates build-essential bc bison flex libssl-dev libelf-dev libdw-dev \
+            debhelper-compat rsync kmod cpio python3 xz-utils zstd
+          gcc --version | head -n 1
+
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Build the bench kernel package
+        run: python3 pi/kernel/build.py --src /opt/kernel/linux --out /opt/kernel/out --build "$GITHUB_RUN_NUMBER"
+
+      - name: Upload the kernel package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-kernel
+          path: /opt/kernel/out/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Kernel build time
+        if: always()
+        run: |
+          secs=$(( $(date +%s) - $(cat "$RUNNER_TEMP/start") ))
+          echo "Kernel job: $((secs / 60)) min $((secs % 60)) s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: [unit, kernel]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     container:
       image: debian:trixie
       # mmdebstrap mounts proc, sys and devpts in the chroot; the check mounts
@@ -51,8 +111,11 @@ jobs:
       - name: Check out this repository
         uses: actions/checkout@v4
 
-      - name: Unit tests of bench.py and flash.py
-        run: python3 -m unittest discover -s pi -p 'test_*.py' -v
+      - name: Download the kernel package
+        uses: actions/download-artifact@v4
+        with:
+          name: pi-kernel
+          path: /opt/kernel
 
       - name: 1. Fetch rpi-image-gen
         run: |
@@ -77,8 +140,9 @@ jobs:
         run: |
           mkdir -p "$WORK"
           # The slot directory's bench-version: image name and commit.
+          deb=$(ls /opt/kernel/linux-image-*.deb)
           "$IG/rpi-image-gen" build -S "$GITHUB_WORKSPACE/pi" -c pi-bench.yaml -B "$WORK" \
-            -- "IGconf_bench_version=$NAME@${GITHUB_SHA::7}"
+            -- "IGconf_bench_version=$NAME@${GITHUB_SHA::7}" "IGconf_bench_kernel=$deb"
           img=$(find "$WORK" -path '*/deploy-*' -name 'pi-bench.img' | head -n 1)
           [ -n "$img" ] || img=$(find "$WORK" -name 'pi-bench.img' | head -n 1)
           [ -n "$img" ] || { echo "::error::no pi-bench.img under $WORK"; find "$WORK" -maxdepth 3; exit 1; }
@@ -123,7 +187,7 @@ jobs:
           start=$(cat "$RUNNER_TEMP/start")
           secs=$(( $(date +%s) - start ))
           {
-            echo "Run time: $((secs / 60)) min $((secs % 60)) s"
+            echo "Image job: $((secs / 60)) min $((secs % 60)) s (the kernel job's time is in its own summary)"
             if [ -n "${IMG_XZ_SIZE:-}" ]; then
               echo "Image: $((IMG_RAW_SIZE / 1048576)) MiB, compressed $IMG_XZ_SIZE bytes ($((IMG_XZ_SIZE / 1048576)) MiB)"
             fi
