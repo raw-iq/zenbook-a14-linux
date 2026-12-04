@@ -48,7 +48,7 @@ not appear with the supply, a data wire is cut.
 - **Build:** `.github/workflows/pi-image.yml` on `ubuntu-24.04-arm`, running rpi-image-gen in a
   Debian trixie arm64 container. Same branch rules as the kernel workflow: it runs on a push to any
   branch that changes `pi/` or the workflow, and by manual start. The documentation check (test
-  16) runs on its own in `.github/workflows/docs.yml`, on a push to any branch that changes
+  17) runs on its own in `.github/workflows/docs.yml`, on a push to any branch that changes
   `docs/`, `pi/check-docs.py` or that workflow, so a change to a guide or an image builds no image. The artifact is the
   compressed image (`.img.xz`) and its SHA-256, kept 30 days, named
   `pi-bench-<branch>-<run number>`.
@@ -62,17 +62,26 @@ not appear with the supply, a data wire is cut.
   Nothing else from Raspberry Pi OS Desktop.
 - **Kernel:** the image ships its own kernel instead of Raspberry Pi OS's, because the stock
   `dwc2` USB controller driver cannot send remote wakeup (see Remote wakeup): its gadget
-  operations have no `.wakeup`, so a wakeup request returns `-EOPNOTSUPP`. The kernel is the
-  Raspberry Pi kernel at the release the stock image ships (`rpi-6.18.y`, pinned to a commit in
-  `pi/kernel/`), configured with its 64-bit defconfig for this board (`bcm2711_defconfig`), with
-  one patch, `pi/kernel/0001-usb-dwc2-gadget-remote-wakeup.patch`. The patch adds a `.wakeup`
-  operation to the `dwc2` gadget: when the bus is suspended and the host has enabled remote
-  wakeup, it brings the controller out of clock gating or partial power down, sets
-  `DCTL.RmtWkUpSig` for 5 ms (USB 2.0 section 7.1.7.7 allows 1 to 15 ms) and clears it; otherwise
-  it returns an error. It is written in kernel style with a commit message, so it can be sent
-  upstream. The workflow builds the kernel, its modules and device trees in the same run as the
-  image, and the image installs them in place of the stock kernel package, which is held so no
-  upgrade replaces it. `uname -r` carries the suffix `-bench`.
+  operations have no `.wakeup`, so a wakeup request returns `-EOPNOTSUPP`. It also never changes
+  the gadget state when the host suspends the bus, so the UDC state reads `configured` while the
+  host sleeps. The kernel is the Raspberry Pi kernel at the release the stock image ships
+  (`rpi-6.18.y`, pinned to a commit in `pi/kernel/base`), configured with its 64-bit defconfig
+  for this board (`bcm2711_defconfig`), with two patches in `pi/kernel/`:
+  - `0001-usb-dwc2-gadget-report-the-suspended-state.patch` sets the gadget state to
+    `suspended` when the host suspends the bus and back to the state before when the bus resumes.
+  - `0002-usb-dwc2-gadget-add-remote-wakeup.patch` adds a `.wakeup` operation to the `dwc2`
+    gadget: when the bus is suspended and the host has enabled remote wakeup, it brings the
+    controller out of clock gating or partial power down, sets `DCTL.RmtWkUpSig` for 5 ms (USB
+    2.0 section 7.1.7.7 allows 1 to 15 ms), clears it and returns the gadget state to the one
+    before the suspend; otherwise it returns an error.
+
+  The patches are written in kernel style with commit messages, so they can be sent upstream
+  (each needs the sender's `Signed-off-by`). The workflow builds the kernel as a Debian package
+  (`bindeb-pkg`) in the same run as the image. The image removes the stock kernel packages,
+  installs the bench kernel package and holds it, so no upgrade replaces it, and copies its
+  kernel, initramfs, device trees and overlays to the boot partition itself, because Raspberry
+  Pi OS's copy hook handles only its own kernels (`*-rpi-v8`). `uname -r` is
+  `<version>-v8-bench`.
 - **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect. The
   DHCP client identifies itself by its MAC address (`ClientIdentifier=mac`): the read-only root
   gets a new machine-id at every boot, and an identifier derived from it would get a new address
@@ -167,7 +176,9 @@ so the host can arm the keyboard to wake it from sleep, as it does a USB keyboar
 sleeps it suspends the bus and the UDC state reads `suspended`; a key written then never arrives.
 `bench key` and `bench type` check the UDC state first: when it is `suspended` they request remote
 wakeup by writing `1` to `/sys/class/udc/<udc>/srp` (which calls the controller's wakeup), wait up
-to 10 s for the state to return to `configured`, and then send the keys. If the host does not wake,
+to 10 s for the state to return to `configured` and stay there for 1 s, and then send the keys.
+The state must hold, because a wakeup the host does not answer leaves the bus idle, and the
+controller reports it suspended again within milliseconds. If the host does not wake,
 they exit with one line of reason (the host has not armed the keyboard for wakeup, or the
 controller cannot send it). `bench wake` does only the wakeup.
 
@@ -177,7 +188,7 @@ again by itself when it comes back. `bench gadget down` unbinds and removes it.
 ## Programs
 
 Every program in `pi/` is Python 3, standard library only: `bench.py`, `bench-firstboot`, the
-image check run by the workflow (`check-image.py`), `flash.py` and the test script.
+image check run by the workflow (`check-image.py`), the kernel build (`kernel/build.py`), `flash.py` and the test script.
 Shell is used only where the tool running the file requires it: rpi-image-gen's hooks, and
 `bench-overlay-init`, which runs as PID 1 before `/proc` is mounted.
 
