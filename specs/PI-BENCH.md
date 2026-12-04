@@ -60,6 +60,19 @@ not appear with the supply, a data wire is cut.
   echoed announcement for a name conflict and renamed the Pi. `nftables` for network sharing.
   `git`, so the setup test install can check the git bundles of its laptop backup on the Pi.
   Nothing else from Raspberry Pi OS Desktop.
+- **Kernel:** the image ships its own kernel instead of Raspberry Pi OS's, because the stock
+  `dwc2` USB controller driver cannot send remote wakeup (see Remote wakeup): its gadget
+  operations have no `.wakeup`, so a wakeup request returns `-EOPNOTSUPP`. The kernel is the
+  Raspberry Pi kernel at the release the stock image ships (`rpi-6.18.y`, pinned to a commit in
+  `pi/kernel/`), configured with its 64-bit defconfig for this board (`bcm2711_defconfig`), with
+  one patch, `pi/kernel/0001-usb-dwc2-gadget-remote-wakeup.patch`. The patch adds a `.wakeup`
+  operation to the `dwc2` gadget: when the bus is suspended and the host has enabled remote
+  wakeup, it brings the controller out of clock gating or partial power down, sets
+  `DCTL.RmtWkUpSig` for 5 ms (USB 2.0 section 7.1.7.7 allows 1 to 15 ms) and clears it; otherwise
+  it returns an error. It is written in kernel style with a commit message, so it can be sent
+  upstream. The workflow builds the kernel, its modules and device trees in the same run as the
+  image, and the image installs them in place of the stock kernel package, which is held so no
+  upgrade replaces it. `uname -r` carries the suffix `-bench`.
 - **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect. The
   DHCP client identifies itself by its MAC address (`ClientIdentifier=mac`): the read-only root
   gets a new machine-id at every boot, and an identifier derived from it would get a new address
@@ -331,7 +344,7 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
    and nothing is written to the boot partition beyond the image; the re-flash path never writes
    inside the settings partition's sectors). Then it builds the image on a push to the pull request
    branch; the run time, image size and root contents size are in the PR. The image has the
-   partitions of Card layout and holds no Wi-Fi password, SSH private key or user password, and its
+   partitions of Card layout, its kernel's release ends in `-bench`, and it holds no Wi-Fi password, SSH private key or user password, and its
    settings partition is empty (checked by mounting it in the workflow and searching; private-key
    blocks inside library source files, such as test vectors, are listed, not counted). Then
    `boot-test.py` boots slot A of the built image in QEMU's Raspberry Pi 3B machine with the
