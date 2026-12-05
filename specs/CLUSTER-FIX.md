@@ -71,22 +71,27 @@ From LOAD tests 6 to 19 and the idle-state research:
   parameter reads back. When the test ends it removes the drop-in and runs `update-grub` again.
   The summary gives the command line of every boot.
 - The summary also gives, per domain and phase, the vetoes the lead counted (see each lead),
-  next to the entries per second, and states whether CL4, CL5 and SS3 were each entered.
+  next to the entries per second, and states whether CL4, CL5 and SS3 were each entered. It
+  counts the AOSS `pwr_state` messages each boot sent (lead 3) and shows every error in full,
+  and gives each late start (lead 4) with its uptime and reason.
 
 ## Leads
 
 Tried in this order; each is screened alone first.
 
 1. **Cluster governor checks** (`cpuidle_psci_domain.veto=1`, with `veto_bias_us`, default
-   10000, and `veto_history`, default 5). Before a cluster or system domain powers down
-   (`GENPD_NOTIFY_PRE_OFF`, or the genpd CPU governor's `power_down_ok`), the power-down is
-   refused when:
-   - any CPU of the domain has an IPI pending, if the GIC or the arch code can tell;
-   - the domain's last `veto_history` idle residencies, ignoring any older than 40 ms, predict
-     a stay shorter than the state's minimum residency;
-   - the domain last woke less than `veto_bias_us` ago.
-   Each refusal is counted per reason and per domain in debugfs. The domain then idles at the
-   CPU state only; it is not kept out of a state for longer than the one idle period.
+   10000, and `veto_history`, default 5, at most 16). Before a cluster or system domain powers
+   down in the runtime idle path (the genpd CPU governor's `power_down_ok`, after its own
+   checks; system suspend does not use it), the power-down is refused when:
+   - any CPU of the domain has a call-function IPI queued, a task queued or a wakeup pending
+     (the GIC driver has no query for another CPU's pending SGIs, so the scheduler's per-CPU
+     state stands in for it);
+   - the mean of the domain's last `veto_history` idle residencies, leaving out any older than
+     40 ms and needing at least two, is below the chosen state's minimum residency;
+   - the domain last powered on less than `veto_bias_us` ago.
+   Each refusal is counted per reason and per domain in debugfs
+   (`/sys/kernel/debug/cpuidle_psci_domain/vetoes`). The domain then idles at the CPU state
+   only; it is not kept out of a state for longer than the one idle period.
 2. **cdsp votes kept after handover** (`qcom_q6v5_pas.keep_proxy=cdsp`): the cdsp's proxy
    votes (its power domains at the levels the driver sets, the `xo` clock, the interconnect
    path) are not dropped at handover and are released only when the cdsp stops.
@@ -95,9 +100,11 @@ Tried in this order; each is screened alone first.
    starts and `val: off` before it stops, for every subsystem that has a `load_state` name.
    An error reply from AOSS is logged, and the summary shows it.
 4. **cdsp started late** (`qcom_q6v5_pas.late_boot=cdsp`): the cdsp does not start at boot. The
-   load test starts it through `/sys/class/remoteproc/<cdsp>/state` once the kernel log shows
-   no `sync_state()` pending for the interconnect, clock and power-domain providers, or at
-   uptime 90 s if that never happens, and records which.
+   load test starts it through `/sys/class/remoteproc/<cdsp>/state` once every interconnect,
+   clock and power-domain provider with a `sync_state` reads 1 in its `state_synced` file, or
+   at uptime 90 s if that never happens, and records which and the providers still pending.
+   The kernel log cannot tell this: it prints `sync_state() pending` at a timeout and nothing
+   when the state syncs later.
 
 A lead that needs an interface the kernel does not offer is reported with what is missing; the
 spec is then revised rather than the lead built differently.
@@ -126,7 +133,7 @@ runs are repeated on that build, and the pull request for this branch carries it
 
 1. **Unattended.** Unit tests for the load test additions (made-up data, no SSH): the GRUB
    drop-in text, checking `/proc/cmdline` and the parameter read-back, choosing when to start a
-   late cdsp from kernel log lines, and the veto counts in the summary.
+   late cdsp from the providers' `state_synced`, and the veto counts in the summary.
 2. **Unattended.** The kernel build workflow builds `cluster-fix`. On the laptop the build
    boots with no parameters, lists `cluster-cl4` and `cluster-cl5` on every cluster domain and
    `cluster-ss3` on the system domain, and every lead's parameter reads back as off.
