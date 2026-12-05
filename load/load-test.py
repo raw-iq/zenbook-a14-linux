@@ -36,8 +36,8 @@ Commands:
 
 Every run also has the laptop's netconsole send each kernel message over UDP to the Pi
 (netconsole.log), copies the devcoredump data to the run directory when a remoteproc crashes
-(dumps/; firmware memory, kept on the Pi), and reads TZ's diagnostic log at the start and after
-every reset (tzlog-<boot id>.bin; kept on the Pi).
+(dumps/; firmware memory, kept on the Pi), and with --tzlog reads TZ's diagnostic log at the
+start and after every reset (tzlog-<boot id>.bin; kept on the Pi).
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
 the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
@@ -2277,7 +2277,8 @@ def load_run(args, steps, cap, extra):
               idle=run.idle_spec or "",
               idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "",
               latency=run.latency_us if run.latency_us is not None else "",
-              cmdline=run.cmdline or "", **extra,
+              cmdline=run.cmdline or "", tzlog=bool(getattr(args, "tzlog", False)),
+              **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
@@ -2289,9 +2290,10 @@ def load_run(args, steps, cap, extra):
             run.check_cmdline("start")
         run.start_late("start", run.phase)
         run.read_pmic()
-        boot = run.read_tzlog("start", boot)
-        if boot is None:
-            raise Failure("the laptop did not answer SSH again after the TZ log read")
+        if getattr(args, "tzlog", False):
+            boot = run.read_tzlog("start", boot)
+            if boot is None:
+                raise Failure("the laptop did not answer SSH again after the TZ log read")
         install_packages(run)
     except BaseException:
         run.remove_cmdline()
@@ -3205,6 +3207,9 @@ def main(argv=None):
                              help="add ARGS to the laptop's kernel command line for the test "
                                   f"(a GRUB drop-in, {GRUB_DROPIN}), rebooting into it first; "
                                   "the drop-in is removed at the end")
+        command.add_argument("--tzlog", action="store_true",
+                             help="read TZ's diagnostic log at the start and after every reset "
+                                  "(every read so far reset the laptop)")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "

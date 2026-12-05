@@ -989,11 +989,17 @@ class Commands(Folder):
         self.assertEqual(self.phases[1][3:5], (None, 2200000))
         self.assertEqual(self.phases[1][6]["policy0"], 1056000)
 
-    def test_run_reads_the_tz_log_first(self):
-        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
+    def test_run_reads_the_tz_log_first_with_tzlog(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1", "--tzlog"]), 0)
         kinds = [e["kind"] for e in lt.read_events(self.run.dir)]
         self.assertEqual(kinds[:5], ["start", "cmdline", "pmic", "tzlog", "netconsole-set"])
         self.assertEqual(lt.read_events(self.run.dir)[3]["why"], "start")
+
+    def test_run_leaves_the_tz_log_alone_by_default(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
+        kinds = [e["kind"] for e in lt.read_events(self.run.dir)]
+        self.assertNotIn("tzlog", kinds)
+        self.assertEqual(kinds[:4], ["start", "cmdline", "pmic", "netconsole-set"])
 
     def test_sweep_stops_at_a_floor_above_the_cap(self):
         self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1", "--floor",
