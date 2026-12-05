@@ -154,4 +154,21 @@ Tests stop at the first lead that passes test 8; the leads after it are not run.
 
 ## Results
 
-No test has run yet.
+Build `7.4.0-rc5-a14-cluster-fix-32` runs tests 2 to 4. It carries this branch's five patches,
+numbered 0016 to 0020 at the time, without the two patches `main` has gained since (the USB-C
+PHY and the RTC offset); the rebased branch numbers them 0018 to 0022.
+
+- **Test 2:** the build boots with no parameters. Every cluster domain lists `cluster-cl4` and
+  `cluster-cl5`, the system domain `cluster-ss3`, all three are entered, and every lead's
+  parameter reads off (`veto` N, `veto_bias_us` 10000, `veto_history` 5, `keep_proxy` and
+  `late_boot` empty, `pwr_state` N).
+- **Test 3:** 3 of 3 runs reset, 188, 1312 and 1039 s into the bursts (uptime 309, 1432 and
+  1161 s), and once more at uptime 28 s while run 3 waited for its uptime. Every reset is a
+  PS_HOLD hard reset with no PMIC fault. Entries per second in the bursts, per cluster: CL4 0.8
+  to 3.6, CL5 7.8 to 33; SS3 16 to 17 on the system domain, of which 89 to 97 % are counted as
+  rejected (the firmware refused the composite state). In the 2-minute idle after the bursts:
+  CL4 12 to 31, CL5 38 to 76, SS3 79 to 80. With CL4 below CL5 the clusters enter cluster
+  states at about 10 to 37 times a second under load, far below LOAD test 10's 6,000 to 20,000
+  with CL4 alone, and the resets remain.
+
+Next: test 4, lead 1 (`cpuidle_psci_domain.veto=1`).
