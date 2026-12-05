@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Sat, 5 Dec 2026 12:11:34 +0100
+Subject: [PATCH 20/22] remoteproc: qcom: pas: Keep the proxy votes behind a
+ parameter
+
+A PAS remoteproc holds proxy votes while it boots: its power domains at
+the level the driver sets, the xo clock, any cx and px supplies, and an
+interconnect vote with peak bandwidth UINT_MAX. The handover interrupt
+drops all of them, after which Linux holds nothing for the subsystem.
+
+qcom_q6v5_pas.keep_proxy takes a comma-separated list of remoteproc
+names (cdsp, adsp, ...). A listed remoteproc keeps its proxy votes past
+the handover; they are released when it stops. The interconnect vote
+is kept through a keep_path flag in the q6v5 context, which the
+handover interrupt honours and unprepare still clears.
+
+The parameter is empty by default, and then nothing changes.
+---
+ drivers/remoteproc/qcom_q6v5.c     |  3 +-
+ drivers/remoteproc/qcom_q6v5.h     |  2 ++
+ drivers/remoteproc/qcom_q6v5_pas.c | 54 +++++++++++++++++++++++++++---
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5.c b/drivers/remoteproc/qcom_q6v5.c
+index fe148b4b3775..7b98e2581bd4 100644
+--- a/drivers/remoteproc/qcom_q6v5.c
++++ b/drivers/remoteproc/qcom_q6v5.c
+@@ -206,7 +206,8 @@ static irqreturn_t q6v5_handover_interrupt(int irq, void *data)
+ 	if (q6v5->handover)
+ 		q6v5->handover(q6v5);
+ 
+-	icc_set_bw(q6v5->path, 0, 0);
++	if (!q6v5->keep_path)
++		icc_set_bw(q6v5->path, 0, 0);
+ 
+ 	return IRQ_HANDLED;
+ }
+diff --git a/drivers/remoteproc/qcom_q6v5.h b/drivers/remoteproc/qcom_q6v5.h
+index 8991ff090579..873bb9bdd1c0 100644
+--- a/drivers/remoteproc/qcom_q6v5.h
++++ b/drivers/remoteproc/qcom_q6v5.h
+@@ -41,6 +41,8 @@ struct qcom_q6v5 {
+ 	int crash_reason;
+ 
+ 	bool running;
++	/* Keep the interconnect vote at handover; dropped by unprepare. */
++	bool keep_path;
+ 
+ 	const char *load_state;
+ 	void (*handover)(struct qcom_q6v5 *q6v5);
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index e7dfad27e526..60c8a5e22c4b 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -42,6 +42,11 @@
+ 
+ #define MAX_ASSIGN_COUNT 3
+ 
++static char *keep_proxy = "";
++module_param(keep_proxy, charp, 0444);
++MODULE_PARM_DESC(keep_proxy,
++		 "Remoteprocs (names, comma-separated) whose proxy votes stay until they stop");
++
+ /**
+  * struct tmd_name - TMD device name to cooling-device index mapping
+  * @name: TMD device name
+@@ -146,8 +151,29 @@ struct qcom_pas {
+ 	struct qcom_pas_context *dtb_pas_ctx;
+ 
+ 	struct qmi_tmd_client *tmd_inst;
++
++	bool keep_proxy;
++	bool proxy_kept;
+ };
+ 
++/* Whether name is one of the comma-separated names in list. */
++static bool qcom_pas_listed(const char *list, const char *name)
++{
++	size_t len;
++	const char *end;
++
++	if (!name)
++		return false;
++	len = strlen(name);
++	while (list && *list) {
++		end = strchrnul(list, ',');
++		if (end - list == len && !strncmp(list, name, len))
++			return true;
++		list = *end ? end + 1 : end;
++	}
++	return false;
++}
++
+ static void qcom_pas_segment_dump(struct rproc *rproc,
+ 				  struct rproc_dump_segment *segment,
+ 				  void *dest, size_t offset, size_t size)
+@@ -416,10 +442,8 @@ static int qcom_pas_start(struct rproc *rproc)
+ 	return ret;
+ }
+ 
+-static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
++static void qcom_pas_release_proxy(struct qcom_pas *pas)
+ {
+-	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
+-
+ 	if (pas->px_supply)
+ 		regulator_disable(pas->px_supply);
+ 	if (pas->cx_supply)
+@@ -429,6 +453,18 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
+ 	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+ }
+ 
++static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
++{
++	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
++
++	if (pas->keep_proxy) {
++		pas->proxy_kept = true;
++		dev_info(pas->dev, "handover: proxy votes kept until stop\n");
++		return;
++	}
++	qcom_pas_release_proxy(pas);
++}
++
+ static int qcom_pas_stop(struct rproc *rproc)
+ {
+ 	struct qcom_pas *pas = rproc->priv;
+@@ -461,8 +497,10 @@ static int qcom_pas_stop(struct rproc *rproc)
+ 	qcom_pas_unmap_carveout(rproc, pas->mem_phys, pas->mem_size);
+ 
+ 	handover = qcom_q6v5_unprepare(&pas->q6v5);
+-	if (handover)
+-		qcom_pas_handover(&pas->q6v5);
++	if (handover || pas->proxy_kept) {
++		pas->proxy_kept = false;
++		qcom_pas_release_proxy(pas);
++	}
+ 
+ 	if (pas->smem_host_id)
+ 		ret = qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
+@@ -1008,6 +1046,12 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto detach_proxy_pds;
+ 
++	pas->keep_proxy = qcom_pas_listed(keep_proxy, desc->sysmon_name);
++	pas->q6v5.keep_path = pas->keep_proxy;
++	if (pas->keep_proxy)
++		dev_info(&pdev->dev, "%s keeps its proxy votes until it stops\n",
++			 desc->sysmon_name);
++
+ 	qcom_add_glink_subdev(rproc, &pas->glink_subdev, desc->ssr_name);
+ 	qcom_add_smd_subdev(rproc, &pas->smd_subdev);
+ 	qcom_add_pdm_subdev(rproc, &pas->pdm_subdev);
+-- 
+2.53.0
+

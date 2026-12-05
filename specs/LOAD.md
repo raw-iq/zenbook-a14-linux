@@ -289,11 +289,14 @@ warm-boot, power-collapse and PSCI entry and exit counters, per-CPU reset type a
 interrupt counts and a ring buffer of text. If the firmware encrypts the log, only the header
 counters are readable. It is unknown whether the area survives a PS_HOLD reset.
 
-- The run reads the TZ log at the start of the run and after every reset: it reads the pointer
-  word and then the area it names (`0x4000` bytes) through a read-only `mmap` of `/dev/mem` on
-  the laptop, as root, in aligned 32-bit words, and saves the raw bytes on the Pi as
-  `tzlog-<boot id>.bin` in the run directory. The bytes stay on the Pi; they are never committed
-  or posted. A `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns
+- The TZ log is read only when asked, with `--tzlog` on `run` and `repeat` (off by default):
+  every read so far, in LOAD tests 17 and 19 and CLUSTER-FIX tests 3 and 4, reset the laptop
+  before the pointer word was returned, so a run without the option leaves TZ alone.
+- With `--tzlog`, the run reads the TZ log at the start of the run and after every reset: it
+  reads the pointer word and then the area it names (`0x4000` bytes) through a read-only `mmap`
+  of `/dev/mem` on the laptop, as root, in aligned 32-bit words, and saves the raw bytes on the
+  Pi as `tzlog-<boot id>.bin` in the run directory. The bytes stay on the Pi; they are never
+  committed or posted. A `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns
   EFAULT for any address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is
   not in it.
 - The Pi decodes the header with the `tzdbg_t` layout of Qualcomm's `tz_log.c` and the ring

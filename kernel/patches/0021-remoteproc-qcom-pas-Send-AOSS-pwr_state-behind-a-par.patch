@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Sat, 5 Dec 2026 12:11:48 +0100
+Subject: [PATCH 21/22] remoteproc: qcom: pas: Send AOSS pwr_state behind a
+ parameter
+
+Before a subsystem starts, the driver sends AOSS the QMP message
+{class: image, res: load_state, name: <name>, val: on}, and off after
+it stops. The Windows platform extension driver sends a second message
+for every subsystem, {class: image, res: pwr_state, name: <name>,
+val: on|off}, which Linux never sends. What AOSS does with it is not
+documented.
+
+With qcom_q6v5_pas.pwr_state=1, the driver sends pwr_state on after a
+subsystem with a load_state name has started and pwr_state off before
+it is asked to stop. A send that fails is logged as an error, one that
+AOSS takes is logged as information.
+
+The parameter is off by default, and then nothing changes.
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 31 ++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 60c8a5e22c4b..7a00f42fda96 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -27,6 +27,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/remoteproc.h>
+ #include <linux/soc/qcom/mdt_loader.h>
++#include <linux/soc/qcom/qcom_aoss.h>
+ #include <linux/soc/qcom/qmi_tmd.h>
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/smem_state.h>
+@@ -47,6 +48,10 @@ module_param(keep_proxy, charp, 0444);
+ MODULE_PARM_DESC(keep_proxy,
+ 		 "Remoteprocs (names, comma-separated) whose proxy votes stay until they stop");
+ 
++static bool pwr_state;
++module_param(pwr_state, bool, 0444);
++MODULE_PARM_DESC(pwr_state, "Send AOSS a pwr_state message when a subsystem starts and stops");
++
+ /**
+  * struct tmd_name - TMD device name to cooling-device index mapping
+  * @name: TMD device name
+@@ -174,6 +179,28 @@ static bool qcom_pas_listed(const char *list, const char *name)
+ 	return false;
+ }
+ 
++/*
++ * Tell AOSS the subsystem's power state, next to its load_state, as the
++ * Windows platform extension does for every subsystem it starts.
++ */
++static void qcom_pas_pwr_state(struct qcom_pas *pas, bool on)
++{
++	const char *val = on ? "on" : "off";
++	int ret;
++
++	if (!pwr_state || !pas->q6v5.qmp || !pas->q6v5.load_state)
++		return;
++
++	ret = qmp_send(pas->q6v5.qmp, "{class: image, res: pwr_state, name: %s, val: %s}",
++		       pas->q6v5.load_state, val);
++	if (ret)
++		dev_err(pas->dev, "pwr_state %s %s: AOSS error %d\n",
++			pas->q6v5.load_state, val, ret);
++	else
++		dev_info(pas->dev, "pwr_state %s %s sent to AOSS\n",
++			 pas->q6v5.load_state, val);
++}
++
+ static void qcom_pas_segment_dump(struct rproc *rproc,
+ 				  struct rproc_dump_segment *segment,
+ 				  void *dest, size_t offset, size_t size)
+@@ -409,6 +436,8 @@ static int qcom_pas_start(struct rproc *rproc)
+ 	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
+ 	pas->firmware = NULL;
+ 
++	qcom_pas_pwr_state(pas, true);
++
+ 	return 0;
+ 
+ unmap_carveout:
+@@ -472,6 +501,8 @@ static int qcom_pas_stop(struct rproc *rproc)
+ 	int dtb_ret;
+ 	int ret;
+ 
++	qcom_pas_pwr_state(pas, false);
++
+ 	ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
+ 	if (ret == -ETIMEDOUT)
+ 		dev_err(pas->dev, "timed out on wait\n");
+-- 
+2.53.0
+

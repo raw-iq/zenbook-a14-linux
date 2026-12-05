@@ -1,0 +1,273 @@
+# Cluster idle fix for the Zenbook A14
+
+The A14 resets without warning under load on Linux (issue #12) whenever its CPU clusters may
+power down. Turning cluster and system idle states off stops the resets but costs the idle power
+that Windows gets from the same states on the same firmware. This spec finds a kernel change
+that stops the resets with every cluster and system idle state Windows uses enabled and
+entered: CL4 and CL5 on every cluster, and SS3 on the system domain. Each lead is a kernel
+patch behind a switch, tested on the bench with the load test (specs/LOAD.md). The spec is
+revised after each result until one lead, or a combination, passes the acceptance runs; the
+change that passes then becomes part of the A14 kernel on `main`.
+
+## Findings so far
+
+From LOAD tests 6 to 19 and the idle-state research:
+
+- Every reset is a PMIC PS_HOLD hard reset with no PMIC fault and a watchdog boot status of 0:
+  the SoC resets itself. The kernel log, netconsole and pstore show nothing before most resets.
+- Resets need a cluster or system state. With CPU-only idle (`--latency 1500`) or WFI only,
+  no run reset. CL4 alone (variant A), CL4 with CL5 (variant B), and the released CL5 with SS3
+  all reset, in 1 to 3 of 3 runs, from 27 s to about 20 minutes into the bursts.
+- The rate of cluster entries is not the cause on its own: with CL5 and SS3 the clusters
+  entered CL5 23 to 35 times a second and still reset in 3 of 3 runs; Windows enters cluster
+  states 100 to 230 times a second per cluster without a reset. Linux with CL4 enters it 6,000
+  to 20,000 times a second.
+- `local-timer-stop` on the CPU state, a CL4 minimum residency of 20000 us, and fixed maximum
+  clocks each still reset.
+- With the cdsp kept from starting, CL4 alone had no reset in 3 runs, but the released CL5 and
+  SS3 still reset in 3 of 3. In some resets with the cdsp running, TZ force-stopped soccp,
+  then the cdsp and adsp, about 2 s before the reset; without the cdsp no subsystem crash
+  appeared.
+- Reading TZ's diagnostic area through `/dev/mem` resets the laptop the same way, before the
+  first word is returned. An access that TZ forbids is one way to get this reset.
+- Linux and Windows run the same soccp, adsp and cdsp images. Neither OS holds a rail, clock
+  or bus vote for the cdsp after its start-up handover. Windows sends AOSS a `pwr_state`
+  message per subsystem that Linux never sends.
+- Qualcomm's own kernel for this SoC uses the same idle-state values as upstream, but adds a
+  cluster governor that vetoes a cluster power-down on a pending IPI, a predicted short stay
+  (from recent cluster residencies) or a CPU latency limit. Upstream's genpd governor checks
+  only the next timer.
+
+## Target configuration
+
+- **Device tree:** the released A14 device tree with a `cluster_cl4` domain idle state
+  (`arm,psci-suspend-param = <0x01000044>`, entry latency 350 us, exit latency 500 us, minimum
+  residency 2500 us) added to each cluster domain's `domain-idle-states` before CL5, and the
+  system domain's SS3 unchanged. This is LOAD's variant B with SS3; it is the set the firmware
+  offers Windows. It becomes a device tree patch in `kernel/patches`.
+- **No workaround settings** in any run that counts: no `--latency`, `--idle`, `--freq`,
+  `--floor` or `--cap`, no disabled remoteproc, no disabled idle state.
+
+## Test kernel
+
+- The branch `cluster-fix` adds patches to `kernel/patches/series`: the device tree patch,
+  then one patch per lead. The kernel build workflow (specs/KERNEL-BUILD.md) builds it.
+- Each lead's patch is off unless its kernel parameter turns it on, so one build tests every
+  lead and their combinations, and a reset boots back into the same kernel with the same
+  settings. Each patch says what it changes in its commit message and refers to nothing outside
+  this repository.
+- Every parameter is a module or core parameter that can be given on the kernel command line,
+  and reads back from `/sys/module/<name>/parameters/`.
+- The kernel is installed as specs/KERNEL-BUILD.md describes and booted once with
+  `grub-reboot`. Once it reaches SSH with the expected release, it is made the GRUB default for
+  the test, so a reset boots it again; the previous default is restored when the tests end. If
+  it does not boot, the Pi chooses the previous entry from the GRUB menu through its keyboard.
+
+## Load test additions
+
+- `--cmdline "ARGS"`: before the first run, the load test writes ARGS to a GRUB drop-in on the
+  laptop (`/etc/default/grub.d/a14-load.cfg`, appending to `GRUB_CMDLINE_LINUX_DEFAULT`), runs
+  `update-grub`, reboots, and checks that `/proc/cmdline` contains ARGS and that each
+  parameter reads back. When the test ends it removes the drop-in and runs `update-grub` again.
+  The summary gives the command line of every boot.
+- The summary also gives, per domain and phase, the vetoes the lead counted (see each lead),
+  next to the entries per second, and states whether CL4, CL5 and SS3 were each entered. It
+  counts the AOSS `pwr_state` messages each boot sent (lead 3) and shows every error in full,
+  and gives each late start (lead 4) with its uptime and reason.
+
+## Leads
+
+Tried in this order; each is screened alone first.
+
+1. **Cluster governor checks** (`cpuidle_psci_domain.veto=1`, with `veto_bias_us`, default
+   10000, and `veto_history`, default 5, at most 16). Before a cluster or system domain powers
+   down in the runtime idle path (the genpd CPU governor's `power_down_ok`, after its own
+   checks; system suspend does not use it), the power-down is refused when:
+   - any CPU of the domain has a call-function IPI queued, a task queued or a wakeup pending
+     (the GIC driver has no query for another CPU's pending SGIs, so the scheduler's per-CPU
+     state stands in for it);
+   - the mean of the domain's last `veto_history` idle residencies, leaving out any older than
+     40 ms and needing at least two, is below the chosen state's minimum residency;
+   - the domain last powered on less than `veto_bias_us` ago.
+   Each refusal is counted per reason and per domain in debugfs
+   (`/sys/kernel/debug/cpuidle_psci_domain/vetoes`). The domain then idles at the CPU state
+   only; it is not kept out of a state for longer than the one idle period.
+2. **cdsp votes kept after handover** (`qcom_q6v5_pas.keep_proxy=cdsp`): the cdsp's proxy
+   votes (its power domains at the levels the driver sets, the `xo` clock, the interconnect
+   path) are not dropped at handover and are released only when the cdsp stops.
+3. **AOSS `pwr_state`** (`qcom_q6v5_pas.pwr_state=1`): next to the `load_state` message, the
+   driver sends `{class: image, res: pwr_state, name: <name>, val: on}` after a subsystem
+   starts and `val: off` before it stops, for every subsystem that has a `load_state` name.
+   An error reply from AOSS is logged, and the summary shows it.
+4. **cdsp started late** (`qcom_q6v5_pas.late_boot=cdsp`): the cdsp does not start at boot. The
+   load test starts it through `/sys/class/remoteproc/<cdsp>/state` once every interconnect,
+   clock and power-domain provider with a `sync_state` reads 1 in its `state_synced` file, or
+   at uptime 90 s if that never happens, and records which and the providers still pending.
+   The kernel log cannot tell this: it prints `sync_state() pending` at a timeout and nothing
+   when the state syncs later.
+
+5. **Linux at EL2** (see Lead 5): run only after leads 2 to 4 and the combinations Results names
+   have failed.
+
+A lead that needs an interface the kernel does not offer is reported with what is missing; the
+spec is then revised rather than the lead built differently.
+
+## Lead 5
+
+Linux runs at EL1 under Qualcomm's hypervisor (Gunyah), which Windows replaces with Hyper-V
+through Secure Launch. If the resets come from the hypervisor's part in cluster and system
+power-down, they stop when Linux runs at EL2 without it. The owner has approved this boot change;
+it runs only once leads 2 to 4 and the combinations named in Results have failed.
+
+- **slbounce:** [slbounce](https://github.com/TravMurav/slbounce) is a UEFI driver that uses
+  the firmware's Secure Launch to start the next image at EL2 instead of under the hypervisor.
+  It is built from its source on the lab computer (never on the laptop), and its `slbounce.efi`
+  goes to the ESP in a folder of its own. A GRUB menu entry of its own loads it before the
+  kernel; the normal entries stay as they are.
+- **tcblaunch.exe:** slbounce needs Windows' Secure Launch binary. The install copies
+  `Windows/System32/tcblaunch.exe` from the laptop's Windows partition (`OS`, NTFS, mounted
+  read-only for the copy) to the ESP next to `slbounce.efi`. The file is Microsoft's: it is
+  never committed, published or copied off the laptop.
+- **EL2 device tree:** the kernel has no Glymur EL2 overlay. A patch adds
+  `glymur-asus-zenbook-a14-el2.dtb`, the A14 device tree with an overlay written after
+  `x1-el2.dtso`: the APSS watchdog on and the SBSA watchdog off, the GPU zap shader and the
+  video codec off, the PCIe SMMU on with `iommu-map` and `msi-map` on the PCIe controllers, and
+  `iommus` on the adsp and cdsp, with Glymur's stream IDs. The EL2 entry boots it with the
+  test kernel and the lead's own command line.
+- **First boot:** the EL2 entry is booted once with `grub-reboot`, so a boot that fails or
+  hangs (the watchdog or `panic=10` resets it) falls back to the normal entry. The GRUB default
+  stays on the normal test entry until the EL2 boot reaches SSH with `uname -r` the test
+  release and the boot log showing the kernel started at EL2 (`CPU: All CPU(s) started at
+  EL2`); only then does the EL2 entry become the default for the test.
+- **Nothing writes firmware:** no UEFI variable, capsule, flash or firmware setting changes.
+  The ESP gains the slbounce folder and GRUB its entry; both are removed when the tests end.
+- **Test:** test 7's `repeat` on the EL2 boot, with no other lead. The summary states the
+  exception level of each boot.
+
+## Revising
+
+After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
+has passed, names the next step: the next lead, a combination of the leads that lowered the
+reset count, or a new lead from the findings with its reason. Lead 5 (Linux at EL2) comes
+only after the other leads and their combinations have failed.
+
+## Acceptance
+
+A lead or combination passes when, on the target configuration with only its parameters set:
+
+- `repeat --times 10 --phase bursts --minutes 30 --uptime 120` has no reset;
+- the run of LOAD test 2 (all phases at 30 minutes) has no reset;
+- every run's summary shows CL4 and CL5 entries on every cluster and SS3 entries on the system
+  domain.
+
+The passing change is then made unconditional (no parameter, on by default), the acceptance
+runs are repeated on that build, and the pull request for this branch carries it.
+
+## Tests
+
+1. **Unattended.** Unit tests for the load test additions (made-up data, no SSH): the GRUB
+   drop-in text, checking `/proc/cmdline` and the parameter read-back, choosing when to start a
+   late cdsp from the providers' `state_synced`, and the veto counts in the summary.
+2. **Unattended.** The kernel build workflow builds `cluster-fix`. On the laptop the build
+   boots with no parameters, lists `cluster-cl4` and `cluster-cl5` on every cluster domain and
+   `cluster-ss3` on the system domain, and every lead's parameter reads back as off.
+3. **Unattended.** Baseline: the target configuration with no lead, `repeat --times 3 --phase
+   bursts --minutes 30 --uptime 120`. The summary gives the resets and the entries per second
+   of each state.
+4. **Unattended.** Lead 1 with the baseline's `repeat`. The summary gives vetoes per reason
+   and the entries per second against the baseline and Windows (100 to 230 a second per
+   cluster at idle).
+5. **Unattended.** Lead 2, the same.
+6. **Unattended.** Lead 3, the same.
+7. **Unattended.** Lead 4, the same; the summary says when the cdsp started and why. Then,
+   only once leads 2 to 4 and the combinations named in Results have failed, lead 5 (Linux at
+   EL2) the same way.
+8. **Unattended.** Any lead or combination with no reset in 3 runs: the acceptance runs.
+9. **Unattended.** The passing change made unconditional: the acceptance runs again, then one
+   suspend and wake through the Pi (specs/PI-BENCH.md) to show that suspend still works.
+
+Tests stop at the first lead that passes test 8; the leads after it are not run.
+
+## Results
+
+Build `7.4.0-rc5-a14-cluster-fix-32` runs tests 2 to 4. It carries this branch's five patches,
+numbered 0016 to 0020 at the time, without the two patches `main` has gained since (the USB-C
+PHY and the RTC offset); the rebased branch numbers them 0018 to 0022.
+
+- **Test 2:** the build boots with no parameters. Every cluster domain lists `cluster-cl4` and
+  `cluster-cl5`, the system domain `cluster-ss3`, all three are entered, and every lead's
+  parameter reads off (`veto` N, `veto_bias_us` 10000, `veto_history` 5, `keep_proxy` and
+  `late_boot` empty, `pwr_state` N).
+- **Test 3:** 3 of 3 runs reset, 188, 1312 and 1039 s into the bursts (uptime 309, 1432 and
+  1161 s), and once more at uptime 28 s while run 3 waited for its uptime. Every reset is a
+  PS_HOLD hard reset with no PMIC fault. Entries per second in the bursts, per cluster: CL4 0.8
+  to 3.6, CL5 7.8 to 33; SS3 16 to 17 on the system domain, of which 89 to 97 % are counted as
+  rejected (the firmware refused the composite state). In the 2-minute idle after the bursts:
+  CL4 12 to 31, CL5 38 to 76, SS3 79 to 80. With CL4 below CL5 the clusters enter cluster
+  states at about 10 to 37 times a second under load, far below LOAD test 10's 6,000 to 20,000
+  with CL4 alone, and the resets remain.
+- **Test 4, lead 1** (`cpuidle_psci_domain.veto=1`, read back as Y on every boot): 2 of 3 runs
+  reset, 1075 and 16 s into the bursts (uptime 1196 and 137 s); run 2 ran 30 minutes without
+  one. Every reset is a PS_HOLD hard reset with no PMIC fault. Entries per second in the bursts,
+  per cluster: CL4 0.4 to 1.2, CL5 2.7 to 7.5, a quarter to a third of test 3's; SS3 1.4 to 1.6,
+  of which 0 to 9 % are rejected (test 3: 16 a second, 89 to 97 % rejected). In the idle after
+  the bursts: CL4 0.7 to 3.8, CL5 5.2 to 16, SS3 2.6 to 2.9, below Windows' 100 to 230 cluster
+  entries a second. Vetoes in 30 minutes of bursts (run 2), per cluster: bias 7,212 to 32,420,
+  history 358 to 11,731, ipi 9 to 63; the system domain only 4 (ipi). Fewer and slower cluster
+  power-downs do not stop the resets; 2 of 3 against 3 of 3 is within chance.
+
+Build `7.4.0-rc5-a14-cluster-fix-36`, the rebased branch (patches 0018 to 0022 on `main`), runs
+test 5 on. On it test 2 passes again: CL4 and CL5 on every cluster, every lead parameter off.
+
+- **Test 5, lead 2** (`qcom_q6v5_pas.keep_proxy=cdsp`; the kernel logs that the cdsp keeps its
+  proxy votes past handover): 3 of 3 runs reset, 292, 544 and 72 s into the bursts (uptime
+  413, 665 and 193 s), PS_HOLD hard resets with no PMIC fault. Entries per second in the
+  bursts, per cluster: CL4 0.9 to 3.8, CL5 9.1 to 32, SS3 15 to 16, as in test 3; the system
+  domain still enters SS3 with the cdsp's CX, MXC and NSP held at the top level, and 55 to 75 %
+  of those entries are rejected. Before the run 3 reset soccp, cdsp and adsp each reported a
+  watchdog crash within 34 ms, after the last sample. Keeping the cdsp's votes does not stop the
+  resets.
+- **Test 6, lead 3** (`qcom_q6v5_pas.pwr_state=1`): no run started. Every boot with the
+  parameter reset about 20 s in, before the journal reached the disk: the Pi's gadget was
+  enumerated again every 26 s for 10 minutes, and the load test gave up after its 600 s wait
+  with the drop-in still installed. The laptop was recovered through the Pi keyboard (the GRUB
+  console, booting the test kernel without the parameter) and the drop-in removed. With the
+  AOSS `pwr_state on` messages sent at each subsystem's start, the laptop does not stay up; no
+  boot reached the point where the summary could count them.
+- **Test 7, lead 4** (`qcom_q6v5_pas.late_boot=cdsp`): the run started the cdsp at uptime 90 to
+  91 s on each of the six boots; two interconnect providers (`16e0000.interconnect`,
+  `interconnect-1`) never synced their state, so the 90 s limit decided every time. 3 of 3 runs
+  reset, 47, 356 and 1085 s into the bursts (uptime 168, 476 and 1206 s), PS_HOLD hard resets
+  with no PMIC fault. Entries per second in the bursts: CL4 0.6 to 4.4 per cluster, CL5 7.7 to
+  37, SS3 16 to 17, as in test 3. A cdsp started after boot still lets the resets happen.
+
+No lead passes alone. Lead 1 is the only one that lowered the reset count (2 of 3), and lead 3
+does not boot. The combination to run is leads 1, 2 and 4 together (`cpuidle_psci_domain.veto=1
+qcom_q6v5_pas.keep_proxy=cdsp qcom_q6v5_pas.late_boot=cdsp`): slower cluster power-downs, the
+cdsp's votes held, and the cdsp started late. It runs test 7's `repeat`. If it resets too, every
+lead and named combination has failed, and lead 5 (Linux at EL2) is next.
+- **Test 7, leads 1, 2 and 4 combined** (all three parameters read back on every boot): 2 of 3
+  runs reset, 18 and 635 s into the bursts (uptime 140 and 757 s); run 3 ran 30 minutes
+  without one. Entry rates and vetoes match test 4 (CL5 3.0 to 7.8 a second per cluster, SS3
+  1.5 to 1.6). Before the run 2 reset, soccp and the cdsp reported a fatal error 5 ms apart.
+  The combination does no better than lead 1 alone.
+
+Every lead and the named combination has failed, so lead 5 (Linux at EL2) is next. Checks on
+the laptop, all read-only, found three things lead 5 as written cannot get past:
+
+- The laptop's `tcblaunch.exe` is version 10.0.28000.3501. slbounce's author states that newer
+  `tcblaunch.exe` versions dropped the error handling slbounce relies on; the newest version
+  reported to work is 10.0.26100.1742. An older copy would have to come from somewhere other
+  than this laptop's Windows partition.
+- GRUB cannot load a UEFI driver, and slbounce's author does not support it; slbounce is loaded
+  by systemd-boot (from `/EFI/systemd/drivers/`) or by a UEFI shell script before the boot
+  loader. Either changes the boot chain beyond a GRUB entry, and systemd-boot as a boot option
+  writes a UEFI variable.
+- The A14 kernel config has no `CONFIG_EFI_ARMSTUB_DTB_LOADER`, so a kernel started from a UEFI
+  shell cannot take the EL2 device tree with `dtb=`.
+
+Secure Boot is off, as slbounce requires. No report of slbounce on a Snapdragon X2 Elite was
+found.
+
+Next: the owner decides how lead 5 gets an older `tcblaunch.exe` and which loader starts
+slbounce.
