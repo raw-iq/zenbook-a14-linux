@@ -225,7 +225,14 @@ test 5 on. On it test 2 passes again: CL4 and CL5 on every cluster, every lead p
   bursts, per cluster: CL4 0.9 to 3.8, CL5 9.1 to 32, SS3 15 to 16, as in test 3; the system
   domain still enters SS3 with the cdsp's CX, MXC and NSP held at the top level, and 55 to 75 %
   of those entries are rejected. Before the run 3 reset soccp, cdsp and adsp each reported a
-  watchdog crash within 34 ms, 2 s before the reset. Keeping the cdsp's votes does not stop the
+  watchdog crash within 34 ms, after the last sample. Keeping the cdsp's votes does not stop the
   resets.
+- **Test 6, lead 3** (`qcom_q6v5_pas.pwr_state=1`): no run started. Every boot with the
+  parameter reset about 20 s in, before the journal reached the disk: the Pi's gadget was
+  enumerated again every 26 s for 10 minutes, and the load test gave up after its 600 s wait
+  with the drop-in still installed. The laptop was recovered through the Pi keyboard (the GRUB
+  console, booting the test kernel without the parameter) and the drop-in removed. With the
+  AOSS `pwr_state on` messages sent at each subsystem's start, the laptop does not stay up; no
+  boot reached the point where the summary could count them.
 
-Next: test 6, lead 3 (`qcom_q6v5_pas.pwr_state=1`).
+Next: test 7, lead 4 (`qcom_q6v5_pas.late_boot=cdsp`).
