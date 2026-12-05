@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Sat, 5 Dec 2026 12:12:00 +0100
+Subject: [PATCH 22/22] remoteproc: qcom: pas: Leave named remoteprocs
+ unstarted behind a parameter
+
+A PAS remoteproc with auto_boot starts as soon as its driver probes,
+which can be before the interconnect, clock and power-domain providers
+have synced their state, while their boot-time votes still stand.
+
+qcom_q6v5_pas.late_boot takes a comma-separated list of remoteproc
+names (cdsp, adsp, ...). A listed remoteproc is registered but not
+started; user space starts it through
+/sys/class/remoteproc/remoteprocN/state. Remoteprocs the boot firmware
+has already started (early_boot) are attached as before.
+
+The parameter is empty by default, and then nothing changes.
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 7a00f42fda96..4b9ab0261721 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -52,6 +52,11 @@ static bool pwr_state;
+ module_param(pwr_state, bool, 0444);
+ MODULE_PARM_DESC(pwr_state, "Send AOSS a pwr_state message when a subsystem starts and stops");
+ 
++static char *late_boot = "";
++module_param(late_boot, charp, 0444);
++MODULE_PARM_DESC(late_boot,
++		 "Remoteprocs (names, comma-separated) not started at boot, left to user space");
++
+ /**
+  * struct tmd_name - TMD device name to cooling-device index mapping
+  * @name: TMD device name
+@@ -1077,6 +1082,13 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto detach_proxy_pds;
+ 
++	if (rproc->auto_boot && !desc->early_boot &&
++	    qcom_pas_listed(late_boot, desc->sysmon_name)) {
++		rproc->auto_boot = false;
++		dev_info(&pdev->dev, "%s is not started at boot (late_boot)\n",
++			 desc->sysmon_name);
++	}
++
+ 	pas->keep_proxy = qcom_pas_listed(keep_proxy, desc->sysmon_name);
+ 	pas->q6v5.keep_path = pas->keep_proxy;
+ 	if (pas->keep_proxy)
+-- 
+2.53.0
+
