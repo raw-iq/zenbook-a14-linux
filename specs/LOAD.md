@@ -290,17 +290,20 @@ interrupt counts and a ring buffer of text. If the firmware encrypts the log, on
 counters are readable. It is unknown whether the area survives a PS_HOLD reset.
 
 - The run reads the TZ log at the start of the run and after every reset: it reads the pointer
-  word and then the area it names (`0x4000` bytes) through `/dev/mem` on the laptop (`dd` with
-  byte offsets, under `sudo`), and saves the raw bytes on the Pi as `tzlog-<boot id>.bin` in the
-  run directory. The bytes stay on the Pi; they are never committed or posted.
+  word and then the area it names (`0x4000` bytes) through a read-only `mmap` of `/dev/mem` on
+  the laptop, as root, in aligned 32-bit words, and saves the raw bytes on the Pi as
+  `tzlog-<boot id>.bin` in the run directory. The bytes stay on the Pi; they are never committed
+  or posted. A `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns
+  EFAULT for any address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is
+  not in it.
 - The Pi decodes the header with the `tzdbg_t` layout of Qualcomm's `tz_log.c` and the ring
   buffer as text. The summary shows, under each reset, the reset type and count per CPU, the
   counters that changed against the reading at the run start, and the last 20 ring buffer lines
   that differ from the start reading. A log that reads as encrypted or as zeros, or a pointer
   of 0, is reported as such.
-- The kernel may refuse the read (`CONFIG_STRICT_DEVMEM` or `CONFIG_IO_STRICT_DEVMEM` with the
-  IMEM claimed by the `mmio-sram` driver), and an access to memory the hypervisor or TZ owns can
-  fault or reset the laptop. The first read on a kernel is therefore a step of its own on an
+- The kernel may refuse the mapping (`CONFIG_STRICT_DEVMEM` refuses System RAM, and
+  `CONFIG_IO_STRICT_DEVMEM` the IMEM the `mmio-sram` driver claims), and an access to memory the
+  hypervisor or TZ owns can fault or reset the laptop. The first read on a kernel is therefore a step of its own on an
   idle laptop, before any load; if it is refused, faults or resets the laptop, the run reports
   that, stops reading the TZ log for the rest of the test and goes on.
 
