@@ -465,6 +465,22 @@ class FakeRun(lt.Run):
         self.latency_now = None         # what the laptop reads back; None: as asked
         self.netconsole_calls, self.printk = [], 4
         self.tz = []        # (status, readings, other output) answered in turn; then pointer 0
+        self.params_calls, self.param_values, self.late_calls = [], {}, 0
+        self.cmdline_now = "BOOT_IMAGE=/boot/vmlinuz ro quiet"
+
+    def params_script(self, *names):
+        """The laptop's command line and module parameters: what self.params says (as the
+        kernel would read --cmdline back, unless set otherwise)."""
+        self.params_calls.append(names)
+        return {"boot": self.idle_boot, "cmdline": self.cmdline_now,
+                "params": {name: self.param_values.get(name) for name in names}}
+
+    def late_script(self):
+        self.late_calls += 1
+        return 0, {"boot": self.idle_boot, "uptime_s": 90.2, "because": "uptime 90 s",
+                   "pending": ["16e0000.interconnect"], "providers": 30,
+                   "remoteprocs": {name: {"before": "offline", "after": "running"}
+                                   for name in self.late}}, ""
 
     def tzlog_script(self):
         if self.tz:
@@ -574,7 +590,7 @@ class ResetDetection(Folder):
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events],
-                         ["streams-stopped", "reset", "kernel", "pmic", "watchdog",
+                         ["streams-stopped", "reset", "kernel", "pmic", "watchdog", "cmdline",
                           "domain-usage"])
         self.assertEqual(events[4]["bootstatus"], 0)
         self.assertEqual(events[2]["release"], "7.4.0-test")
@@ -618,10 +634,10 @@ class ResetDetection(Folder):
         self.assertEqual(run.cpufreq, cpufreq())
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
-            "freq-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "freq-set",
-            "domain-usage", "freq-restored"])
+            "freq-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "cmdline",
+            "freq-set", "domain-usage", "freq-restored"])
         self.assertEqual(events[3]["release"], "7.4.0-other")
-        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual((events[7]["why"], events[7]["ok"]), ("reset", True))
         self.assertEqual(events[0]["before_khz"]["policy6"], [355200, 4032000])
 
     def test_no_freq_writes_nothing(self):
@@ -651,16 +667,16 @@ class ResetDetection(Folder):
                                               "cpu3/state1=1")
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
-            "idle-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "idle-set",
-            "domain-usage", "idle-restored"])
-        first, again = events[0], events[6]
+            "idle-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "cmdline",
+            "idle-set", "domain-usage", "idle-restored"])
+        first, again = events[0], events[7]
         self.assertEqual((first["why"], first["ok"], first["disabled"], first["cpus"]),
                          ("start", True, ["state1"], 4))
         self.assertEqual(first["names"], {"state0": "WFI", "state1": "cpu-sleep-0"})
         self.assertEqual(first["before"]["cpu3"], {"state0": 0, "state1": 1})
         self.assertEqual((again["why"], again["ok"], again["boot"], again["phase"]),
                          ("reset", True, BOOT_B, "bursts"))
-        self.assertTrue(events[6]["ok"])
+        self.assertTrue(events[7]["ok"])
 
     def test_idle_cpus_limits_the_cpus(self):
         run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
@@ -707,13 +723,13 @@ class ResetDetection(Folder):
         self.assertTrue(run.holders[1].killed)
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
-            "latency-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+            "latency-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "cmdline",
             "latency-set", "domain-usage", "latency-released"])
         self.assertEqual((events[0]["why"], events[0]["now_us"], events[0]["ok"]),
                          ("start", 5000, True))
         self.assertEqual(events[5]["bootstatus"], 32)
-        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
-        self.assertEqual(events[7]["boot"], BOOT_B)
+        self.assertEqual((events[7]["why"], events[7]["ok"]), ("reset", True))
+        self.assertEqual(events[8]["boot"], BOOT_B)
 
     def test_latency_start_failures(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
@@ -865,7 +881,8 @@ class UptimeWait(Folder):
         run = self.run_of(UptimeRun(self.dir, 5000.0))
         self.assertEqual(run.wait_uptime(3600, "bursts run 1"), "done")
         self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
-                                        "pmic", "watchdog", "domain-usage", "uptime-reached"])
+                                        "pmic", "watchdog", "cmdline", "domain-usage",
+                                        "uptime-reached"])
         events = lt.read_events(self.dir)
         self.assertEqual((events[0]["uptime_s"], events[0]["phase"]),
                          (5000.0, "bursts run 1 wait"))
@@ -885,10 +902,10 @@ class UptimeWait(Folder):
         run = self.run_of(UptimeRun(self.dir, 5000.0, resets_at=[52.0]))
         self.assertEqual(run.wait_uptime(120, "bursts run 2"), "done")
         self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
-                                        "pmic", "watchdog", "domain-usage", "streams-stopped",
-                                        "reset", "kernel", "pmic", "watchdog", "domain-usage",
-                                        "uptime-reached"])
-        reset = lt.read_events(self.dir)[8]
+                                        "pmic", "watchdog", "cmdline", "domain-usage",
+                                        "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+                                        "cmdline", "domain-usage", "uptime-reached"])
+        reset = lt.read_events(self.dir)[9]
         self.assertEqual((reset["phase"], reset["uptime_s"], reset["boot_after"]),
                          ("bursts run 2 wait", 52.0, BOOT_C))
 
@@ -975,8 +992,8 @@ class Commands(Folder):
     def test_run_reads_the_tz_log_first(self):
         self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
         kinds = [e["kind"] for e in lt.read_events(self.run.dir)]
-        self.assertEqual(kinds[:4], ["start", "pmic", "tzlog", "netconsole-set"])
-        self.assertEqual(lt.read_events(self.run.dir)[2]["why"], "start")
+        self.assertEqual(kinds[:5], ["start", "cmdline", "pmic", "tzlog", "netconsole-set"])
+        self.assertEqual(lt.read_events(self.run.dir)[3]["why"], "start")
 
     def test_sweep_stops_at_a_floor_above_the_cap(self):
         self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1", "--floor",
@@ -1680,7 +1697,7 @@ class DomainStream(Folder):
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
             "domain-usage", "streams-stopped", "domain-usage", "reset", "kernel", "pmic",
-            "watchdog", "domain-usage"])
+            "watchdog", "cmdline", "domain-usage"])
         last = events[2]
         self.assertEqual((last["phase"], last["boot"], last["at"], last["read_at"]),
                          ("bursts", BOOT_A, "last-reading", "2026-12-04T10:01:10Z"))
@@ -1795,9 +1812,9 @@ class Netconsole(Folder):
         run.netconsole_off()
         events = lt.read_events(self.dir)
         self.assertEqual([e["kind"] for e in events], [
-            "netconsole-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+            "netconsole-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "cmdline",
             "netconsole-set", "domain-usage", "netconsole-off"])
-        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual((events[7]["why"], events[7]["ok"]), ("reset", True))
         self.assertEqual(run.netconsole_calls[-1], ("off", "4"))
         self.assertEqual([line.split(" ", 1)[1] for line in
                           (self.dir / "netconsole.log").read_text().splitlines()],
@@ -2138,7 +2155,7 @@ class TzLog(Folder):
         run.close()
         kinds = [e["kind"] for e in lt.read_events(self.dir)]
         self.assertEqual(kinds[kinds.index("reset"):], ["reset", "kernel", "pmic", "watchdog",
-                                                        "tzlog", "domain-usage"])
+                                                        "tzlog", "cmdline", "domain-usage"])
         text = lt.summary(self.dir)
         self.assertIn("TZ log, first read (start): read 0x4000 bytes, pointer 0x14680720 "
                       f"reads 0x00000001, tzlog-{BOOT_A}.bin: plain: tzdbg_t", text)
@@ -2192,6 +2209,241 @@ class Remoteprocs(Folder):
 
 def tearDownModule():
     shutil.rmtree(HERE / "test-work", ignore_errors=True)
+
+
+def target_domains(cl4, cl5, ss3):
+    """A domain reading of the target device tree: CL4 and CL5 on two clusters, SS3."""
+    out = {"power-domain-system": {"S0": {"name": "cluster-ss3", "usage": ss3, "rejected": 0}}}
+    for n in range(2):
+        out[f"power-domain-cpu-cluster{n}"] = {
+            "S0": {"name": "cluster-cl4", "usage": cl4, "rejected": 0},
+            "S1": {"name": "cluster-cl5", "usage": cl5 * n, "rejected": 0}}
+    return out
+
+
+def vetoes(ipi, history, bias):
+    return {f"power-domain-cpu-cluster{n}": {"ipi": ipi, "history": history * (n + 1),
+                                             "bias": bias} for n in range(2)}
+
+
+class CommandLine(Folder):
+    ARGS = "cpuidle_psci_domain.veto=1 qcom_q6v5_pas.keep_proxy=cdsp"
+
+    def test_grub_dropin_text(self):
+        self.assertEqual(lt.grub_dropin(self.ARGS).splitlines()[1],
+                         'GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT} '
+                         'cpuidle_psci_domain.veto=1 qcom_q6v5_pas.keep_proxy=cdsp"')
+        self.assertTrue(lt.grub_dropin(self.ARGS).startswith("#"))
+        self.assertEqual(lt.cmdline_args("  a.b=1   c.d=x "), "a.b=1 c.d=x")
+        for bad in ('a="b"', "a=$X", "a=`b`", "a=\\b", "", "a='b'"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.cmdline_args(bad)
+
+    def test_cmdline_and_parameter_read_back(self):
+        line = "BOOT_IMAGE=/boot/vmlinuz ro quiet " + self.ARGS
+        self.assertTrue(lt.cmdline_has(line, self.ARGS))
+        self.assertFalse(lt.cmdline_has("ro quiet cpuidle_psci_domain.veto=10", self.ARGS))
+        self.assertEqual(lt.module_params(self.ARGS + " quiet foo-bar.baz_q"),
+                         [("cpuidle_psci_domain.veto", "1"),
+                          ("qcom_q6v5_pas.keep_proxy", "cdsp"), ("foo_bar.baz_q", "Y")])
+        self.assertTrue(lt.param_reads("1", "Y"))
+        self.assertTrue(lt.param_reads("off", "N"))
+        self.assertFalse(lt.param_reads("1", "N"))
+        self.assertTrue(lt.param_reads("cdsp", "cdsp"))
+        self.assertFalse(lt.param_reads("cdsp", ""))
+        self.assertFalse(lt.param_reads("10000", None))
+        self.assertEqual(lt.late_names("qcom_q6v5_pas.late_boot=cdsp,adsp a.b=1"),
+                         ["cdsp", "adsp"])
+        self.assertEqual(lt.late_names(None), [])
+
+    def test_laptop_reads_cmdline_and_parameters(self):
+        root = self.dir / "module"
+        (root / "cpuidle_psci_domain" / "parameters").mkdir(parents=True)
+        (root / "cpuidle_psci_domain" / "parameters" / "veto").write_text("Y\n")
+        old = lt.MODULES
+        lt.MODULES = root
+        self.addCleanup(setattr, lt, "MODULES", old)
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            lt.laptop_params(["cpuidle_psci_domain.veto", "qcom_q6v5_pas.pwr_state"])
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+        reading = json.loads((self.dir / "out").read_text())
+        self.assertEqual(reading["params"], {"cpuidle_psci_domain.veto": "Y",
+                                             "qcom_q6v5_pas.pwr_state": None})
+        self.assertIn("cmdline", reading)
+
+    def run_with_args(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A, BOOT_B]))
+        run.cmdline = self.ARGS
+        run.writes, run.commands = [], []
+        run.write_laptop = lambda path, text: run.writes.append((path, text))
+
+        def laptop(command, timeout=60, check=True):
+            run.commands.append(command)
+            if command == "sudo systemctl reboot":
+                run.cmdline_now = "ro quiet " + self.ARGS
+                run.param_values = {"cpuidle_psci_domain.veto": "Y",
+                                    "qcom_q6v5_pas.keep_proxy": "cdsp"}
+            return ""
+        run.laptop = laptop
+        run.wait_new_boot = lambda before: BOOT_B
+        return run
+
+    def test_set_check_and_remove(self):
+        run = self.run_with_args()
+        self.assertEqual(run.set_cmdline(BOOT_A), BOOT_B)
+        run.check_cmdline("cmdline")
+        run.remove_cmdline()
+        run.remove_cmdline()
+        self.assertEqual(run.writes, [(lt.GRUB_DROPIN, lt.grub_dropin(self.ARGS))])
+        self.assertEqual(run.commands, ["sudo update-grub", "sudo systemctl reboot",
+                                        f"sudo rm -f {lt.GRUB_DROPIN} && sudo update-grub"])
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events],
+                         ["cmdline-set", "kernel", "cmdline", "cmdline-removed"])
+        self.assertTrue(events[2]["ok"])
+        self.assertEqual(events[2]["params"]["cpuidle_psci_domain.veto"],
+                         {"asked": "1", "reads": "Y"})
+
+    def test_args_not_taken_is_an_error_at_the_start_only(self):
+        run = self.run_with_args()
+        run.laptop = lambda command, timeout=60, check=True: ""     # the reboot keeps the line
+        with self.assertRaises(lt.Failure):
+            run.check_cmdline("cmdline")
+        run.check_cmdline("reset")
+        self.assertEqual([e["ok"] for e in lt.read_events(self.dir)], [False, False])
+
+    def test_summary_gives_every_boot_and_the_check(self):
+        write_events(self.dir, [
+            ("2026-12-05T10:00:00Z", "start", {"phases": ["bursts"], "minutes": 30,
+                                               "kernel": "k", "cmdline": self.ARGS}),
+            ("2026-12-05T10:01:00Z", "cmdline", {
+                "why": "cmdline", "boot": BOOT_A, "cmdline": "ro " + self.ARGS,
+                "args": self.ARGS, "ok": True,
+                "params": {"cpuidle_psci_domain.veto": {"asked": "1", "reads": "Y"}}}),
+            ("2026-12-05T10:20:00Z", "cmdline", {
+                "why": "reset", "boot": BOOT_B, "cmdline": "ro", "args": self.ARGS,
+                "ok": False, "params": {}}),
+            ("2026-12-05T10:40:00Z", "cmdline-removed", {"dropin": lt.GRUB_DROPIN})])
+        lines = lt.cmdline_lines(lt.read_events(self.dir), lt.read_events(self.dir)[0])
+        self.assertEqual(lines, [
+            f"--cmdline {self.ARGS}: taken; cpuidle_psci_domain.veto reads Y",
+            f"  NOT TAKEN on boot {BOOT_B} (reset)",
+            "  GRUB drop-in removed at the end",
+            "kernel command lines:",
+            f"  {BOOT_A}: ro {self.ARGS}",
+            f"  {BOOT_B}: ro"])
+
+
+class LateStart(Folder):
+    def test_decision(self):
+        self.assertEqual(lt.late_decision({"a": True, "b": True}, 20.0, 90),
+                         ("providers synced", []))
+        self.assertEqual(lt.late_decision({"a": True, "b": False}, 20.0, 90), (None, ["b"]))
+        self.assertEqual(lt.late_decision({"a": False, "b": False}, 90.5, 90),
+                         ("uptime 90 s", ["a", "b"]))
+
+    def test_laptop_waits_then_starts_offline_remoteprocs(self):
+        platform, procs = self.dir / "platform", self.dir / "remoteproc"
+        for name, synced, cells in (("1500000.interconnect", "1", "#interconnect-cells"),
+                                    ("16e0000.interconnect", "0", "#interconnect-cells"),
+                                    ("100000.clock-controller", "1", "#clock-cells"),
+                                    ("a600000.usb", "0", None)):
+            (platform / name / "of_node").mkdir(parents=True)
+            (platform / name / "state_synced").write_text(synced + "\n")
+            if cells:
+                (platform / name / "of_node" / cells).write_bytes(b"")
+        for n, (name, state) in enumerate((("soccp", "attached"), ("cdsp", "offline"))):
+            (procs / f"remoteproc{n}").mkdir(parents=True)
+            (procs / f"remoteproc{n}" / "name").write_text(name + "\n")
+            (procs / f"remoteproc{n}" / "state").write_text(state + "\n")
+        old = lt.PLATFORM, lt.REMOTEPROC, lt.read
+        uptimes = iter(["80.0 1", "85.0 1", "91.0 1"])
+
+        def read(path):
+            return next(uptimes) if str(path) == "/proc/uptime" else old[2](path)
+        lt.PLATFORM, lt.REMOTEPROC, lt.read = platform, procs, read
+        self.addCleanup(lambda: setattr(lt, "PLATFORM", old[0])
+                        or setattr(lt, "REMOTEPROC", old[1]) or setattr(lt, "read", old[2]))
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            lt.laptop_late(["cdsp"], 90, tick=0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+        reading = json.loads((self.dir / "out").read_text())
+        self.assertEqual((reading["uptime_s"], reading["because"], reading["pending"],
+                          reading["providers"]),
+                         (91.0, "uptime 90 s", ["16e0000.interconnect"], 3))
+        # a sysfs state file takes "start"; here the file just holds what was written
+        self.assertEqual(reading["remoteprocs"], {"cdsp": {"before": "offline",
+                                                           "after": "start"}})
+
+    def test_run_starts_late_and_the_summary_says_when(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.start_late("start", "start")            # no late_boot: nothing
+        run.late = ["cdsp"]
+        run.start_late("reset", "bursts")
+        self.assertEqual(run.late_calls, 1)
+        lines = lt.late_lines(lt.read_events(self.dir))
+        self.assertEqual(lines, [f"late start on boot {BOOT_A} at uptime 90 s, uptime 90 s; "
+                                 "still pending: 16e0000.interconnect: cdsp offline -> running"])
+
+
+class Vetoes(Folder):
+    def test_veto_file(self):
+        self.assertEqual(lt.veto_table("power-domain-system ipi 1 history 2 bias 3\n"
+                                       "power-domain-cpu-cluster0 ipi 4 history 5 bias 6\n"
+                                       "garbage\n"),
+                         {"power-domain-system": {"ipi": 1, "history": 2, "bias": 3},
+                          "power-domain-cpu-cluster0": {"ipi": 4, "history": 5, "bias": 6}})
+        self.assertEqual(lt.veto_table(None), {})
+
+    def test_vetoes_next_to_entries_and_states_entered(self):
+        write_events(self.dir, [
+            ("2026-12-05T10:00:00Z", "domain-usage", {
+                "phase": "bursts", "boot": BOOT_A, "domains": target_domains(0, 0, 0),
+                "vetoes": vetoes(0, 0, 0)}),
+            ("2026-12-05T10:00:00Z", "phase-start", {"phase": "bursts", "seconds": 100}),
+            ("2026-12-05T10:01:40Z", "domain-usage", {
+                "phase": "bursts", "boot": BOOT_A, "domains": target_domains(1000, 500, 0),
+                "vetoes": vetoes(10, 200, 3000), "at": "phase-end"}),
+            ("2026-12-05T10:03:40Z", "domain-usage", {
+                "phase": "bursts idle", "boot": BOOT_A,
+                "domains": target_domains(1000, 2900, 240), "vetoes": vetoes(10, 200, 3240)})])
+        events = lt.read_events(self.dir)
+        lines = lt.domain_usage_lines(events, ("bursts", "bursts idle"))
+        self.assertTrue(lines[0].endswith(
+            "; vetoes: cpu-cluster0 ipi 10 history 200 bias 3000, cpu-cluster1 ipi 10 "
+            "history 400 bias 3000"), lines[0])
+        self.assertIn("cpu-cluster1 cluster-cl5 500 (5.0/s, rejected 0)", lines[0])
+        self.assertTrue(lines[1].endswith("cpu-cluster0 ipi 0 history 0 bias 240, "
+                                          "cpu-cluster1 ipi 0 history 0 bias 240"), lines[1])
+        self.assertEqual(lt.entered_lines(events), [
+            "states entered in the run: cluster-cl4 entered on all 2 domains; cluster-cl5 NOT "
+            "entered on cpu-cluster0; cluster-ss3 entered on all 1 domains"])
+
+    def test_no_veto_counts_no_veto_text(self):
+        write_events(self.dir, [
+            ("2026-12-05T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(0)}),
+            ("2026-12-05T10:01:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(10)})])
+        events = lt.read_events(self.dir)
+        self.assertNotIn("vetoes", lt.domain_usage_lines(events, ("bursts", "bursts idle"))[0])
+        self.assertEqual(lt.entered_lines(events), [
+            "states entered in the run: cluster-cl4 entered on all 2 domains; cluster-cl5 not "
+            "in the device tree; cluster-ss3 NOT entered on system"])
+
+    def test_pwr_state_lines(self):
+        kernel = {BOOT_A: ["t qcom_q6v5_pas 32300000.remoteproc: pwr_state cdsp on sent to AOSS",
+                           "t qcom_q6v5_pas 6800000.remoteproc: pwr_state adsp on: AOSS error "
+                           "-110"], BOOT_B: ["t nothing"]}
+        self.assertEqual(lt.pwr_state_lines(kernel), [
+            f"AOSS pwr_state on boot {BOOT_A}: 1 sent, 1 errors",
+            "  t qcom_q6v5_pas 6800000.remoteproc: pwr_state adsp on: AOSS error -110"])
 
 
 if __name__ == "__main__":

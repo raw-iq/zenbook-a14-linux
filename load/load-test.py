@@ -23,6 +23,10 @@ Commands:
                                                    kernel CPU list such as 0-5,12)
   run ... --latency US                             hold the CPU latency limit at US
                                                    microseconds for the run
+  run ... --cmdline "ARGS"                         boot the laptop with ARGS added to its
+                                                   kernel command line (a GRUB drop-in) for
+                                                   the test; a qcom_q6v5_pas.late_boot list
+                                                   makes the run start those remoteprocs
   repeat --times N [run options]                   the same run N times in one run directory
   sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
                                                    run one phase once per floor, in one run
@@ -37,8 +41,8 @@ every reset (tzlog-<boot id>.bin; kept on the Pi).
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
 the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
-domain idle state reader, the CPU latency limit holder, the netconsole setup and the TZ log
-reader.
+domain idle state reader, the CPU latency limit holder, the netconsole setup, the TZ log
+reader, the command line and module parameter reader and the late remoteproc starter.
 """
 
 import argparse
@@ -100,6 +104,17 @@ DUMP_GAP = 0.5
 REMOTEPROCS = ("soccp", "adsp", "cdsp")    # the remoteprocs the A14 device tree starts
 AVAILABLE = " is available"     # remoteproc_core.c: "%s is available"
 TZ_LINES = 20       # TZ log ring buffer lines shown under a reset
+GRUB_DROPIN = "/etc/default/grub.d/a14-load.cfg"    # the --cmdline drop-in on the laptop
+MODULES = Path("/sys/module")       # <module>/parameters/<parameter>
+VETOES = Path("/sys/kernel/debug/cpuidle_psci_domain/vetoes")   # the CPU PM domain vetoes
+VETO_REASONS = ("ipi", "history", "bias")
+PLATFORM = Path("/sys/bus/platform/devices")    # <device>/state_synced, <device>/of_node
+PROVIDER_CELLS = ("#interconnect-cells", "#clock-cells", "#power-domain-cells")
+REMOTEPROC = Path("/sys/class/remoteproc")      # remoteprocN/{name,state}
+LATE_PARAM = ("qcom_q6v5_pas", "late_boot")     # the remoteprocs the kernel leaves unstarted
+LATE_BY = 90        # uptime in seconds at which a late remoteproc starts whatever is pending
+LATE_WAIT = 150     # seconds the late start may take on the laptop
+STATES = ("cluster-cl4", "cluster-cl5", "cluster-ss3")    # the states the target enters
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -267,7 +282,25 @@ def laptop_genpd_read():
                                     for row in genpd_table(read(folder / "idle_states"))}
     if not domains:
         raise SystemExit(f"no {' or '.join(DOMAINS)} under {GENPD}")
-    return {"boot": read("/proc/sys/kernel/random/boot_id"), "domains": domains}
+    out = {"boot": read("/proc/sys/kernel/random/boot_id"), "domains": domains}
+    vetoes = veto_table(read(VETOES))
+    if vetoes:
+        out["vetoes"] = vetoes
+    return out
+
+
+def veto_table(text):
+    """{domain: {reason: count}} of the vetoes file ("<domain> ipi N history N bias N" per
+    line); {} without one."""
+    out = {}
+    for line in (text or "").splitlines():
+        words = line.split()
+        if len(words) >= 3 and len(words) % 2 == 1:
+            try:
+                out[words[0]] = {words[n]: int(words[n + 1]) for n in range(1, len(words), 2)}
+            except ValueError:
+                continue
+    return out
 
 
 def laptop_genpd(argv):
@@ -371,6 +404,73 @@ def laptop_latency(us, beat=1.0):
                 print("held", flush=True)
         except (BrokenPipeError, OSError):
             return 0
+
+
+def laptop_params(names):
+    """`_params MODULE.PARAMETER...`: print the boot's command line and what each module
+    parameter reads in /sys/module (null where there is no such file)."""
+    params = {}
+    for name in names:
+        module, _, param = name.partition(".")
+        params[name] = read(MODULES / module / "parameters" / param)
+    print(json.dumps({"boot": read("/proc/sys/kernel/random/boot_id"),
+                      "cmdline": read("/proc/cmdline"), "params": params}), flush=True)
+    return 0
+
+
+def provider_states():
+    """{device: synced} of the platform devices whose driver has a sync_state (they have a
+    state_synced file) and whose device tree node provides interconnects, clocks or power
+    domains."""
+    out = {}
+    for device in sorted(PLATFORM.iterdir()) if PLATFORM.is_dir() else []:
+        synced = read(device / "state_synced")
+        if synced is not None and any((device / "of_node" / cells).exists()
+                                      for cells in PROVIDER_CELLS):
+            out[device.name] = synced == "1"
+    return out
+
+
+def late_decision(providers, uptime, by):
+    """Why a late remoteproc starts now ("providers synced" or "uptime BY s"), or None to wait;
+    and the providers still pending."""
+    pending = sorted(name for name, synced in providers.items() if not synced)
+    if not pending:
+        return "providers synced", pending
+    if uptime >= by:
+        return f"uptime {by} s", pending
+    return None, pending
+
+
+def laptop_late(names, by, tick=1.0):
+    """`_late NAME,... BY` (root): wait until every interconnect, clock and power domain
+    provider has synced its state, or until the laptop has been up BY seconds, then start each
+    named remoteproc that is offline. Prints what it did."""
+    while True:
+        uptime = float(read("/proc/uptime").split()[0])
+        providers = provider_states()
+        why, pending = late_decision(providers, uptime, by)
+        if why:
+            break
+        time.sleep(tick)
+    started = {}
+    for proc in sorted(REMOTEPROC.glob("remoteproc*")):
+        name = read(proc / "name")
+        if name not in names:
+            continue
+        before = read(proc / "state")
+        entry = {"before": before}
+        if before == "offline":
+            try:
+                (proc / "state").write_text("start")
+            except OSError as error:
+                entry["error"] = str(error)
+        entry["after"] = read(proc / "state")
+        started[name] = entry
+    print(json.dumps({"boot": read("/proc/sys/kernel/random/boot_id"), "uptime_s": uptime,
+                      "because": why, "pending": pending, "providers": len(providers),
+                      "remoteprocs": started}), flush=True)
+    return 0
 
 
 def laptop_pmic():
@@ -902,6 +1002,62 @@ def tz_survived(before, now):
 
 # Floor and cap
 
+def cmdline_args(text):
+    """The words of --cmdline, refusing characters a GRUB drop-in line cannot hold."""
+    for bad in '"$`\\\'\n':
+        if bad in text:
+            raise argparse.ArgumentTypeError(f"--cmdline cannot hold {bad!r}")
+    words = text.split()
+    if not words:
+        raise argparse.ArgumentTypeError("--cmdline is empty")
+    return " ".join(words)
+
+
+def grub_dropin(args):
+    """The text of the GRUB drop-in that adds args to the default entries' command line."""
+    return ("# load-test.py --cmdline: added for one test and removed when it ends\n"
+            f'GRUB_CMDLINE_LINUX_DEFAULT="${{GRUB_CMDLINE_LINUX_DEFAULT}} {args}"\n')
+
+
+def cmdline_has(cmdline, args):
+    """Whether every word of args is a word of the kernel command line."""
+    words = (cmdline or "").split()
+    return all(word in words for word in args.split())
+
+
+def module_params(args):
+    """[(module.parameter, value)] of the words of args that set a module or core parameter
+    (module.parameter=value, or module.parameter alone for a bool set to Y)."""
+    out = []
+    for word in args.split():
+        name, equals, value = word.partition("=")
+        module, dot, param = name.partition(".")
+        if dot and module and param:
+            out.append((f"{module.replace('-', '_')}.{param.replace('-', '_')}",
+                        value if equals else "Y"))
+    return out
+
+
+BOOL_WORDS = {"y": "Y", "yes": "Y", "1": "Y", "on": "Y", "true": "Y",
+              "n": "N", "no": "N", "0": "N", "off": "N", "false": "N"}
+
+
+def param_reads(asked, reads):
+    """Whether a parameter that reads `reads` in /sys/module took the value asked."""
+    if reads is None:
+        return False
+    if reads in ("Y", "N"):
+        return BOOL_WORDS.get(asked.lower()) == reads
+    return reads == asked
+
+
+def late_names(args):
+    """The remoteprocs a --cmdline leaves for the run to start (qcom_q6v5_pas.late_boot)."""
+    wanted = ".".join(LATE_PARAM)
+    return [name for param, value in module_params(args or "") if param == wanted
+            for name in value.split(",") if name]
+
+
 def cpu_list(text):
     """An --idle-cpus argument: the CPU numbers of a kernel CPU list such as 0-5,12, in
     order."""
@@ -1200,6 +1356,9 @@ class Run:
         self.copied = set()         # (boot, devcdN) copied
         self.dump_lock = threading.Lock()
         self.tz_on = False          # the TZ log reads work: read again after each reset
+        self.cmdline = None         # --cmdline: the words added to the kernel command line
+        self.dropin = False         # the --cmdline GRUB drop-in is on the laptop
+        self.late = []              # remoteprocs the run starts on each boot (late_boot)
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
         self.netlog = NetconsoleLog(open(self.dir / "netconsole.log", "a", errors="replace"))
@@ -1452,6 +1611,118 @@ class Run:
         if not quiet:
             self.event("latency-released")
 
+    # Kernel command line
+
+    def write_laptop(self, path, text):
+        """Write text to path on the laptop, as root."""
+        try:
+            result = subprocess.run(ssh_argv(self.user, f"sudo tee {path} >/dev/null"),
+                                    input=text, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise Failure(f"writing {path} on the laptop: no answer in 30 s")
+        if result.returncode != 0:
+            raise Failure(f"writing {path} on the laptop failed: {result.stdout.strip()}")
+
+    def wait_new_boot(self, before):
+        """The laptop's boot ID once it answers SSH with one other than before."""
+        started = time.monotonic()
+        while (boot := self.boot_id()) in (None, before):
+            if time.monotonic() - started > REBOOT_WAIT:
+                raise Failure(f"the laptop did not come back from a reboot within "
+                              f"{REBOOT_WAIT} s")
+            time.sleep(5)
+        return boot
+
+    def set_cmdline(self, boot):
+        """--cmdline: write the GRUB drop-in, update GRUB and reboot the laptop into it; the
+        new boot ID."""
+        self.write_laptop(GRUB_DROPIN, grub_dropin(self.cmdline))
+        self.dropin = True
+        self.laptop("sudo update-grub", timeout=600)
+        self.event("cmdline-set", args=self.cmdline, dropin=GRUB_DROPIN, boot_before=boot)
+        try:
+            self.laptop("sudo systemctl reboot", timeout=30, check=False)
+        except Failure:
+            pass
+        boot = self.wait_new_boot(boot)
+        self.event("kernel", phase=self.phase, release=self.kernel_release(), boot_id=boot)
+        return boot
+
+    def remove_cmdline(self):
+        """Remove the --cmdline drop-in and update GRUB; the next boot has no ARGS."""
+        if not self.dropin:
+            return
+        try:
+            self.laptop(f"sudo rm -f {GRUB_DROPIN} && sudo update-grub", timeout=600)
+        except Failure as error:
+            self.event("cmdline-removed", error=str(error))
+            return
+        self.dropin = False
+        self.event("cmdline-removed", dropin=GRUB_DROPIN)
+
+    def params_script(self, *names):
+        return self.root_script("parameters", "_params", *names)
+
+    def check_cmdline(self, why):
+        """Record the boot's kernel command line and, with --cmdline, whether it holds ARGS and
+        each module parameter reads back. A failure is an error after the --cmdline reboot."""
+        asked = module_params(self.cmdline or "")
+        try:
+            reading = self.params_script(*[name for name, _ in asked])
+        except Failure as error:
+            self.event("cmdline", phase=self.phase, why=why, error=str(error))
+            if why == "cmdline":
+                raise
+            return
+        data = {"boot": reading["boot"], "cmdline": reading["cmdline"]}
+        if self.cmdline:
+            params = {name: {"asked": value, "reads": reading["params"].get(name)}
+                      for name, value in asked}
+            ok = cmdline_has(reading["cmdline"], self.cmdline) and all(
+                param_reads(p["asked"], p["reads"]) for p in params.values())
+            data.update(args=self.cmdline, params=params, ok=ok)
+        self.event("cmdline", phase=self.phase, why=why, **data)
+        if self.cmdline and not data["ok"] and why == "cmdline":
+            raise Failure(f"--cmdline not taken: /proc/cmdline is {reading['cmdline']!r}, "
+                          f"parameters read {reading['params']}")
+
+    def late_script(self):
+        """The late start on the laptop: (exit status, the reading or None, other output)."""
+        with open(__file__, "rb") as script:
+            try:
+                result = subprocess.run(
+                    ssh_argv(self.user, f"sudo python3 -I - _late {','.join(self.late)} "
+                                        f"{LATE_BY}"),
+                    stdin=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=LATE_WAIT)
+            except subprocess.TimeoutExpired:
+                return None, None, f"no answer in {LATE_WAIT} s"
+        for line in result.stdout.splitlines():
+            try:
+                reading = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reading, dict):
+                return result.returncode, reading, ""
+        return result.returncode, None, result.stdout.strip()[-500:]
+
+    def start_late(self, why, phase):
+        """Start the late_boot remoteprocs of this boot (see laptop_late) and record it."""
+        if not self.late:
+            return
+        status, reading, other = self.late_script()
+        if reading is None:
+            self.event("late-start", phase=phase, why=why, error=other or f"status {status}")
+            return
+        self.event("late-start", phase=phase, why=why, **reading)
+
+    def late_start(self, why):
+        """start_late in the background, so the streams watch the boot meanwhile."""
+        if self.late:
+            threading.Thread(target=self.start_late, args=(why, self.phase),
+                             daemon=True).start()
+
     def genpd_script(self):
         """The power domain idle state reading on the laptop."""
         return self.root_script("pm_genpd", "_genpd")
@@ -1466,7 +1737,8 @@ class Run:
             return
         self.domains_read = time.monotonic()
         self.event("domain-usage", phase=self.phase, boot=reading["boot"],
-                   domains=reading["domains"], **({"at": at} if at else {}))
+                   domains=reading["domains"], **({"at": at} if at else {}),
+                   **({"vetoes": reading["vetoes"]} if "vetoes" in reading else {}))
 
     def last_domains(self, phase, boot):
         """Record the domain stream's last reading of boot, taken before the streams stopped,
@@ -1477,7 +1749,8 @@ class Run:
             return
         self.domains_read = last[1]
         self.event("domain-usage", phase=phase, boot=boot, domains=last[2]["domains"],
-                   at="last-reading", read_at=last[0])
+                   at="last-reading", read_at=last[0],
+                   **({"vetoes": last[2]["vetoes"]} if "vetoes" in last[2] else {}))
 
     def read_domain_stream(self, stream):
         for line in stream.stdout:
@@ -1875,6 +2148,8 @@ class Run:
             if boot is None:
                 self.event("no-answer", phase=phase, waited_s=WAIT_SSH)
                 return "lost"
+            self.check_cmdline(name)
+            self.late_start(name)
             self.fix_freq(name)
             self.fix_idle(name)
             self.hold_latency(name)
@@ -1988,6 +2263,8 @@ def load_run(args, steps, cap, extra):
     run.idle_spec = getattr(args, "idle", None)
     run.idle_cpus = getattr(args, "idle_cpus", None)
     run.latency_us = getattr(args, "latency", None)
+    run.cmdline = getattr(args, "cmdline", None)
+    run.late = late_names(run.cmdline)
     if run.idle_cpus is not None and run.idle_spec is None:
         raise Failure("--idle-cpus needs --idle wfi")
     boot = run.boot_id()
@@ -1999,15 +2276,26 @@ def load_run(args, steps, cap, extra):
               note=args.note or "", floor=steps[0][2] or "", cap=cap or "", uptime=uptime or "",
               idle=run.idle_spec or "",
               idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "",
-              latency=run.latency_us if run.latency_us is not None else "", **extra,
+              latency=run.latency_us if run.latency_us is not None else "",
+              cmdline=run.cmdline or "", **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
-    run.read_pmic()
-    boot = run.read_tzlog("start", boot)
-    if boot is None:
-        raise Failure("the laptop did not answer SSH again after the TZ log read")
-    install_packages(run)
+    try:
+        if run.cmdline:
+            boot = run.set_cmdline(boot)
+            run.check_cmdline("cmdline")
+        else:
+            run.check_cmdline("start")
+        run.start_late("start", run.phase)
+        run.read_pmic()
+        boot = run.read_tzlog("start", boot)
+        if boot is None:
+            raise Failure("the laptop did not answer SSH again after the TZ log read")
+        install_packages(run)
+    except BaseException:
+        run.remove_cmdline()
+        raise
     try:
         run.start_receiver()
         run.netconsole_on("start", boot)
@@ -2040,6 +2328,7 @@ def load_run(args, steps, cap, extra):
         run.restore_idle()
         run.release_latency()
         run.netconsole_off()
+        run.remove_cmdline()
         run.stop_receiver()
         run.close()
         text = summary(folder)
@@ -2084,9 +2373,13 @@ def summary(folder):
     lines += limit_lines(events, start)
     lines += idle_lines(events, start)
     lines += latency_lines(events, start)
+    lines += cmdline_lines(events, start)
     lines += domain_names_lines(events)
+    lines += entered_lines(events)
     lines += netconsole_lines(events)
     lines += remoteproc_lines(kernel)
+    lines += late_lines(events)
+    lines += pwr_state_lines(kernel)
     lines += tz_first_lines(folder, events)
     netconsole = read_netconsole(folder)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
@@ -2297,6 +2590,89 @@ def latency_lines(events, start):
     if not any(e["kind"] == "latency-released" for e in events):
         out.append("  latency limit not released at the end")
     return out
+
+
+def cmdline_lines(events, start):
+    """The kernel command line of every boot and, with --cmdline, whether each boot took
+    ARGS and its module parameters read back."""
+    reads = [e for e in events if e["kind"] == "cmdline" and "cmdline" in e]
+    out = []
+    if start.get("cmdline"):
+        head = f"--cmdline {start['cmdline']}"
+        first = next((e for e in events if e["kind"] == "cmdline"), None)
+        if first is None or "error" in first:
+            out.append(f"{head}: not checked: {(first or {}).get('error', 'no reading')}")
+        else:
+            params = ", ".join(f"{name} reads {p['reads']}" for name, p in
+                               first.get("params", {}).items())
+            out.append(f"{head}: " + ("taken" if first["ok"] else "NOT TAKEN")
+                       + (f"; {params}" if params else ""))
+        bad = [e for e in reads if not e.get("ok", True)]
+        out += [f"  NOT TAKEN on boot {e['boot']} ({e['why']})" for e in bad if e is not first]
+        removed = next((e for e in events if e["kind"] == "cmdline-removed"), None)
+        out.append("  GRUB drop-in " + (
+            "not removed at the end" if removed is None else
+            f"removal failed: {removed['error']}" if "error" in removed else
+            "removed at the end"))
+    lines = {}
+    for e in reads:
+        lines.setdefault(e["cmdline"], []).append(e["boot"])
+    if len(lines) == 1:
+        out.append(f"kernel command line, every boot: {next(iter(lines))}")
+    elif lines:
+        out.append("kernel command lines:")
+        out += [f"  {', '.join(boots)}: {line}" for line, boots in lines.items()]
+    return out
+
+
+def late_lines(events):
+    """The late_boot remoteprocs the run started, per boot."""
+    out = []
+    for e in [e for e in events if e["kind"] == "late-start"]:
+        if "error" in e:
+            out.append(f"late start after {e['why']}: failed: {e['error']}")
+            continue
+        procs = "; ".join(f"{name} {p['before']} -> {p['after']}"
+                          + (f" ({p['error']})" if "error" in p else "")
+                          for name, p in e["remoteprocs"].items()) or "no such remoteproc"
+        pending = (f"; still pending: {', '.join(e['pending'])}" if e["pending"] else "")
+        out.append(f"late start on boot {e['boot']} at uptime {e['uptime_s']:.0f} s, "
+                   f"{e['because']}{pending}: {procs}")
+    return out
+
+
+def pwr_state_lines(kernel):
+    """The AOSS pwr_state messages the kernel logged (qcom_q6v5_pas.pwr_state): how many were
+    sent per boot, and every error in full."""
+    out = []
+    for boot, lines in kernel.items():
+        sent = [line for line in lines if "pwr_state" in line and "sent to AOSS" in line]
+        errors = [line for line in lines if "pwr_state" in line and "AOSS error" in line]
+        if sent or errors:
+            out.append(f"AOSS pwr_state on boot {boot}: {len(sent)} sent, {len(errors)} "
+                       "errors")
+            out += [f"  {line}" for line in errors]
+    return out
+
+
+def entered_lines(events):
+    """Whether CL4, CL5 and SS3 were each entered in the run, on every domain that has them."""
+    readings = [e for e in events if e["kind"] == "domain-usage" and "domains" in e]
+    if not readings:
+        return []
+    names, entries, _, _, _ = domain_counts(readings)
+    if entries is None:
+        return []
+    parts = []
+    for state in STATES:
+        keys = [key for key, name in names.items() if name == state]
+        if not keys:
+            parts.append(f"{state} not in the device tree")
+            continue
+        missing = [short_domain(key[0]) for key in keys if entries.get(key, 0) <= 0]
+        parts.append(f"{state} " + (f"NOT entered on {', '.join(missing)}" if missing else
+                                    f"entered on all {len(keys)} domains"))
+    return ["states entered in the run: " + "; ".join(parts)]
 
 
 def short_domain(domain):
@@ -2514,15 +2890,35 @@ def rate_text(count, seconds):
     return f"{rate:.0f}/s" if rate >= 10 else f"{rate:.1f}/s"
 
 
+def veto_counts(readings):
+    """{(domain, reason): vetoes} between domain readings on the same boot, or None when the
+    readings carry no veto counts."""
+    if not any("vetoes" in r for r in readings):
+        return None
+    counted, _ = idle_usage([{"boot": r["boot"], "usage": {
+        (domain, reason): count for domain, reasons in r.get("vetoes", {}).items()
+        for reason, count in reasons.items()}} for r in readings])
+    return counted or {}
+
+
 def domain_line(title, readings):
-    """One summary line of the domain idle state entries, their rate and rejections."""
+    """One summary line of the domain idle state entries, their rate and rejections, and the
+    vetoes per domain and reason when the kernel counts them."""
     names, entries, refused, seconds, gap = domain_counts(readings)
     if entries is None:
         return f"  {title}: not counted (no two readings on one boot)"
+    vetoes = veto_counts(readings)
+    veto_text = ""
+    if vetoes is not None:
+        domains = sorted({domain for domain, _ in vetoes})
+        veto_text = "; vetoes: " + (", ".join(
+            f"{short_domain(domain)} " + " ".join(
+                f"{reason} {vetoes.get((domain, reason), 0)}" for reason in VETO_REASONS)
+            for domain in domains) or "none counted")
     return (f"  {title} ({seconds:.0f} s counted): " + ", ".join(
         f"{short_domain(domain)} {names[(domain, state)]} {count} "
         f"({rate_text(count, seconds)}, rejected {refused.get((domain, state), 0)})"
-        for (domain, state), count in entries.items())
+        for (domain, state), count in entries.items()) + veto_text
         + ("; not counted across a reset" if gap else ""))
 
 
@@ -2605,7 +3001,8 @@ def repeat_lines(events, start):
     first reset and the uptime at every reset."""
     times = start["repeat"]
     options = " ".join(f"--{o.replace('_', '-')} {start[o]}"
-                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus", "latency")
+                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus", "latency",
+                                 "cmdline")
                        if start.get(o))
     lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
     firsts, uptimes, waiting = [], [], []
@@ -2767,6 +3164,10 @@ def main(argv=None):
         return laptop_tzlog()
     if argv[:1] == ["_latency"]:
         return laptop_latency(int(argv[1]))
+    if argv[:1] == ["_params"]:
+        return laptop_params(argv[1:])
+    if argv[:1] == ["_late"]:
+        return laptop_late(argv[1].split(","), int(argv[2]))
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2800,6 +3201,10 @@ def main(argv=None):
         command.add_argument("--latency", type=latency_us, metavar="US",
                              help="hold the CPU latency limit (/dev/cpu_dma_latency) at US "
                                   "microseconds for the run")
+        command.add_argument("--cmdline", type=cmdline_args, metavar="ARGS",
+                             help="add ARGS to the laptop's kernel command line for the test "
+                                  f"(a GRUB drop-in, {GRUB_DROPIN}), rebooting into it first; "
+                                  "the drop-in is removed at the end")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "
