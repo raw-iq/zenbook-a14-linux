@@ -1,0 +1,150 @@
+# Cluster idle fix for the Zenbook A14
+
+The A14 resets without warning under load on Linux (issue #12) whenever its CPU clusters may
+power down. Turning cluster and system idle states off stops the resets but costs the idle power
+that Windows gets from the same states on the same firmware. This spec finds a kernel change
+that stops the resets with every cluster and system idle state Windows uses enabled and
+entered: CL4 and CL5 on every cluster, and SS3 on the system domain. Each lead is a kernel
+patch behind a switch, tested on the bench with the load test (specs/LOAD.md). The spec is
+revised after each result until one lead, or a combination, passes the acceptance runs; the
+change that passes then becomes part of the A14 kernel on `main`.
+
+## Findings so far
+
+From LOAD tests 6 to 19 and the idle-state research:
+
+- Every reset is a PMIC PS_HOLD hard reset with no PMIC fault and a watchdog boot status of 0:
+  the SoC resets itself. The kernel log, netconsole and pstore show nothing before most resets.
+- Resets need a cluster or system state. With CPU-only idle (`--latency 1500`) or WFI only,
+  no run reset. CL4 alone (variant A), CL4 with CL5 (variant B), and the released CL5 with SS3
+  all reset, in 1 to 3 of 3 runs, from 27 s to about 20 minutes into the bursts.
+- The rate of cluster entries is not the cause on its own: with CL5 and SS3 the clusters
+  entered CL5 23 to 35 times a second and still reset in 3 of 3 runs; Windows enters cluster
+  states 100 to 230 times a second per cluster without a reset. Linux with CL4 enters it 6,000
+  to 20,000 times a second.
+- `local-timer-stop` on the CPU state, a CL4 minimum residency of 20000 us, and fixed maximum
+  clocks each still reset.
+- With the cdsp kept from starting, CL4 alone had no reset in 3 runs, but the released CL5 and
+  SS3 still reset in 3 of 3. In some resets with the cdsp running, TZ force-stopped soccp,
+  then the cdsp and adsp, about 2 s before the reset; without the cdsp no subsystem crash
+  appeared.
+- Reading TZ's diagnostic area through `/dev/mem` resets the laptop the same way, before the
+  first word is returned. An access that TZ forbids is one way to get this reset.
+- Linux and Windows run the same soccp, adsp and cdsp images. Neither OS holds a rail, clock
+  or bus vote for the cdsp after its start-up handover. Windows sends AOSS a `pwr_state`
+  message per subsystem that Linux never sends.
+- Qualcomm's own kernel for this SoC uses the same idle-state values as upstream, but adds a
+  cluster governor that vetoes a cluster power-down on a pending IPI, a predicted short stay
+  (from recent cluster residencies) or a CPU latency limit. Upstream's genpd governor checks
+  only the next timer.
+
+## Target configuration
+
+- **Device tree:** the released A14 device tree with a `cluster_cl4` domain idle state
+  (`arm,psci-suspend-param = <0x01000044>`, entry latency 350 us, exit latency 500 us, minimum
+  residency 2500 us) added to each cluster domain's `domain-idle-states` before CL5, and the
+  system domain's SS3 unchanged. This is LOAD's variant B with SS3; it is the set the firmware
+  offers Windows. It becomes a device tree patch in `kernel/patches`.
+- **No workaround settings** in any run that counts: no `--latency`, `--idle`, `--freq`,
+  `--floor` or `--cap`, no disabled remoteproc, no disabled idle state.
+
+## Test kernel
+
+- The branch `cluster-fix` adds patches to `kernel/patches/series`: the device tree patch,
+  then one patch per lead. The kernel build workflow (specs/KERNEL-BUILD.md) builds it.
+- Each lead's patch is off unless its kernel parameter turns it on, so one build tests every
+  lead and their combinations, and a reset boots back into the same kernel with the same
+  settings. Each patch says what it changes in its commit message and refers to nothing outside
+  this repository.
+- Every parameter is a module or core parameter that can be given on the kernel command line,
+  and reads back from `/sys/module/<name>/parameters/`.
+- The kernel is installed as specs/KERNEL-BUILD.md describes and booted once with
+  `grub-reboot`. Once it reaches SSH with the expected release, it is made the GRUB default for
+  the test, so a reset boots it again; the previous default is restored when the tests end. If
+  it does not boot, the Pi chooses the previous entry from the GRUB menu through its keyboard.
+
+## Load test additions
+
+- `--cmdline "ARGS"`: before the first run, the load test writes ARGS to a GRUB drop-in on the
+  laptop (`/etc/default/grub.d/a14-load.cfg`, appending to `GRUB_CMDLINE_LINUX_DEFAULT`), runs
+  `update-grub`, reboots, and checks that `/proc/cmdline` contains ARGS and that each
+  parameter reads back. When the test ends it removes the drop-in and runs `update-grub` again.
+  The summary gives the command line of every boot.
+- The summary also gives, per domain and phase, the vetoes the lead counted (see each lead),
+  next to the entries per second, and states whether CL4, CL5 and SS3 were each entered.
+
+## Leads
+
+Tried in this order; each is screened alone first.
+
+1. **Cluster governor checks** (`cpuidle_psci_domain.veto=1`, with `veto_bias_us`, default
+   10000, and `veto_history`, default 5). Before a cluster or system domain powers down
+   (`GENPD_NOTIFY_PRE_OFF`, or the genpd CPU governor's `power_down_ok`), the power-down is
+   refused when:
+   - any CPU of the domain has an IPI pending, if the GIC or the arch code can tell;
+   - the domain's last `veto_history` idle residencies, ignoring any older than 40 ms, predict
+     a stay shorter than the state's minimum residency;
+   - the domain last woke less than `veto_bias_us` ago.
+   Each refusal is counted per reason and per domain in debugfs. The domain then idles at the
+   CPU state only; it is not kept out of a state for longer than the one idle period.
+2. **cdsp votes kept after handover** (`qcom_q6v5_pas.keep_proxy=cdsp`): the cdsp's proxy
+   votes (its power domains at the levels the driver sets, the `xo` clock, the interconnect
+   path) are not dropped at handover and are released only when the cdsp stops.
+3. **AOSS `pwr_state`** (`qcom_q6v5_pas.pwr_state=1`): next to the `load_state` message, the
+   driver sends `{class: image, res: pwr_state, name: <name>, val: on}` after a subsystem
+   starts and `val: off` before it stops, for every subsystem that has a `load_state` name.
+   An error reply from AOSS is logged, and the summary shows it.
+4. **cdsp started late** (`qcom_q6v5_pas.late_boot=cdsp`): the cdsp does not start at boot. The
+   load test starts it through `/sys/class/remoteproc/<cdsp>/state` once the kernel log shows
+   no `sync_state()` pending for the interconnect, clock and power-domain providers, or at
+   uptime 90 s if that never happens, and records which.
+
+A lead that needs an interface the kernel does not offer is reported with what is missing; the
+spec is then revised rather than the lead built differently.
+
+## Revising
+
+After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
+has passed, names the next step: the next lead, a combination of the leads that lowered the
+reset count, or a new lead from the findings with its reason. A lead that changes how the laptop
+boots (for example Linux at EL2 instead of under the hypervisor) needs the owner's approval
+before it is specced.
+
+## Acceptance
+
+A lead or combination passes when, on the target configuration with only its parameters set:
+
+- `repeat --times 10 --phase bursts --minutes 30 --uptime 120` has no reset;
+- the run of LOAD test 2 (all phases at 30 minutes) has no reset;
+- every run's summary shows CL4 and CL5 entries on every cluster and SS3 entries on the system
+  domain.
+
+The passing change is then made unconditional (no parameter, on by default), the acceptance
+runs are repeated on that build, and the pull request for this branch carries it.
+
+## Tests
+
+1. **Unattended.** Unit tests for the load test additions (made-up data, no SSH): the GRUB
+   drop-in text, checking `/proc/cmdline` and the parameter read-back, choosing when to start a
+   late cdsp from kernel log lines, and the veto counts in the summary.
+2. **Unattended.** The kernel build workflow builds `cluster-fix`. On the laptop the build
+   boots with no parameters, lists `cluster-cl4` and `cluster-cl5` on every cluster domain and
+   `cluster-ss3` on the system domain, and every lead's parameter reads back as off.
+3. **Unattended.** Baseline: the target configuration with no lead, `repeat --times 3 --phase
+   bursts --minutes 30 --uptime 120`. The summary gives the resets and the entries per second
+   of each state.
+4. **Unattended.** Lead 1 with the baseline's `repeat`. The summary gives vetoes per reason
+   and the entries per second against the baseline and Windows (100 to 230 a second per
+   cluster at idle).
+5. **Unattended.** Lead 2, the same.
+6. **Unattended.** Lead 3, the same.
+7. **Unattended.** Lead 4, the same; the summary says when the cdsp started and why.
+8. **Unattended.** Any lead or combination with no reset in 3 runs: the acceptance runs.
+9. **Unattended.** The passing change made unconditional: the acceptance runs again, then one
+   suspend and wake through the Pi (specs/PI-BENCH.md) to show that suspend still works.
+
+Tests stop at the first lead that passes test 8; the leads after it are not run.
+
+## Results
+
+No test has run yet.
