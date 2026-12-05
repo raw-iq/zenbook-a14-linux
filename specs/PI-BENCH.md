@@ -48,7 +48,7 @@ not appear with the supply, a data wire is cut.
 - **Build:** `.github/workflows/pi-image.yml` on `ubuntu-24.04-arm`, running rpi-image-gen in a
   Debian trixie arm64 container. Same branch rules as the kernel workflow: it runs on a push to any
   branch that changes `pi/` or the workflow, and by manual start. The documentation check (test
-  16) runs on its own in `.github/workflows/docs.yml`, on a push to any branch that changes
+  17) runs on its own in `.github/workflows/docs.yml`, on a push to any branch that changes
   `docs/`, `pi/check-docs.py` or that workflow, so a change to a guide or an image builds no image. The artifact is the
   compressed image (`.img.xz`) and its SHA-256, kept 30 days, named
   `pi-bench-<branch>-<run number>`.
@@ -60,6 +60,28 @@ not appear with the supply, a data wire is cut.
   echoed announcement for a name conflict and renamed the Pi. `nftables` for network sharing.
   `git`, so the setup test install can check the git bundles of its laptop backup on the Pi.
   Nothing else from Raspberry Pi OS Desktop.
+- **Kernel:** the image ships its own kernel instead of Raspberry Pi OS's, because the stock
+  `dwc2` USB controller driver cannot send remote wakeup (see Remote wakeup): its gadget
+  operations have no `.wakeup`, so a wakeup request returns `-EOPNOTSUPP`. It also never changes
+  the gadget state when the host suspends the bus, so the UDC state reads `configured` while the
+  host sleeps. The kernel is the Raspberry Pi kernel at the release the stock image ships
+  (`rpi-6.18.y`, pinned to a commit in `pi/kernel/base`), configured with its 64-bit defconfig
+  for this board (`bcm2711_defconfig`), with two patches in `pi/kernel/`:
+  - `0001-usb-dwc2-gadget-report-the-suspended-state.patch` sets the gadget state to
+    `suspended` when the host suspends the bus and back to the state before when the bus resumes.
+  - `0002-usb-dwc2-gadget-add-remote-wakeup.patch` adds a `.wakeup` operation to the `dwc2`
+    gadget: when the bus is suspended and the host has enabled remote wakeup, it brings the
+    controller out of clock gating or partial power down, sets `DCTL.RmtWkUpSig` for 5 ms (USB
+    2.0 section 7.1.7.7 allows 1 to 15 ms), clears it and returns the gadget state to the one
+    before the suspend; otherwise it returns an error.
+
+  The patches are written in kernel style with commit messages, so they can be sent upstream
+  (each needs the sender's `Signed-off-by`). The workflow builds the kernel as a Debian package
+  (`bindeb-pkg`) in the same run as the image. The image removes the stock kernel packages,
+  installs the bench kernel package and holds it, so no upgrade replaces it, and copies its
+  kernel, initramfs, device trees and overlays to the boot partition itself, because Raspberry
+  Pi OS's copy hook handles only its own kernels (`*-rpi-v8`). `uname -r` is
+  `<version>-v8-bench`.
 - **Wi-Fi:** WPA2 with a password (PSK). A network that allows only WPA3 does not connect. The
   DHCP client identifies itself by its MAC address (`ClientIdentifier=mac`): the read-only root
   gets a new machine-id at every boot, and an identifier derived from it would get a new address
@@ -149,13 +171,24 @@ controller's shared receive FIFO and stall every OUT endpoint, the network's inc
 starts with the gadget, and `gadget down` stops it first, because removing the serial function
 waits for the port to close.
 
+**Remote wakeup:** the configuration's `bmAttributes` is `0xe0` (self-powered, remote wakeup),
+so the host can arm the keyboard to wake it from sleep, as it does a USB keyboard. When the host
+sleeps it suspends the bus and the UDC state reads `suspended`; a key written then never arrives.
+`bench key` and `bench type` check the UDC state first: when it is `suspended` they request remote
+wakeup by writing `1` to `/sys/class/udc/<udc>/srp` (which calls the controller's wakeup), wait up
+to 10 s for the state to return to `configured` and stay there for 1 s, and then send the keys.
+The state must hold, because a wakeup the host does not answer leaves the bus idle, and the
+controller reports it suspended again within milliseconds. If the host does not wake,
+they exit with one line of reason (the host has not armed the keyboard for wakeup, or the
+controller cannot send it). `bench wake` does only the wakeup.
+
 The gadget is started after `/srv/bench` is mounted. It stays bound when the host reboots, sleeps or is switched off; the host enumerates it
 again by itself when it comes back. `bench gadget down` unbinds and removes it.
 
 ## Programs
 
 Every program in `pi/` is Python 3, standard library only: `bench.py`, `bench-firstboot`, the
-image check run by the workflow (`check-image.py`), `flash.py` and the test script.
+image check run by the workflow (`check-image.py`), the kernel build (`kernel/build.py`), `flash.py` and the test script.
 Shell is used only where the tool running the file requires it: rpi-image-gen's hooks, and
 `bench-overlay-init`, which runs as PID 1 before `/proc` is mounted.
 
@@ -173,6 +206,7 @@ Class Definition for HID 1.11, Appendix B.1), named in the code.
 | `bench gadget up` / `down` | create and bind, or unbind and remove, the gadget |
 | `bench key <name>...` | press and release each named key in turn: letters, digits, `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`, `right`, `f1` to `f12`, `del`, and chords written with `+` (`ctrl+alt+del`). `--hold <ms>` holds each key; `--gap <ms>` waits between keys (defaults 50 and 100 ms). |
 | `bench type <text>` | type a text string (US layout) |
+| `bench wake` | wake a sleeping host by USB remote wakeup (see Remote wakeup); exits 0 at once if the host is awake |
 | `bench drive load <file>` | present `<file>` as the drive's medium (the host sees a media change) |
 | `bench drive eject` | remove the medium |
 | `bench drive status` | the loaded file or none |
@@ -311,7 +345,8 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
 **unattended**.
 
 1. **Unattended.** The workflow runs the unit tests of `bench.py` (the keyboard descriptor equals
-   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports; the update
+   the 63 bytes of HID 1.11 Appendix B.1; key names and chords give the right reports; the remote
+   wakeup decision for each UDC state, against a faked `/sys/class/udc`; the update
    logic: reading an image's partition table, choosing the other slot, writing `config.txt` and
    `tryboot.txt`, the commit by rename, and the health check's decision for each failure; the
    settings: a change is written by rename, `show` prints no password, the two refusals) and of
@@ -320,7 +355,7 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
    and nothing is written to the boot partition beyond the image; the re-flash path never writes
    inside the settings partition's sectors). Then it builds the image on a push to the pull request
    branch; the run time, image size and root contents size are in the PR. The image has the
-   partitions of Card layout and holds no Wi-Fi password, SSH private key or user password, and its
+   partitions of Card layout, its kernel's release ends in `-bench`, and it holds no Wi-Fi password, SSH private key or user password, and its
    settings partition is empty (checked by mounting it in the workflow and searching; private-key
    blocks inside library source files, such as test vectors, are listed, not counted). Then
    `boot-test.py` boots slot A of the built image in QEMU's Raspberry Pi 3B machine with the
@@ -376,9 +411,14 @@ Tests run in their numbered order. Each is marked **owner** (needs the owner's h
     file from the internet through the Pi with a matching SHA-256. With sharing off and the lease
     renewed again, the laptop has no route through the Pi; with its Wi-Fi back on, its routes are
     as before the test. After a reboot of the Pi, sharing is off.
-16. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
+16. **Unattended.** The laptop's `lsusb -v` shows the gadget's configuration with `Remote Wakeup`,
+    and its `power/wakeup` for the gadget reads `enabled`. The laptop is put to sleep
+    (`systemctl suspend` over SSH); once `bench status` shows the host suspended, `bench key shift`
+    wakes it: SSH answers within 60 s and the laptop's journal shows the resume. Then `bench wake`
+    alone does the same. With the laptop awake, `bench wake` exits 0 and sends nothing.
+17. **Unattended.** `docs/pi-bench.md` exists with every section listed in Documentation; every
     image it links exists; `exiftool` finds no camera make, model, GPS or date in any photo.
-17. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
+18. **Owner, then unattended.** The owner moves the card to the lab server's reader and runs
     `flash.py` again without `--new-settings`: it asks no questions and names the kept settings.
     Back in the Pi, it comes up with the same host key fingerprint, host name, user and Wi-Fi.
 

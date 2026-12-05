@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs bench tests 2 to 15 and 17 of specs/PI-BENCH.md (2 and 17 with the
+"""Runs bench tests 2 to 16 and 18 of specs/PI-BENCH.md (2 and 18 with the
 owner at the bench).
 
 Run it on a machine that reaches both the Pi and the laptop over SSH with key
@@ -14,14 +14,16 @@ reboots the Pi; test 9 reboots the laptop (leave it out with --tests
 --images (each with its .sha256 beside it); test 11 makes a copy of the first
 with bench-gadget.service disabled, in --work.
 
-Test 2 (--tests 2-15) runs with the owner at the bench: the freshly flashed
+Test 2 (--tests 2-16) runs with the owner at the bench: the freshly flashed
 Pi is cabled to the laptop with no supply on PWR IN; the script checks that
 the laptop sees nothing, asks for the supply, checks that the Pi appears, then
 waits for it on SSH. Test 15 switches the laptop's Wi-Fi off for a few
 minutes and reaches the laptop through the Pi meanwhile; a timer on the
 laptop switches it on again after 15 minutes whatever happens here. It reboots
-the Pi at the end. Test 17 (--tests 17) runs after the owner has re-flashed
-the card and compares the Pi's identity with the one recorded before.
+the Pi at the end. Test 16 suspends the laptop twice and wakes it from the
+Pi, once with a key and once with bench wake. Test 18 (--tests 18) runs after
+the owner has re-flashed the card and compares the Pi's identity with the one
+recorded before.
 With --laptop-log, every step on the laptop is appended to that file there.
 """
 
@@ -971,16 +973,84 @@ class Bench:
             problems.append("%s (now %s)" % (e, self.routes()))
         self.result(15, not problems, "; ".join(problems) if problems else "; ".join(details))
 
-    # Test 17: after a re-flash
+    # Test 16: remote wakeup
 
-    def test_17(self):
+    def host_state(self):
+        lines = [l for l in self.on_pi("bench status").stdout.splitlines() if l.startswith("host: ")]
+        return lines[0].split(": ", 1)[1] if lines else "?"
+
+    def gadget_wakeup(self):
+        """The laptop's power/wakeup for the gadget's USB device."""
+        return self.on_laptop(
+            "for d in /sys/bus/usb/devices/*; do "
+            '[ "$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)" = %s ] && cat "$d/power/wakeup"; '
+            "done; true" % GADGET
+        ).stdout.split()
+
+    def sleep_and_wake(self, wake_cmd):
+        """Suspends the laptop, waits for the Pi to see the bus suspended,
+        runs wake_cmd on the Pi and waits for the laptop on SSH. Returns a
+        description; raises Failed."""
+        boot_id = self.on_laptop("cat /proc/sys/kernel/random/boot_id").stdout.strip()
+        since = self.on_laptop("date +%s").stdout.strip()
+        self.laptop_log("bench test 16: suspending the laptop (systemctl suspend), to wake it with '%s'" % wake_cmd)
+        # systemd-run, so the SSH session returns before the laptop sleeps
+        self.on_laptop("sudo systemd-run --on-active=3 --unit=bench-test-suspend-%s systemctl suspend" % since)
+        t0 = time.monotonic()
+        while self.host_state() != "suspended":
+            if time.monotonic() - t0 > 120:
+                raise Failed("bench status does not show the host suspended within 120 s of systemctl suspend "
+                             "(host: %s)" % self.host_state())
+            time.sleep(2)
+        if self.reachable(self.laptop, timeout=3):
+            raise Failed("the laptop still answers SSH while the Pi sees the bus suspended")
+        asleep = time.monotonic() - t0
+        r = self.on_pi("sudo " + wake_cmd, check=False, timeout=60)
+        if r.returncode != 0:
+            raise Failed("%s: exit %d: %s" % (wake_cmd, r.returncode, (r.stderr or r.stdout).strip()))
+        t1 = time.monotonic()
+        while not self.reachable(self.laptop, timeout=3):
+            if time.monotonic() - t1 > 60:
+                raise Failed("%s exited 0 (%s) but the laptop does not answer SSH within 60 s"
+                             % (wake_cmd, r.stdout.strip()))
+            time.sleep(1)
+        awake = time.monotonic() - t1
+        self.laptop_log("bench test 16: awake %.0f s after '%s'" % (awake, wake_cmd))
+        if self.on_laptop("cat /proc/sys/kernel/random/boot_id").stdout.strip() != boot_id:
+            raise Failed("the laptop rebooted instead of resuming")
+        journal = self.on_laptop("sudo journalctl -k --since @%s -o cat | grep -E 'PM: suspend (entry|exit)'; true"
+                                 % since).stdout.split("\n")
+        if not any("PM: suspend exit" in l for l in journal):
+            raise Failed("no 'PM: suspend exit' in the laptop's kernel log since the suspend")
+        return "asleep (bus suspended) after %.0f s, '%s' woke it, SSH after %.0f s" % (asleep, wake_cmd, awake)
+
+    def test_16(self):
+        lsusb = self.on_laptop("sudo lsusb -v -d %s 2>/dev/null" % GADGET, check=False).stdout
+        attributes = [l.strip() for l in lsusb.splitlines() if l.strip() in ("Self Powered", "Remote Wakeup")]
+        if "Remote Wakeup" not in attributes:
+            raise Failed("the laptop's lsusb -v shows no Remote Wakeup in the gadget's configuration (%s)" % attributes)
+        wakeup = self.gadget_wakeup()
+        if wakeup != ["enabled"]:
+            raise Failed("the gadget's power/wakeup on the laptop reads %s, not enabled" % wakeup)
+        details = ["lsusb: %s; power/wakeup enabled" % ", ".join(attributes)]
+        details.append(self.sleep_and_wake("bench key shift"))
+        details.append(self.sleep_and_wake("bench wake"))
+        r = self.on_pi("sudo bench wake", check=False)
+        if r.returncode != 0 or r.stdout.strip() != "the host is awake":
+            raise Failed("bench wake with the laptop awake: exit %d, %r" % (r.returncode, (r.stdout + r.stderr).strip()))
+        details.append("awake: bench wake exits 0 (%s)" % r.stdout.strip())
+        self.result(16, True, "; ".join(details))
+
+    # Test 18: after a re-flash
+
+    def test_18(self):
         before = self.load_state().get("identity")
         if before is None:
-            raise Failed("no identity recorded before the re-flash (run the tests up to 15 first)")
+            raise Failed("no identity recorded before the re-flash (run the tests up to 16 first)")
         now = self.identity()
         status = self.update_status()
         ok = now == before
-        self.result(17, ok, "after the re-flash: host key %s, host name %s, user %s, Wi-Fi %s as before; slot %s current"
+        self.result(18, ok, "after the re-flash: host key %s, host name %s, user %s, Wi-Fi %s as before; slot %s current"
                     % (now["host key"], now["hostname"], now["user"], ", ".join(now["wifi"]), status.get("current slot"))
                     if ok else "changed by the re-flash: %s -> %s" % (before, now))
 
@@ -995,9 +1065,9 @@ def parse_tests(text):
     for part in text.split(","):
         a, _, b = part.partition("-")
         tests.update(range(int(a), int(b or a) + 1))
-    bad = tests - set(range(2, 16)) - {17}
+    bad = tests - set(range(2, 17)) - {18}
     if bad:
-        raise argparse.ArgumentTypeError("this script runs tests 2 to 15 and 17: %s" % sorted(bad))
+        raise argparse.ArgumentTypeError("this script runs tests 2 to 16 and 18: %s" % sorted(bad))
     return tests
 
 
@@ -1006,7 +1076,7 @@ def main():
     p.add_argument("--pi", required=True, metavar="USER@HOST", help="the Pi on Wi-Fi")
     p.add_argument("--laptop", required=True, metavar="HOST", help="the laptop the Pi is cabled to")
     p.add_argument("--laptop-log", metavar="PATH", help="append each laptop step to this file on the laptop")
-    p.add_argument("--tests", type=parse_tests, default=set(range(3, 16)), help="e.g. 2-15, 3-8 or 17 (default 3-15)")
+    p.add_argument("--tests", type=parse_tests, default=set(range(3, 17)), help="e.g. 2-16, 3-8 or 18 (default 3-16)")
     p.add_argument("--images", nargs=2, metavar="IMG", help="two later builds (.img.xz with .sha256) for tests 10 to 13")
     p.add_argument("--share-url", default=SHARE_URL, help="test 15's 100 MB download (default %(default)s)")
     p.add_argument("--work", default="bench-test-work", help="directory for test state and image copies")
@@ -1022,7 +1092,7 @@ def main():
         steps.append(("2", b.test_2))
     if args.tests & {3, 4}:
         steps.append(("3/4", b.test_3_4))
-    for n in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17):
+    for n in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18):
         if n in args.tests:
             steps.append((str(n), getattr(b, "test_%d" % n)))
     for name, step in steps:
@@ -1030,7 +1100,7 @@ def main():
     wanted = {str(t) for t in args.tests}
     b.results = [r for r in b.results if str(r[0]) in wanted or r[0] == "3/4"]
     failed = [r for r in b.results if not r[1]]
-    if not failed and 17 not in args.tests and b.reachable(b.pi):
+    if not failed and 18 not in args.tests and b.reachable(b.pi):
         try:
             b.save_state(identity=b.identity())
         except Failed:

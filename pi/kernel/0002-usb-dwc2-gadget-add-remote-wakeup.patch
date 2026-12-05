@@ -1,0 +1,108 @@
+From ed57d4fc3ec69139ed8f5a6fc6b08dd86c9d6972 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Fri, 4 Dec 2026 17:22:15 +0100
+Subject: [PATCH 2/2] usb: dwc2: gadget: add remote wakeup
+
+The dwc2 gadget operations have no .wakeup, so usb_gadget_wakeup() returns
+-EOPNOTSUPP and a gadget on dwc2 cannot wake a host that has suspended the
+bus, even when the configuration declares remote wakeup and the host has
+enabled it. A HID keyboard gadget, for example, cannot wake a sleeping
+host the way a USB keyboard does.
+
+Add a .wakeup operation. When the bus is suspended and the host has
+enabled remote wakeup, it brings the core out of clock gating or partial
+power down, drives resume signaling by setting DCTL.RmtWkUpSig for 5 ms
+(USB 2.0 section 7.1.7.7 allows 1 to 15 ms), clears it and returns the
+gadget state to the one before the suspend. It returns -EINVAL when the
+bus is not suspended or the host has not enabled remote wakeup, and
+-EOPNOTSUPP when the core is hibernated.
+---
+ drivers/usb/dwc2/gadget.c | 65 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/drivers/usb/dwc2/gadget.c b/drivers/usb/dwc2/gadget.c
+index 6c208a9f9..094332691 100644
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -4684,6 +4684,70 @@ static int dwc2_hsotg_gadget_getframe(struct usb_gadget *gadget)
+ 	return dwc2_hsotg_read_frameno(to_hsotg(gadget));
+ }
+ 
++/**
++ * dwc2_hsotg_wakeup - wake the host with remote wakeup signaling
++ * @gadget: The usb gadget state
++ *
++ * Brings the core out of clock gating or partial power down and drives
++ * resume signaling (DCTL.RmtWkUpSig) for 5 ms; USB 2.0 section 7.1.7.7
++ * allows 1 to 15 ms. The host then continues the resume.
++ *
++ * Return: 0 on success, -EINVAL if the bus is not suspended or the host has
++ * not enabled remote wakeup, -EOPNOTSUPP if the core is hibernated, or the
++ * error of leaving partial power down.
++ */
++static int dwc2_hsotg_wakeup(struct usb_gadget *gadget)
++{
++	struct dwc2_hsotg *hsotg = to_hsotg(gadget);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&hsotg->lock, flags);
++
++	if (!hsotg->remote_wakeup_allowed) {
++		dev_dbg(hsotg->dev, "%s: remote wakeup not enabled by the host\n",
++			__func__);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	if (hsotg->lx_state != DWC2_L2) {
++		dev_dbg(hsotg->dev, "%s: bus not suspended\n", __func__);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	if (hsotg->hibernated) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	if (hsotg->in_ppd) {
++		ret = dwc2_gadget_exit_partial_power_down(hsotg, true);
++		if (ret) {
++			dev_err(hsotg->dev, "exit partial_power_down failed\n");
++			goto out;
++		}
++		call_gadget(hsotg, resume);
++	} else if (hsotg->bus_suspended) {
++		dwc2_gadget_exit_clock_gating(hsotg, 0);
++	} else {
++		hsotg->lx_state = DWC2_L0;
++		call_gadget(hsotg, resume);
++	}
++
++	dev_dbg(hsotg->dev, "%s: remote wakeup signaling\n", __func__);
++	dwc2_set_bit(hsotg, DCTL, DCTL_RMTWKUPSIG);
++	mdelay(5);
++	dwc2_clear_bit(hsotg, DCTL, DCTL_RMTWKUPSIG);
++
++	dwc2_gadget_state_resume(hsotg);
++
++out:
++	spin_unlock_irqrestore(&hsotg->lock, flags);
++	return ret;
++}
++
+ /**
+  * dwc2_hsotg_set_selfpowered - set if device is self/bus powered
+  * @gadget: The usb gadget state
+@@ -4830,6 +4894,7 @@ static void dwc2_gadget_set_speed(struct usb_gadget *g, enum usb_device_speed sp
+ 
+ static const struct usb_gadget_ops dwc2_hsotg_gadget_ops = {
+ 	.get_frame	= dwc2_hsotg_gadget_getframe,
++	.wakeup			= dwc2_hsotg_wakeup,
+ 	.set_selfpowered	= dwc2_hsotg_set_selfpowered,
+ 	.udc_start		= dwc2_hsotg_udc_start,
+ 	.udc_stop		= dwc2_hsotg_udc_stop,
+-- 
+2.53.0
+

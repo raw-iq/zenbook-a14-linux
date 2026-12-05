@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests of bench.py that need no gadget: the keyboard report descriptor,
-the reports for key names, chords and typed text, the update logic and the
-settings."""
+the reports for key names, chords and typed text, the remote wakeup decision,
+the update logic and the settings."""
 
 import io
 import json
@@ -296,6 +296,93 @@ class Sharing(unittest.TestCase):
         self.assertIn("policy drop", rules)
         self.assertIn('iifname "usb0" oifname "wlan0" accept', rules)
         self.assertIn('ip saddr 10.42.0.0/24 oifname "wlan0" masquerade', rules)
+
+
+class Wakeup(unittest.TestCase):
+    """The remote wakeup decision against a faked /sys/class/udc and gadget
+    directory. The fake kernel runs in sleep(): once srp holds 1 it moves the
+    UDC state through the states the test gives."""
+
+    UDC = "3f980000.usb"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.tmp.name
+        self.gadget = os.path.join(root, "gadget")
+        self.udc = os.path.join(root, "udc", self.UDC)
+        os.makedirs(self.gadget)
+        os.makedirs(self.udc)
+        for name, value in (("UDC", self.UDC), ("state", "suspended"), ("srp", "")):
+            with open(os.path.join(self.gadget if name == "UDC" else self.udc, name), "w") as f:
+                f.write(value + "\n")
+        for name, value in (("GADGET", self.gadget), ("UDC_CLASS", os.path.dirname(self.udc))):
+            old = getattr(bench, name)
+            setattr(bench, name, value)
+            self.addCleanup(setattr, bench, name, old)
+        self.now = 0.0
+        self.after_srp = []
+
+    def set_state(self, state):
+        with open(os.path.join(self.udc, "state"), "w") as f:
+            f.write(state + "\n")
+
+    def srp(self):
+        with open(os.path.join(self.udc, "srp")) as f:
+            return f.read().strip()
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, secs):
+        self.now += secs
+        if self.srp() == "1" and self.after_srp:
+            self.set_state(self.after_srp.pop(0))
+
+    def wake(self):
+        return bench.wake_host(clock=self.clock, sleep=self.sleep)
+
+    def test_awake_host_sends_nothing(self):
+        self.set_state("configured")
+        self.assertFalse(self.wake())
+        self.assertEqual(self.srp(), "")
+
+    def test_suspended_host_wakes(self):
+        self.after_srp = ["suspended", "configured"]
+        self.assertTrue(self.wake())
+        self.assertEqual(self.srp(), "1")
+        self.assertLess(self.now, bench.WAKE_TIMEOUT + bench.WAKE_HOLD + 1)
+
+    def test_host_that_stays_asleep(self):
+        with self.assertRaises(bench.BenchError) as e:
+            self.wake()
+        self.assertEqual(self.srp(), "1")
+        self.assertIn("did not wake", str(e.exception))
+        self.assertIn("not armed the keyboard for wakeup", str(e.exception))
+        self.assertGreaterEqual(self.now, bench.WAKE_TIMEOUT)
+
+    def test_unanswered_wakeup_suspends_again(self):
+        # The controller resumes, the host does not, and the bus suspends again.
+        self.after_srp = ["configured", "suspended"]
+        with self.assertRaises(bench.BenchError):
+            self.wake()
+
+    def test_no_host(self):
+        for state in ("not attached", "powered", "default"):
+            self.set_state(state)
+            with self.assertRaises(bench.BenchError) as e:
+                self.wake()
+            self.assertIn("no USB host connected", str(e.exception))
+            self.assertEqual(self.srp(), "")
+
+    def test_gadget_not_bound(self):
+        with open(os.path.join(self.gadget, "UDC"), "w") as f:
+            f.write("\n")
+        with self.assertRaises(bench.BenchError) as e:
+            self.wake()
+        self.assertIn("gadget not bound", str(e.exception))
+        self.assertEqual(self.srp(), "")
+
 
 
 if __name__ == "__main__":

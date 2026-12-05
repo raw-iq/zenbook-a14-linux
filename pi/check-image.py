@@ -9,6 +9,7 @@ private key or user password. Needs root (loop mounts).
 """
 
 import glob
+import gzip
 import json
 import os
 import re
@@ -78,6 +79,20 @@ def read(path):
         return f.read()
 
 
+def kernel_release(path):
+    """The release in a kernel image's version string (gzip-compressed or
+    not), or None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    m = re.search(rb"Linux version (\S+)", data)
+    return m.group(1).decode() if m else None
+
+
 def check(c, img, mnt):
     print("== card layout")
     print(sh("sfdisk", "-d", img))
@@ -139,12 +154,28 @@ def check(c, img, mnt):
     c.expect(all(w in cmdline for w in want) and "rw" not in cmdline and any(a.startswith("panic=") for a in cmdline),
              "a/cmdline.txt: %s, panic=" % " ".join(want), "a/cmdline.txt lacks one of %s, panic= or has rw" % want)
     print("a/bench-version: " + read(os.path.join(slot, "bench-version")).strip())
+    release = kernel_release(os.path.join(slot, "kernel8.img"))
+    c.expect(release and release.endswith("-bench"), "a/kernel8.img: Linux %s" % release,
+             "a/kernel8.img is Linux %s, not a -bench kernel" % release)
 
     print("== settings partition")
     content = sorted(set(os.listdir(settings)) - {"lost+found"})
     c.expect(not content, "settings partition empty", "settings partition holds %s" % content)
 
     print("== root")
+    modules = sorted(os.listdir(os.path.join(root, "usr/lib/modules")))
+    c.expect(modules == [release], "/usr/lib/modules: %s" % release, "/usr/lib/modules holds %s, not only %s" % (modules, release))
+    status = {}
+    for stanza in read(os.path.join(root, "var/lib/dpkg/status")).split("\n\n"):
+        fields = dict(l.split(": ", 1) for l in stanza.splitlines() if ": " in l and not l.startswith(" "))
+        if "Package" in fields:
+            status[fields["Package"]] = fields.get("Status", "")
+    package = "linux-image-%s" % release
+    c.expect(status.get(package) == "hold ok installed", "%s installed and held" % package,
+             "%s: status %r" % (package, status.get(package)))
+    stock = sorted(p for p, st in status.items() if p.startswith(("linux-image-", "linux-base-")) and p.endswith("-rpi-v8")
+                   and "installed" in st.split()[-1:])
+    c.expect(not stock, "no stock kernel package", "stock kernel packages installed: %s" % stock)
     for f in PROGRAMS:
         c.expect(os.access(os.path.join(root, f), os.X_OK), "/" + f, "/%s missing or not executable" % f)
     for unit in ENABLED_UNITS:

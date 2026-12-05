@@ -1,4 +1,4 @@
-# Test 16 of specs/PI-BENCH.md: checks docs/pi-bench.md (sections, linked
+# Test 17 of specs/PI-BENCH.md: checks docs/pi-bench.md (sections, linked
 # images, SVGs) and that no photo under docs/ carries camera, GPS or date
 # metadata. Runs on its own so a change to a guide or an image builds no Pi
 # image.
@@ -29,5 +29,5 @@ jobs:
       - name: Check out this repository
         uses: actions/checkout@v4
 
-      - name: Test 16, the owner's guide
+      - name: Test 17, the owner's guide
         run: python3 pi/check-docs.py

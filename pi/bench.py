@@ -284,6 +284,41 @@ def need_host():
         raise BenchError("no USB host connected (UDC state: %s)" % state)
 
 
+WAKE_TIMEOUT = 10  # s for the host to resume the bus after a wakeup request
+WAKE_HOLD = 1  # s the state must stay configured: an unanswered wakeup suspends again
+
+
+def wake_host(clock=time.monotonic, sleep=time.sleep):
+    """Wakes a host that has suspended the bus with USB remote wakeup: writing
+    1 to the UDC's srp calls the controller's wakeup. Returns False when the
+    host is awake (nothing is sent), True once it has woken."""
+    state = udc_state()
+    if state == "configured":
+        return False
+    if state != "suspended":
+        raise BenchError("no USB host connected (UDC state: %s)" % state)
+    write("%s/%s/srp" % (UDC_CLASS, udc_name()), "1")
+    deadline = clock() + WAKE_TIMEOUT
+    since = None
+    while since is not None or clock() < deadline:
+        if udc_state() == "configured":
+            if since is None:
+                since = clock()
+            elif clock() - since >= WAKE_HOLD:
+                return True
+        else:
+            since = None
+        sleep(0.1)
+    raise BenchError("the host did not wake within %d s: it has not armed the keyboard for wakeup, "
+                     "or the controller cannot send it" % WAKE_TIMEOUT)
+
+
+def wake():
+    need_root()
+    need_gadget()
+    print("woke the host" if wake_host() else "the host is awake")
+
+
 def gadget_create():
     serial = pi_serial()
     os.mkdir(GADGET)
@@ -302,7 +337,9 @@ def gadget_create():
 
     os.makedirs(CONFIG + "/strings/0x409")
     write(CONFIG + "/strings/0x409/configuration", "keyboard, drive, network, serial")
-    write(CONFIG + "/bmAttributes", "0xc0")  # self-powered: the Pi has its own supply
+    # Self-powered (the Pi has its own supply) and remote wakeup, so the host
+    # can arm the keyboard to wake it (see wake_host).
+    write(CONFIG + "/bmAttributes", "0xe0")
     write(CONFIG + "/MaxPower", "2")
 
     hid = GADGET + "/functions/hid.usb0"
@@ -410,7 +447,7 @@ class Keyboard:
     def __init__(self):
         need_root()
         need_gadget()
-        need_host()
+        wake_host()
         try:
             self.fd = os.open(HIDG, os.O_WRONLY | os.O_NONBLOCK)
         except OSError as e:
@@ -1424,6 +1461,8 @@ def main(argv=None):
         k.add_argument("--gap", type=int, default=100, metavar="MS", help="wait between keys (default 100 ms)")
         k.add_argument("keys" if name == "key" else "text", nargs="+")
 
+    sub.add_parser("wake", help="wake a sleeping host by USB remote wakeup")
+
     d = sub.add_parser("drive", help="the drive's medium")
     dsub = d.add_subparsers(dest="action", metavar="action")
     dsub.required = True
@@ -1479,6 +1518,8 @@ def main(argv=None):
         key(args.keys, args.hold, args.gap)
     elif args.cmd == "type":
         type_text(" ".join(args.text), args.hold, args.gap)
+    elif args.cmd == "wake":
+        wake()
     elif args.cmd == "drive":
         if args.action == "load":
             drive_load(args.file)
