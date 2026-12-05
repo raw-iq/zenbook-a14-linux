@@ -234,5 +234,17 @@ test 5 on. On it test 2 passes again: CL4 and CL5 on every cluster, every lead p
   console, booting the test kernel without the parameter) and the drop-in removed. With the
   AOSS `pwr_state on` messages sent at each subsystem's start, the laptop does not stay up; no
   boot reached the point where the summary could count them.
+- **Test 7, lead 4** (`qcom_q6v5_pas.late_boot=cdsp`): the run started the cdsp at uptime 90 to
+  91 s on each of the six boots; two interconnect providers (`16e0000.interconnect`,
+  `interconnect-1`) never synced their state, so the 90 s limit decided every time. 3 of 3 runs
+  reset, 47, 356 and 1085 s into the bursts (uptime 168, 476 and 1206 s), PS_HOLD hard resets
+  with no PMIC fault. Entries per second in the bursts: CL4 0.6 to 4.4 per cluster, CL5 7.7 to
+  37, SS3 16 to 17, as in test 3. A cdsp started after boot still lets the resets happen.
 
-Next: test 7, lead 4 (`qcom_q6v5_pas.late_boot=cdsp`).
+No lead passes alone. Lead 1 is the only one that lowered the reset count (2 of 3), and lead 3
+does not boot. The combination to run is leads 1, 2 and 4 together (`cpuidle_psci_domain.veto=1
+qcom_q6v5_pas.keep_proxy=cdsp qcom_q6v5_pas.late_boot=cdsp`): slower cluster power-downs, the
+cdsp's votes held, and the cdsp started late. It runs test 7's `repeat`. If it resets too, every
+lead and named combination has failed, and lead 5 (Linux at EL2) is next.
+
+Next: the combination of leads 1, 2 and 4.
