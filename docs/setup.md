@@ -88,8 +88,9 @@ It prints one line per step:
    device tree, and as the highest kernel version it is the top "Ubuntu" entry, the default.
    The Concept kernel stays under "Advanced options for Ubuntu",
 4. **firmware:** `firmware/a14-firmware.py install` (see [firmware.md](firmware.md)),
-5. **sound:** the A14 topology built from audioreach-topology, and the A14 UCM files beside
-   alsa-ucm-conf's,
+5. **sound:** the A14 topology, built from `setup/topology/` (the upstream A14 file plus the
+   headphone and headset microphone graphs) with the audioreach-topology includes, and the A14
+   UCM files beside alsa-ucm-conf's,
 6. **Wi-Fi:** the Wi-Fi country,
 7. **initramfs and GRUB:** the new kernel's initramfs (checked to hold the DSP firmware) and
    `update-grub`, checked for the new entry and the Concept entry,
