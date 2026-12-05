@@ -246,5 +246,28 @@ does not boot. The combination to run is leads 1, 2 and 4 together (`cpuidle_psc
 qcom_q6v5_pas.keep_proxy=cdsp qcom_q6v5_pas.late_boot=cdsp`): slower cluster power-downs, the
 cdsp's votes held, and the cdsp started late. It runs test 7's `repeat`. If it resets too, every
 lead and named combination has failed, and lead 5 (Linux at EL2) is next.
+- **Test 7, leads 1, 2 and 4 combined** (all three parameters read back on every boot): 2 of 3
+  runs reset, 18 and 635 s into the bursts (uptime 140 and 757 s); run 3 ran 30 minutes
+  without one. Entry rates and vetoes match test 4 (CL5 3.0 to 7.8 a second per cluster, SS3
+  1.5 to 1.6). Before the run 2 reset, soccp and the cdsp reported a fatal error 5 ms apart.
+  The combination does no better than lead 1 alone.
 
-Next: the combination of leads 1, 2 and 4.
+Every lead and the named combination has failed, so lead 5 (Linux at EL2) is next. Checks on
+the laptop, all read-only, found three things lead 5 as written cannot get past:
+
+- The laptop's `tcblaunch.exe` is version 10.0.28000.3501. slbounce's author states that newer
+  `tcblaunch.exe` versions dropped the error handling slbounce relies on; the newest version
+  reported to work is 10.0.26100.1742. An older copy would have to come from somewhere other
+  than this laptop's Windows partition.
+- GRUB cannot load a UEFI driver, and slbounce's author does not support it; slbounce is loaded
+  by systemd-boot (from `/EFI/systemd/drivers/`) or by a UEFI shell script before the boot
+  loader. Either changes the boot chain beyond a GRUB entry, and systemd-boot as a boot option
+  writes a UEFI variable.
+- The A14 kernel config has no `CONFIG_EFI_ARMSTUB_DTB_LOADER`, so a kernel started from a UEFI
+  shell cannot take the EL2 device tree with `dtb=`.
+
+Secure Boot is off, as slbounce requires. No report of slbounce on a Snapdragon X2 Elite was
+found.
+
+Next: the owner decides how lead 5 gets an older `tcblaunch.exe` and which loader starts
+slbounce.
