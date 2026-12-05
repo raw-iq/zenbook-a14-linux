@@ -31,12 +31,14 @@ Commands:
   pmic                                             print the PMIC's power-on and reset record
 
 Every run also has the laptop's netconsole send each kernel message over UDP to the Pi
-(netconsole.log), and copies the devcoredump data to the run directory when a remoteproc crashes
-(dumps/; firmware memory, kept on the Pi).
+(netconsole.log), copies the devcoredump data to the run directory when a remoteproc crashes
+(dumps/; firmware memory, kept on the Pi), and reads TZ's diagnostic log at the start and after
+every reset (tzlog-<boot id>.bin; kept on the Pi).
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
 the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
-domain idle state reader, the CPU latency limit holder and the netconsole setup.
+domain idle state reader, the CPU latency limit holder, the netconsole setup and the TZ log
+reader.
 """
 
 import argparse
@@ -44,6 +46,7 @@ import collections
 import csv
 import datetime
 import json
+import mmap
 import os
 import signal
 import socket
@@ -94,6 +97,9 @@ DEVCD = Path("/sys/class/devcoredump")
 CRASH = "crash detected in "    # remoteproc_core.c: "crash detected in %s: type %s"
 DUMP_TRIES = 10     # devcoredump listings after a crash, DUMP_GAP seconds apart
 DUMP_GAP = 0.5
+REMOTEPROCS = ("soccp", "adsp", "cdsp")    # the remoteprocs the A14 device tree starts
+AVAILABLE = " is available"     # remoteproc_core.c: "%s is available"
+TZ_LINES = 20       # TZ log ring buffer lines shown under a reset
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -382,6 +388,46 @@ def laptop_pmic():
     return 0
 
 
+def read_phys(path, address, size):
+    """size bytes at physical address, from a read-only mapping of path (/dev/mem) read in
+    aligned 32-bit words: device memory takes no wider or unaligned loads. A read() of /dev/mem
+    cannot reach IMEM: arm64 refuses it outside the linear map (valid_phys_addr_range)."""
+    if address % 4 or size % 4:
+        raise ValueError(f"0x{address:x} + 0x{size:x} is not 32-bit aligned")
+    page = mmap.PAGESIZE
+    base = address - address % page
+    length = -(-(address + size - base) // page) * page
+    fd = os.open(path, os.O_RDONLY | os.O_SYNC)
+    try:
+        with mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ, offset=base) as mapped:
+            words = memoryview(mapped).cast("I")
+            try:
+                first = (address - base) // 4
+                values = [words[n] for n in range(first, first + size // 4)]
+            finally:
+                words.release()
+    finally:
+        os.close(fd)
+    return struct.pack(f"<{len(values)}I", *values)
+
+
+def laptop_tzlog():
+    """Print the TZ log pointer and then the area it names as JSON lines (root). The pointer
+    line comes first, so a read of the area that kills this process still leaves it."""
+    out = {"boot": read("/proc/sys/kernel/random/boot_id")}
+    where = TZ_LOG_POINTER
+    try:
+        out["pointer"] = struct.unpack("<I", read_phys(DEVMEM, where, 4))[0]
+        print(json.dumps(out), flush=True)
+        if out["pointer"]:
+            where = out["pointer"]
+            out["raw"] = read_phys(DEVMEM, where, TZ_LOG_SIZE).hex()
+    except (OSError, ValueError) as error:
+        out["error"] = f"0x{where:08x}: {error}"
+    print(json.dumps(out), flush=True)
+    return 0
+
+
 def read_regmap(path, bases, first, last):
     """{"0x<address>": "<hex bytes>"} of registers base + first to base + last for each base.
 
@@ -662,6 +708,196 @@ def pmic_reading(user):
         except (ValueError, AttributeError):
             continue
     raise Failure(f"PMIC reading on the laptop failed: {result.stdout.strip()}")
+
+
+# TZ's diagnostic log
+#
+# Qualcomm's downstream tz_log driver (securemsm-kernel tz_log/tz_log.c, GPL-2.0) reads it: an
+# IMEM word holds the 32-bit physical address of a diagnostic area that starts with struct
+# tzdbg_t. The downstream glymur.dtsi has tz-log@0x14680720, reg 0x14680720 0x4000: the word is
+# inside the upstream qcom,glymur-imem node at 0x14680000, and the driver maps 0x4000 bytes of
+# the area. The header is ten 32-bit words; every table is found through its offset. The driver
+# picks the boot table entry, the interrupt table entry and the ring position format from
+# version numbers it gets from TZ through SCM calls, which the laptop cannot make; the decoder
+# picks them from the offsets instead and names the layout it chose.
+
+DEVMEM = Path("/dev/mem")
+TZ_LOG_POINTER = 0x14680720
+TZ_LOG_SIZE = 0x4000
+TZ_HEADER = ("magic_num", "version", "cpu_count", "vmid_info_off", "boot_info_off",
+             "reset_info_off", "int_info_off", "ring_off", "ring_len", "wakeup_info_off")
+# struct tzdbg_boot_info64_t (TZ 3.x and later): six counters, warm_jmp_addr (64-bit, at 24)
+# and warm_jmp_instr (at 32), 40 bytes; struct tzdbg_boot_info_t: four counters,
+# warm_jmp_addr and spare, 24 bytes
+TZ_BOOT64 = ("wb_entry_cnt", "wb_exit_cnt", "pc_entry_cnt", "pc_exit_cnt", "psci_entry_cnt",
+             "psci_exit_cnt")
+TZ_BOOT32 = ("wb_entry_cnt", "wb_exit_cnt", "pc_entry_cnt", "pc_exit_cnt")
+TZ_INT_SLOTS = 32       # TZBSP_DIAG_INT_NUM: the interrupt table has this many entries
+TZ_TEXT = 0.9           # the share of printable bytes from which a ring buffer is text
+
+
+def tz_header(data):
+    """{field: value} of a tzdbg_t header, or None if its offsets do not fit the area."""
+    if len(data) < 4 * len(TZ_HEADER):
+        return None
+    head = dict(zip(TZ_HEADER, struct.unpack_from(f"<{len(TZ_HEADER)}I", data)))
+    cpus = head["cpu_count"]
+    if not (1 <= cpus <= 64 and 4 * len(TZ_HEADER) <= head["vmid_info_off"]
+            <= head["boot_info_off"] and head["boot_info_off"] + 24 * cpus
+            <= head["reset_info_off"] and head["reset_info_off"] + 8 * cpus + 4
+            <= head["int_info_off"] < head["ring_off"] < len(data)
+            and 8 <= head["ring_off"] and head["ring_len"] > 0):
+        return None
+    return head
+
+
+def tz_boot_table(data, head):
+    """(entry layout, [{counter: value}] per CPU) of the boot table."""
+    cpus, start = head["cpu_count"], head["boot_info_off"]
+    if head["reset_info_off"] - start >= 40 * cpus:
+        names, stride, layout = TZ_BOOT64, 40, "tzdbg_boot_info64_t"
+    else:
+        names, stride, layout = TZ_BOOT32, 24, "tzdbg_boot_info_t"
+    return layout, [dict(zip(names, struct.unpack_from(f"<{len(names)}I", data,
+                                                       start + n * stride)))
+                    for n in range(cpus)]
+
+
+def tz_interrupts(data, head):
+    """(entry layout, {"0x<int_num> <desc>": [count per CPU]}) of the interrupt table, or
+    (None, {}) if no entry size fits. An entry is int_info, avail, spare, int_num and a 16-byte
+    description (24 bytes), then one counter per CPU slot: 32-bit from TZ 4.x, 64-bit before."""
+    start, cpus = head["int_info_off"], head["cpu_count"]
+    used = struct.unpack_from("<I", data, start - 4)[0]
+    bound = min(o for o in (head["wakeup_info_off"], head["ring_off"]) if o > start)
+    if not 0 < used <= TZ_INT_SLOTS:
+        return None, {}
+    for slots in (TZ_INT_SLOTS, used):
+        stride = (bound - start) // slots
+        for width, code in ((4, "I"), (8, "Q")):
+            if stride > 24 and (stride - 24) % width == 0 and (stride - 24) // width >= cpus:
+                table = {}
+                for n in range(used):
+                    at = start + n * stride
+                    number = struct.unpack_from("<I", data, at + 4)[0]
+                    desc = data[at + 8:at + 24].split(b"\0", 1)[0].decode("ascii", "replace")
+                    table[f"0x{number:x} {desc}".strip()] = list(
+                        struct.unpack_from(f"<{cpus}{code}", data, at + 24))
+                return f"{stride} bytes, {width * 8}-bit counts", table
+    return None, {}
+
+
+def tz_ring(data, head):
+    """({"format", "wrap", "offset", "length", "text"}, [lines oldest first]) of the ring
+    buffer. Its position (wrap count and write offset) is just before it: two 32-bit words
+    (tzdbg_log_pos_v2_t, enlarged buffers) or two 16-bit ones (tzdbg_log_pos_t)."""
+    start = head["ring_off"]
+    buf = data[start:start + head["ring_len"]]
+    wrap, offset = struct.unpack_from("<2I", data, start - 8)
+    position = "32-bit"
+    if offset >= head["ring_len"]:
+        wrap, offset = struct.unpack_from("<2H", data, start - 4)
+        position = "16-bit"
+    ring = {"format": position, "wrap": wrap, "offset": offset, "length": head["ring_len"],
+            "truncated": len(buf) < head["ring_len"]}
+    used = [b for b in buf if b]
+    printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in used)
+    ring["text"] = bool(used) and printable >= TZ_TEXT * len(used)
+    if offset < len(buf):
+        buf = buf[offset:] + buf[:offset] if wrap else buf[:offset]
+    lines = [line.strip() for line in buf.replace(b"\0", b"").decode("utf-8", "replace")
+             .splitlines()]
+    if wrap and lines:
+        lines = lines[1:]       # the oldest line lost its start to the newer ones
+    return ring, [line for line in lines if line]
+
+
+def decode_tzlog(data):
+    """A TZ log area as {"state", ...}: state is zeros, unreadable (no tzdbg_t header fits:
+    encrypted or another layout), encrypted (the header counters read, the ring buffer is not
+    text), empty (no ring buffer bytes) or plain."""
+    if not any(data):
+        return {"state": "zeros"}
+    head = tz_header(data)
+    if head is None:
+        return {"state": "unreadable",
+                "first_words": [f"0x{w:08x}" for w in struct.unpack_from("<8I", data)]}
+    boot_layout, boot = tz_boot_table(data, head)
+    resets = [struct.unpack_from("<2I", data, head["reset_info_off"] + 8 * n)
+              for n in range(head["cpu_count"])]
+    int_layout, interrupts = tz_interrupts(data, head)
+    ring, lines = tz_ring(data, head)
+    state = "plain" if ring["text"] else "encrypted" if any(
+        data[head["ring_off"]:head["ring_off"] + head["ring_len"]]) else "empty"
+    return {"state": state, "header": head, "boot_layout": boot_layout, "boot": boot,
+            "resets": [list(r) for r in resets], "int_layout": int_layout,
+            "interrupts": interrupts, "ring": ring, "lines": lines if ring["text"] else []}
+
+
+def tz_state_text(decoded):
+    """A TZ log area's state and layout in words."""
+    state = decoded["state"]
+    if state == "zeros":
+        return "all zeros"
+    if state == "unreadable":
+        return ("unreadable: no tzdbg_t header fits (encrypted or another layout), first words "
+                + " ".join(decoded["first_words"]))
+    head, ring = decoded["header"], decoded["ring"]
+    text = (f"tzdbg_t magic 0x{head['magic_num']:08x}, version 0x{head['version']:08x}, "
+            f"{head['cpu_count']} CPUs, boot table {decoded['boot_layout']}, interrupt table "
+            f"{decoded['int_layout'] or 'not recognised'}, ring buffer {ring['length']} bytes "
+            f"at 0x{head['ring_off']:x} ({ring['format']} position, wrap {ring['wrap']}, "
+            f"offset {ring['offset']}"
+            + (", longer than the area read" if ring["truncated"] else "") + ")")
+    if state == "plain":
+        return f"plain: {text}, {len(decoded['lines'])} lines"
+    if state == "encrypted":
+        return f"ring buffer encrypted (not text), header counters readable: {text}"
+    return f"ring buffer empty: {text}"
+
+
+def tz_reset_text(decoded):
+    """Reset type and count per CPU."""
+    return ", ".join(f"cpu{n} 0x{kind:x}/{count}" for n, (kind, count)
+                     in enumerate(decoded["resets"]))
+
+
+def tz_counters(decoded):
+    """{counter name: [value per CPU]} of the boot table, reset counts and interrupts."""
+    out = {name: [cpu[name] for cpu in decoded["boot"]] for name in decoded["boot"][0]}
+    out["reset_type"] = [kind for kind, _ in decoded["resets"]]
+    out["reset_cnt"] = [count for _, count in decoded["resets"]]
+    out.update({f"interrupt {name}": counts for name, counts in decoded["interrupts"].items()})
+    return out
+
+
+def tz_changes(start, now):
+    """Lines of the counters that changed from the start reading to now, per CPU."""
+    before, after = tz_counters(start), tz_counters(now)
+    lines = []
+    for name, values in after.items():
+        old = before.get(name, [])
+        changed = [f"cpu{n} {old[n] if n < len(old) else '?'} -> {value}"
+                   for n, value in enumerate(values) if n >= len(old) or old[n] != value]
+        if changed:
+            lines.append(f"{name}: " + ", ".join(changed))
+    return lines
+
+
+def tz_progress(decoded):
+    """(the boot table counters summed, the ring buffer's bytes written), which only grow
+    while the area is kept."""
+    ring = decoded["ring"]
+    return (sum(sum(cpu.values()) for cpu in decoded["boot"]),
+            ring["wrap"] * ring["length"] + ring["offset"])
+
+
+def tz_survived(before, now):
+    """Whether the area kept the reading before a reset, from its counters and ring position."""
+    (counters, written), (counters2, written2) = tz_progress(before), tz_progress(now)
+    kept = counters2 >= counters and written2 >= written
+    return (("yes" if kept else "no") + f": boot table counters {counters} -> {counters2}, "
+            f"ring buffer bytes written {written} -> {written2}")
 
 
 # Floor and cap
@@ -963,6 +1199,7 @@ class Run:
         self.crashes = set()        # (boot, kernel log line) of the crashes handled
         self.copied = set()         # (boot, devcdN) copied
         self.dump_lock = threading.Lock()
+        self.tz_on = False          # the TZ log reads work: read again after each reset
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
         self.netlog = NetconsoleLog(open(self.dir / "netconsole.log", "a", errors="replace"))
@@ -1399,6 +1636,80 @@ class Run:
             reading = {"error": str(error)}
         self.event("pmic", phase=self.phase, **reading)
 
+    def tzlog_script(self):
+        """(exit status or None, the JSON readings, the other output) of the TZ log reader on
+        the laptop."""
+        with open(__file__, "rb") as script:
+            try:
+                result = subprocess.run(ssh_argv(self.user, "sudo python3 -I - _tzlog"),
+                                        stdin=script, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return None, [], "no answer in 60 s"
+        readings, other = [], []
+        for line in result.stdout.splitlines():
+            try:
+                reading = json.loads(line)
+            except ValueError:
+                reading = None
+            if isinstance(reading, dict):
+                readings.append(reading)
+            elif line.strip():
+                other.append(line.strip())
+        return result.returncode, readings, "\n".join(other)
+
+    def wait_answer(self):
+        """(the boot ID once the laptop answers SSH, seconds waited), or (None, WAIT_SSH)."""
+        started = time.monotonic()
+        while (boot := self.boot_id()) is None:
+            if time.monotonic() - started > WAIT_SSH:
+                return None, WAIT_SSH
+            time.sleep(5)
+        return boot, round(time.monotonic() - started)
+
+    def tz_file(self, boot):
+        name = f"tzlog-{boot}.bin"
+        n = 1
+        while (self.dir / name).exists():
+            n += 1
+            name = f"tzlog-{boot}-{n}.bin"
+        return name
+
+    def read_tzlog(self, why, boot):
+        """Read the TZ log into tzlog-<boot>.bin: at the start, and after a reset while the
+        reads work. A read that is refused, faults or resets the laptop stops the reads for
+        the run. Returns the boot ID after the read, or None if the laptop does not answer."""
+        if why != "start" and not self.tz_on:
+            return boot
+        status, readings, other = self.tzlog_script()
+        last = readings[-1] if readings else {}
+        data = {"phase": self.phase, "why": why, "boot": boot}
+        if "pointer" in last:
+            data["pointer"] = f"0x{last['pointer']:08x}"
+        if "raw" in last:
+            name = self.tz_file(boot)
+            (self.dir / name).write_bytes(bytes.fromhex(last["raw"]))
+            data.update(result="read", file=name)
+        elif "error" in last:
+            data.update(result="refused", error=last["error"])
+        elif last.get("pointer") == 0 and status == 0:
+            data["result"] = "pointer 0"
+        else:
+            data.update(result="faulted", status=status,
+                        error=(other or "no output")[-500:])
+        now, waited = self.wait_answer()
+        if now is None:
+            data.update(result="no answer", waited_s=waited)
+        elif now != boot:
+            data.update(result="reset", boot_after=now, ssh_back_after_s=waited)
+        self.tz_on = data["result"] in ("read", "pointer 0")
+        self.event("tzlog", **data)
+        if data["result"] == "reset":
+            self.event("kernel", phase=self.phase, release=self.kernel_release(), boot_id=now)
+            self.read_pmic()
+            self.read_bootstatus()
+        return now
+
     def remote(self, command):
         """Popen of this file run on the laptop with command's arguments."""
         with open(__file__, "rb") as script:
@@ -1560,6 +1871,10 @@ class Run:
             self.event("kernel", phase=phase, release=self.kernel_release(), boot_id=boot)
             self.read_pmic()
             self.read_bootstatus()
+            boot = self.read_tzlog(name, boot)
+            if boot is None:
+                self.event("no-answer", phase=phase, waited_s=WAIT_SSH)
+                return "lost"
             self.fix_freq(name)
             self.fix_idle(name)
             self.hold_latency(name)
@@ -1689,6 +2004,9 @@ def load_run(args, steps, cap, extra):
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
     run.read_pmic()
+    boot = run.read_tzlog("start", boot)
+    if boot is None:
+        raise Failure("the laptop did not answer SSH again after the TZ log read")
     install_packages(run)
     try:
         run.start_receiver()
@@ -1768,6 +2086,8 @@ def summary(folder):
     lines += latency_lines(events, start)
     lines += domain_names_lines(events)
     lines += netconsole_lines(events)
+    lines += remoteproc_lines(kernel)
+    lines += tz_first_lines(folder, events)
     netconsole = read_netconsole(folder)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
@@ -1829,6 +2149,7 @@ def summary(folder):
                                      after(events, event, "watchdog"),
                                      netconsole if netconsole_lines(events) else None,
                                      after(events, event, "netconsole-set"))
+                lines += tz_reset_lines(folder, events, event)
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -2023,6 +2344,122 @@ def crash_lines(events, parts):
                                       else "")
         out.append(f"  crash detected in {crash['remoteproc']} at {crash['time']}: {what}")
     return out
+
+
+def remoteprocs(lines):
+    """The remoteprocs a boot's kernel log reports available, in order."""
+    found = []
+    for line in lines:
+        if AVAILABLE in line and "remoteproc" in line:
+            name = line.split(AVAILABLE, 1)[0].rsplit(" ", 1)[-1]
+            if name not in found:
+                found.append(name)
+    return found
+
+
+def remoteproc_text(found):
+    missing = [name for name in REMOTEPROCS if name not in found]
+    return (", ".join(found) or "none") + (
+        f"; {', '.join(missing)} not started" if missing else "")
+
+
+def remoteproc_lines(kernel):
+    """The remoteprocs of the first boot in the kernel log, and each later boot whose differ,
+    so a run shows a device tree with a remoteproc disabled."""
+    boots = [(boot, remoteprocs(lines)) for boot, lines in kernel.items() if boot]
+    if not boots:
+        return []
+    first = boots[0][1]
+    out = [f"remoteprocs in the kernel log: {remoteproc_text(first)}"]
+    out += [f"  DIFFERENT on boot {boot}: {remoteproc_text(found)}" for boot, found in boots[1:]
+            if found != first]
+    return out
+
+
+def tz_decoded(folder, event):
+    """The decoded TZ log area of a tzlog event, or None if it read none."""
+    path = Path(folder) / event.get("file", "")
+    if "file" not in event or not path.is_file():
+        return None
+    return decode_tzlog(path.read_bytes())
+
+
+def tz_result_text(folder, event):
+    """What a TZ log read did, in words."""
+    result, pointer = event["result"], event.get("pointer")
+    at = f"pointer 0x{TZ_LOG_POINTER:08x} reads {pointer}" if pointer else "pointer not read"
+    if result == "read":
+        decoded = tz_decoded(folder, event)
+        return (f"read 0x{TZ_LOG_SIZE:x} bytes, {at}, {event['file']}: "
+                + (tz_state_text(decoded) if decoded else "file missing"))
+    if result == "pointer 0":
+        return f"{at}: no TZ log area"
+    if result == "refused":
+        return f"refused ({at}): {event['error']}"
+    if result == "faulted":
+        return f"faulted ({at}), exit status {event.get('status')}: {event['error']}"
+    if result == "reset":
+        return (f"the laptop reset during the read ({at}), boot ID {event['boot']} -> "
+                f"{event['boot_after']}, SSH back after {event['ssh_back_after_s']} s")
+    return f"no SSH answer within {event.get('waited_s')} s after the read ({at})"
+
+
+def tz_stop_lines(events, tz, indent):
+    if tz["result"] in ("read", "pointer 0"):
+        return []
+    out = [f"{indent}TZ log reads stopped for the rest of the run"]
+    if tz["result"] == "reset":
+        pmic = after(events, tz, "pmic")
+        if pmic and "last" in pmic:
+            out.append(f"{indent}PMIC after it: " + "; ".join(
+                f"{key} {value}" for key, value in pmic["last"].items()))
+    return out
+
+
+def tz_first_lines(folder, events):
+    """The TZ log's first read in the run (at the start)."""
+    first = next((e for e in events if e["kind"] == "tzlog"), None)
+    if first is None:
+        return []
+    out = [f"TZ log, first read ({first['why']}): {tz_result_text(folder, first)}"]
+    decoded = tz_decoded(folder, first)
+    if decoded and "resets" in decoded:
+        out.append(f"  reset type/count per CPU: {tz_reset_text(decoded)}")
+        if decoded["lines"]:
+            out.append(f"  last ring buffer line: {decoded['lines'][-1]}")
+    return out + tz_stop_lines(events, first, "  ")
+
+
+def tz_reset_lines(folder, events, reset):
+    """The TZ log read after a reset: what the read did, the reset type and count per CPU,
+    whether the area kept the reading before the reset, the counters changed against the
+    start reading and the last ring buffer lines not in the start reading."""
+    reads = [e for e in events if e["kind"] == "tzlog"]
+    if not reads:
+        return []
+    tz = after(events, reset, "tzlog")
+    if tz is None:
+        return ["  TZ log: not read after this reset"]
+    out = [f"  TZ log after the reset: {tz_result_text(folder, tz)}"]
+    now = tz_decoded(folder, tz)
+    if now and "resets" in now:
+        out.append(f"    reset type/count per CPU: {tz_reset_text(now)}")
+        earlier = [d for d in (tz_decoded(folder, e) for e in reads[:reads.index(tz)])
+                   if d and "resets" in d]
+        if earlier:
+            out.append(f"    kept the reading before the reset: {tz_survived(earlier[-1], now)}")
+        start = tz_decoded(folder, reads[0])
+        if start and "resets" in start and reads[0] is not tz:
+            changes = tz_changes(start, now)
+            out.append("    counters changed against the start reading:"
+                       + ("" if changes else " none"))
+            out += [f"      {line}" for line in changes]
+            seen = set(start["lines"])
+            new = [line for line in now["lines"] if line not in seen]
+            out.append(f"    last {TZ_LINES} ring buffer lines not in the start reading:"
+                       + ("" if new else " none"))
+            out += [f"      {line}" for line in new[-TZ_LINES:]]
+    return out + tz_stop_lines(events, tz, "    ")
 
 
 def domain_names_lines(events):
@@ -2326,6 +2763,8 @@ def main(argv=None):
         return laptop_genpd(argv[1:])
     if argv[:1] == ["_netconsole"]:
         return laptop_netconsole(argv[1:])
+    if argv[:1] == ["_tzlog"]:
+        return laptop_tzlog()
     if argv[:1] == ["_latency"]:
         return laptop_latency(int(argv[1]))
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "

@@ -5,6 +5,7 @@ import csv
 import importlib.util
 import json
 import shutil
+import struct
 import sys
 import time
 import unittest
@@ -463,6 +464,12 @@ class FakeRun(lt.Run):
         self.genpd, self.watchdog, self.holders = genpd(), "0", []
         self.latency_now = None         # what the laptop reads back; None: as asked
         self.netconsole_calls, self.printk = [], 4
+        self.tz = []        # (status, readings, other output) answered in turn; then pointer 0
+
+    def tzlog_script(self):
+        if self.tz:
+            return self.tz.pop(0)
+        return 0, [{"boot": self.idle_boot, "pointer": 0}], ""
 
     def start_receiver(self):
         self.receiver, self.pi_ip = "listening", "10.42.0.1"
@@ -964,6 +971,12 @@ class Commands(Folder):
         self.assertEqual(lt.main(["run", "--phase", "bursts", "--cap", "2200000"]), 0)
         self.assertEqual(self.phases[1][3:5], (None, 2200000))
         self.assertEqual(self.phases[1][6]["policy0"], 1056000)
+
+    def test_run_reads_the_tz_log_first(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
+        kinds = [e["kind"] for e in lt.read_events(self.run.dir)]
+        self.assertEqual(kinds[:4], ["start", "pmic", "tzlog", "netconsole-set"])
+        self.assertEqual(lt.read_events(self.run.dir)[2]["why"], "start")
 
     def test_sweep_stops_at_a_floor_above_the_cap(self):
         self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1", "--floor",
@@ -1915,6 +1928,266 @@ class Dumps(Folder):
         while not started and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(started, [("adsp", line, BOOT_A, "bursts")])
+
+
+def tz_area(cpus=4, counter=100, resets=1, text="", position=32, ring_len=512, irq=7,
+            ring=None):
+    """A made-up TZ log area: a tzdbg_t header, a 64-bit boot table, the reset table, an
+    interrupt table of 32 slots with 32-bit counts for 8 CPUs, and a ring buffer that text
+    was written into as TZ writes it (wrapping at ring_len), or the bytes ring."""
+    data = bytearray(lt.TZ_LOG_SIZE)
+    vmid = 44
+    boot = vmid + 16 * 8
+    reset = boot + 40 * cpus
+    intr = reset + 8 * cpus + 4
+    stride = 24 + 4 * 8
+    wake = intr + 32 * stride
+    start = wake + 8 * 8 + 8
+    struct.pack_into("<10I", data, 0, 0x4C474244, 0x00090003, cpus, vmid, boot, reset, intr,
+                     start, ring_len, wake)
+    for n in range(cpus):
+        struct.pack_into("<6IQI", data, boot + 40 * n, *([counter + n] * 6), 0x80000000, 0)
+        struct.pack_into("<2I", data, reset + 8 * n, 1, resets)
+    struct.pack_into("<I", data, intr - 4, 2)
+    for n, (number, desc) in enumerate(((0x20, b"Secure Timer"), (0x5, b"XPU"))):
+        struct.pack_into("<HBBI16s8I", data, intr + n * stride, 1, 1, 0, number, desc,
+                         *([irq + n] * 8))
+    wraps = offset = 0
+    if ring is not None:
+        data[start:start + len(ring)] = ring
+        offset = len(ring) % ring_len
+    for byte in text.encode():
+        data[start + offset] = byte
+        offset += 1
+        if offset == ring_len:
+            offset, wraps = 0, wraps + 1
+    if position == 32:
+        struct.pack_into("<2I", data, start - 8, wraps, offset)
+    else:
+        struct.pack_into("<2H", data, start - 4, wraps, offset)
+    return bytes(data)
+
+
+TZ_BOOT = "".join(f"TZ boot line {n}\n" for n in range(5))
+
+
+class TzLog(Folder):
+    def test_read_phys_reads_aligned_words_across_pages(self):
+        path = self.dir / "mem"
+        data = bytes(range(256)) * 64
+        path.write_bytes(data)
+        self.assertEqual(lt.read_phys(path, 0x1720, 4), data[0x1720:0x1724])
+        self.assertEqual(lt.read_phys(path, 0xff8, 0x1010), data[0xff8:0x2008])
+        with self.assertRaises(ValueError):
+            lt.read_phys(path, 0x1722, 4)
+
+    def laptop(self):
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            self.assertEqual(lt.laptop_tzlog(), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+        return [json.loads(line) for line in (self.dir / "out").read_text().splitlines()]
+
+    def test_laptop_reads_the_pointer_then_the_area(self):
+        mem = self.dir / "mem"          # sparse: the pointer word and the area it names
+        self.addCleanup(setattr, lt, "DEVMEM", lt.DEVMEM)
+        lt.DEVMEM = mem
+        area = tz_area(text=TZ_BOOT)
+        with open(mem, "wb") as file:
+            file.seek(lt.TZ_LOG_POINTER)
+            file.write(struct.pack("<I", 0x14690000))
+            file.seek(0x14690000)
+            file.write(area)
+        first, last = self.laptop()
+        self.assertEqual(first["pointer"], 0x14690000)
+        self.assertNotIn("raw", first)
+        self.assertEqual(bytes.fromhex(last["raw"]), area)
+        with open(mem, "r+b") as file:
+            file.seek(lt.TZ_LOG_POINTER)
+            file.write(bytes(4))
+        self.assertEqual(self.laptop()[-1], {"boot": self.laptop()[-1]["boot"], "pointer": 0})
+        lt.DEVMEM = self.dir / "missing"
+        reading = self.laptop()
+        self.assertEqual(len(reading), 1)
+        self.assertTrue(reading[0]["error"].startswith("0x14680720: [Errno 2]"))
+
+    def test_decode_plain_log(self):
+        decoded = lt.decode_tzlog(tz_area(text=TZ_BOOT))
+        self.assertEqual(decoded["state"], "plain")
+        self.assertEqual(decoded["boot_layout"], "tzdbg_boot_info64_t")
+        self.assertEqual(decoded["boot"][1]["pc_entry_cnt"], 101)
+        self.assertEqual(decoded["resets"], [[1, 1]] * 4)
+        self.assertEqual(decoded["int_layout"], "56 bytes, 32-bit counts")
+        self.assertEqual(decoded["interrupts"], {"0x20 Secure Timer": [7] * 4, "0x5 XPU": [8] * 4})
+        self.assertEqual(decoded["lines"], [f"TZ boot line {n}" for n in range(5)])
+        self.assertEqual((decoded["ring"]["wrap"], decoded["ring"]["offset"]), (0, 75))
+        text = lt.tz_state_text(decoded)
+        self.assertTrue(text.startswith("plain: tzdbg_t magic 0x4c474244, version 0x00090003, "
+                                        "4 CPUs, boot table tzdbg_boot_info64_t"))
+        self.assertTrue(text.endswith("(32-bit position, wrap 0, offset 75), 5 lines"))
+        self.assertEqual(lt.tz_reset_text(decoded), "cpu0 0x1/1, cpu1 0x1/1, cpu2 0x1/1, "
+                                                    "cpu3 0x1/1")
+
+    def test_decode_wrapped_ring_with_16_bit_position(self):
+        text = "".join(f"line {n:03d} of a long log\n" for n in range(60))
+        decoded = lt.decode_tzlog(tz_area(text=text, position=16))
+        self.assertEqual(decoded["ring"]["format"], "16-bit")
+        self.assertEqual(decoded["ring"]["wrap"], 2)
+        self.assertEqual(decoded["lines"][-1], "line 059 of a long log")
+        self.assertTrue(len(decoded["lines"]) < 60)
+        self.assertTrue(all(line.startswith("line ") for line in decoded["lines"]))
+
+    def test_decode_encrypted_zero_and_unreadable(self):
+        encrypted = lt.decode_tzlog(tz_area(ring=bytes(range(128, 256)) * 4))
+        self.assertEqual(encrypted["state"], "encrypted")
+        self.assertEqual(encrypted["lines"], [])
+        self.assertEqual(encrypted["boot"][0]["wb_entry_cnt"], 100)
+        self.assertTrue(lt.tz_state_text(encrypted).startswith(
+            "ring buffer encrypted (not text), header counters readable: tzdbg_t"))
+        self.assertEqual(lt.decode_tzlog(bytes(lt.TZ_LOG_SIZE)), {"state": "zeros"})
+        self.assertEqual(lt.tz_state_text({"state": "zeros"}), "all zeros")
+        noise = bytes((n * 97 + 13) % 256 for n in range(lt.TZ_LOG_SIZE))
+        unreadable = lt.decode_tzlog(noise)
+        self.assertEqual(unreadable["state"], "unreadable")
+        self.assertTrue(lt.tz_state_text(unreadable).startswith(
+            "unreadable: no tzdbg_t header fits (encrypted or another layout), first words 0x"))
+        self.assertEqual(lt.decode_tzlog(tz_area())["state"], "empty")
+
+    def test_changes_and_survival(self):
+        start = lt.decode_tzlog(tz_area(text=TZ_BOOT))
+        kept = lt.decode_tzlog(tz_area(counter=500, resets=2, irq=9,
+                                       text=TZ_BOOT + "TZ force stop soccp\n"))
+        self.assertEqual(lt.tz_changes(start, kept)[0], "wb_entry_cnt: cpu0 100 -> 500, "
+                         "cpu1 101 -> 501, cpu2 102 -> 502, cpu3 103 -> 503")
+        self.assertIn("reset_cnt: cpu0 1 -> 2, cpu1 1 -> 2, cpu2 1 -> 2, cpu3 1 -> 2",
+                      lt.tz_changes(start, kept))
+        self.assertIn("interrupt 0x20 Secure Timer: cpu0 7 -> 9, cpu1 7 -> 9, cpu2 7 -> 9, "
+                      "cpu3 7 -> 9", lt.tz_changes(start, kept))
+        self.assertEqual(lt.tz_changes(start, start), [])
+        self.assertTrue(lt.tz_survived(start, kept).startswith("yes: boot table counters"))
+        fresh = lt.decode_tzlog(tz_area(counter=3, text="TZ boot line 0\n"))
+        self.assertEqual(lt.tz_survived(kept, fresh),
+                         "no: boot table counters 12036 -> 108, ring buffer bytes written 95 -> 15")
+
+    def test_start_read_saves_the_area(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        area = tz_area(text=TZ_BOOT)
+        run.tz = [(0, [{"boot": BOOT_A, "pointer": 0x14690000},
+                       {"boot": BOOT_A, "pointer": 0x14690000, "raw": area.hex()}], "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        self.assertTrue(run.tz_on)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["kind"], event["result"], event["pointer"], event["file"]),
+                         ("tzlog", "read", "0x14690000", f"tzlog-{BOOT_A}.bin"))
+        self.assertEqual((self.dir / f"tzlog-{BOOT_A}.bin").read_bytes(), area)
+        self.assertEqual(run.tz_file(BOOT_A), f"tzlog-{BOOT_A}-2.bin")
+
+    def test_refused_and_pointer_0(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        self.assertTrue(run.tz_on)
+        self.assertEqual(lt.read_events(self.dir)[-1]["result"], "pointer 0")
+        run.tz = [(0, [{"boot": BOOT_A, "error": "0x14680720: [Errno 1] Operation not "
+                        "permitted"}], "")]
+        run.read_tzlog("reset", BOOT_A)
+        self.assertFalse(run.tz_on)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual(event["result"], "refused")
+        self.assertEqual(lt.tz_result_text(self.dir, event),
+                         "refused (pointer not read): 0x14680720: [Errno 1] Operation not "
+                         "permitted")
+        run.read_tzlog("reset", BOOT_A)         # reads stopped: no new event
+        self.assertEqual(len(lt.read_events(self.dir)), 2)
+
+    def test_read_that_resets_the_laptop(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.tz = [(255, [{"boot": BOOT_A, "pointer": 0x14690000}], "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_B)
+        self.assertFalse(run.tz_on)
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], ["tzlog", "kernel", "pmic", "watchdog"])
+        self.assertEqual((events[0]["result"], events[0]["boot_after"]), ("reset", BOOT_B))
+        self.assertTrue(lt.tz_result_text(self.dir, events[0]).startswith(
+            "the laptop reset during the read (pointer 0x14680720 reads 0x14690000), boot ID "
+            f"{BOOT_A} -> {BOOT_B}, SSH back after "))
+
+    def test_read_that_faults(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.tz = [(135, [{"boot": BOOT_A, "pointer": 0x14690000}], "Bus error")]
+        run.read_tzlog("start", BOOT_A)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["result"], event["status"], event["error"]),
+                         ("faulted", 135, "Bus error"))
+        self.assertFalse(run.tz_on)
+
+    def test_reset_reads_again_and_the_summary_shows_it(self):
+        quick_watch(self)
+        run = self.run_of(FakeRun(self.dir, [BOOT_A, None, BOOT_B]))
+        run.event("start", phases=["bursts"], minutes=1, kernel="k", boot_id=BOOT_A)
+        start = tz_area(text=TZ_BOOT)
+        after = tz_area(counter=500, resets=2, text=TZ_BOOT + "TZ force stop soccp\n")
+        run.tz = [(0, [{"boot": BOOT_A, "pointer": 1, "raw": start.hex()}], ""),
+                  (0, [{"boot": BOOT_B, "pointer": 1, "raw": after.hex()}], "")]
+        run.read_tzlog("start", BOOT_A)
+        run.phase = "bursts"
+        run.take_sample(sample())
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        run.close()
+        kinds = [e["kind"] for e in lt.read_events(self.dir)]
+        self.assertEqual(kinds[kinds.index("reset"):], ["reset", "kernel", "pmic", "watchdog",
+                                                        "tzlog", "domain-usage"])
+        text = lt.summary(self.dir)
+        self.assertIn("TZ log, first read (start): read 0x4000 bytes, pointer 0x14680720 "
+                      f"reads 0x00000001, tzlog-{BOOT_A}.bin: plain: tzdbg_t", text)
+        self.assertIn("  last ring buffer line: TZ boot line 4\n", text)
+        reset = text.split("RESET in bursts")[1]
+        self.assertIn(f"  TZ log after the reset: read 0x4000 bytes, pointer 0x14680720 reads "
+                      f"0x00000001, tzlog-{BOOT_B}.bin: plain", reset)
+        self.assertIn("    reset type/count per CPU: cpu0 0x1/2, cpu1 0x1/2", reset)
+        self.assertIn("    kept the reading before the reset: yes: boot table counters 2436 -> "
+                      "12036", reset)
+        self.assertIn("      reset_cnt: cpu0 1 -> 2", reset)
+        self.assertIn("    last 20 ring buffer lines not in the start reading:\n"
+                      "      TZ force stop soccp\n", reset)
+
+    def test_no_tz_reads_no_lines(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.close()
+        self.assertNotIn("TZ log", lt.summary(self.dir))
+
+    def test_start_read_that_resets_moves_the_run_to_the_new_boot(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_B]))
+        run.tz = [(255, [], "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_B)
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("TZ log, first read (start): the laptop reset during the read (pointer "
+                      f"not read), boot ID {BOOT_A} -> {BOOT_B}", text)
+        self.assertIn("  TZ log reads stopped for the rest of the run\n", text)
+        self.assertIn("  PMIC after it: reset trigger PS_HOLD", text)
+
+
+class Remoteprocs(Folder):
+    def test_remoteprocs_started_per_boot(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        for boot, names in ((BOOT_A, ("soccp", "adsp")), (BOOT_B, ("soccp", "adsp")),
+                            (BOOT_C, ("soccp", "adsp", "cdsp"))):
+            run.kernel.write(f"T === dmesg boot_id={boot}\n")
+            for n, name in enumerate(names):
+                run.kernel.write(f"T [    1.25] remoteproc remoteproc{n}: {name} is available\n")
+                run.kernel.write(f"T [    1.26] remoteproc remoteproc{n}: powering up {name}\n")
+        run.close()
+        lines = lt.remoteproc_lines(lt.read_kernel(self.dir))
+        self.assertEqual(lines, ["remoteprocs in the kernel log: soccp, adsp; cdsp not started",
+                                 f"  DIFFERENT on boot {BOOT_C}: soccp, adsp, cdsp"])
+        self.assertIn(lines[0], lt.summary(self.dir))
+        self.assertEqual(lt.remoteproc_lines({}), [])
 
 
 def tearDownModule():
