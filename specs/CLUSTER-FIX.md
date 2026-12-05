@@ -170,5 +170,14 @@ PHY and the RTC offset); the rebased branch numbers them 0018 to 0022.
   CL4 12 to 31, CL5 38 to 76, SS3 79 to 80. With CL4 below CL5 the clusters enter cluster
   states at about 10 to 37 times a second under load, far below LOAD test 10's 6,000 to 20,000
   with CL4 alone, and the resets remain.
+- **Test 4, lead 1** (`cpuidle_psci_domain.veto=1`, read back as Y on every boot): 2 of 3 runs
+  reset, 1075 and 16 s into the bursts (uptime 1196 and 137 s); run 2 ran 30 minutes without
+  one. Every reset is a PS_HOLD hard reset with no PMIC fault. Entries per second in the bursts,
+  per cluster: CL4 0.4 to 1.2, CL5 2.7 to 7.5, a quarter to a third of test 3's; SS3 1.4 to 1.6,
+  of which 0 to 9 % are rejected (test 3: 16 a second, 89 to 97 % rejected). In the idle after
+  the bursts: CL4 0.7 to 3.8, CL5 5.2 to 16, SS3 2.6 to 2.9, below Windows' 100 to 230 cluster
+  entries a second. Vetoes in 30 minutes of bursts (run 2), per cluster: bias 7,212 to 32,420,
+  history 358 to 11,731, ipi 9 to 63; the system domain only 4 (ipi). Fewer and slower cluster
+  power-downs do not stop the resets; 2 of 3 against 3 of 3 is within chance.
 
-Next: test 4, lead 1 (`cpuidle_psci_domain.veto=1`).
+Next: test 5, lead 2 (`qcom_q6v5_pas.keep_proxy=cdsp`).
