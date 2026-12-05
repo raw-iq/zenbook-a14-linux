@@ -5,6 +5,7 @@ import csv
 import importlib.util
 import json
 import shutil
+import struct
 import sys
 import time
 import unittest
@@ -17,11 +18,13 @@ SPEC.loader.exec_module(lt)
 
 BOOT_A = "11111111-1111-1111-1111-111111111111"
 BOOT_B = "22222222-2222-2222-2222-222222222222"
+BOOT_C = "33333333-3333-3333-3333-333333333333"
 
 
-def sample(boot=BOOT_A, mhz=3417.6, temp=70.0, volts=13.1, power=12.5, ac=1):
-    return json.dumps({"boot": boot, "uptime": 100.0, "load": 17.5,
-                       "freq": {"policy0": mhz, "policy6": 4032.0, "policy12": 4032.0},
+def sample(boot=BOOT_A, mhz=3417.6, temp=70.0, volts=13.1, power=12.5, ac=1, mhz6=4032.0,
+           mhz12=4032.0, uptime=100.0):
+    return json.dumps({"boot": boot, "uptime": uptime, "load": 17.5,
+                       "freq": {"policy0": mhz, "policy6": mhz6, "policy12": mhz12},
                        "temp": {"cpu": temp, "gpu": 40.0, "other": 35.0},
                        "bat": {"voltage": volts, "current": None, "power": power,
                                "capacity": 100.0}, "ac": ac})
@@ -35,6 +38,32 @@ VKMARK_L = """=== Physical Device 0 ===
     Device Name:    llvmpipe (LLVM 22.1.8, 128 bits)
     Device UUID:    32362e322e342d317562756e74753161
 """
+
+
+# PON log entries (state, event, data1, data0), as the PMIC writes them
+POWER_KEY_BOOT = [(1, 0x0D, 0, 0), (1, 0x0F, 0, 1), (1, 0x08, 0, 0), (3, 0x0E, 0, 0)]
+UVLO_OFF = [(4, 0x06, 0x00, 0x84), (4, 0x07, 0, 4), (0, 0x0C, 0xC0, 0x00),
+            (0, 0x09, 0x40, 0x40), (0, 0x0A, 0, 0), (5, 0x01, 0x00, 0x87)]
+
+
+def pon_raw(entries, start=0):
+    """Raw SDAM 5 and 6 bytes of a PON log holding entries, the first written at FIFO byte start."""
+    total = 2 * lt.FIFO_SIZE
+    fifo = bytearray(total)
+    for n, entry in enumerate(entries):
+        for k, byte in enumerate(entry):
+            fifo[(start + n * 4 + k) % total] = byte
+    end = (start + len(entries) * 4) % total
+    sdams = []
+    for n in range(2):
+        sdam = bytearray(lt.PON_LOG_LAST - lt.PON_LOG_FIRST + 1)
+        sdam[lt.REG_FIFO_DATA_START - lt.PON_LOG_FIRST:] = \
+            fifo[n * lt.FIFO_SIZE:(n + 1) * lt.FIFO_SIZE]
+        sdams.append(sdam)
+    sdams[0][lt.REG_SDAM_COUNT - lt.PON_LOG_FIRST] = 1
+    sdams[0][lt.REG_PUSH_PTR - lt.PON_LOG_FIRST] = lt.REG_FIFO_DATA_START + end % lt.FIFO_SIZE
+    sdams[0][lt.REG_PUSH_SDAM_NUM - lt.PON_LOG_FIRST] = end // lt.FIFO_SIZE
+    return {"0x7440": sdams[0].hex(), "0x7540": sdams[1].hex()}
 
 
 class Folder(unittest.TestCase):
@@ -81,6 +110,346 @@ class Samples(unittest.TestCase):
         self.assertIsNone(lt.gpu_device("MESA: error: Opening /dev/dri/renderD128 failed"))
 
 
+class PmicLog(Folder):
+    def test_decodes_entries_oldest_first(self):
+        log = lt.pon_log(pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT))
+        self.assertEqual(log, POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT)
+        texts = [lt.pon_entry_text(e) for e in log]
+        self.assertEqual(texts[4], "RESET reset trigger: PS_HOLD (PS_HOLD/MSM controlled "
+                                   "shutdown) [0x0084]")
+        self.assertEqual(texts[5], "RESET reset type: SHUTDOWN")
+        self.assertEqual(texts[6], "FAULT fundamental reset: PON_PBL_STATUS XVDD, DVDD; "
+                                   "S3_RESET_REASON none")
+        self.assertEqual(texts[7], "FAULT FAULT_REASON1 UVLO (undervoltage lockout); "
+                                   "FAULT_REASON2 RESTART_PON")
+        self.assertEqual(texts[9], "OFF power-on trigger: KPDPWR_N (power key) [0x0087]")
+        self.assertEqual(texts[-1], "ON power-on successful")
+
+    def test_log_that_wraps_between_the_sdams(self):
+        entries = (POWER_KEY_BOOT + UVLO_OFF) * 6     # 60 entries: more than the 58 that fit
+        for start in (0, 100, 230):
+            log = lt.pon_log(pon_raw(entries, start))
+            self.assertEqual(len(log), 58)
+            self.assertEqual(log, entries[-58:])
+
+    def test_unknown_codes_and_bits_are_raw(self):
+        text = [lt.pon_entry_text(e) for e in ((5, 0x01, 0x18, 0xC0), (4, 0x06, 0x21, 0xE3),
+                                               (4, 0x07, 0, 2), (0, 0x09, 0x03, 0),
+                                               (1, 0x2A, 0x12, 0x34), (9, 0x0E, 0, 0))]
+        self.assertEqual(text[0], "OFF power-on trigger: SID 1 peripheral 0x8C interrupt 0, "
+                                  "unknown [0x18C0]")
+        self.assertEqual(text[1], "RESET reset trigger: SID 2 peripheral 0x1E interrupt 3, "
+                                  "unknown [0x21E3]")
+        self.assertEqual(text[2], "RESET reset type: unknown (2)")
+        self.assertEqual(text[3], "FAULT FAULT_REASON1 none; FAULT_REASON2 unknown bit 0, "
+                                  "unknown bit 1")
+        self.assertEqual(text[4], "PON unknown event 0x2A, data 0x1234")
+        self.assertEqual(text[5], "unknown state 0x09 power-on successful")
+
+    def test_last_power_off(self):
+        log = lt.pon_log(pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT))
+        self.assertEqual(lt.pmic_reasons(lt.last_cycle(log)), {
+            "reset trigger": "PS_HOLD (PS_HOLD/MSM controlled shutdown) [0x0084]",
+            "reset type": "SHUTDOWN",
+            "faults": "FAULT_REASON1 UVLO (undervoltage lockout); FAULT_REASON2 RESTART_PON",
+            "power-on trigger": "KPDPWR_N (power key) [0x0087]"})
+
+    def test_restart_pon_alone_is_no_fault(self):
+        quiet = [(4, 0x06, 0x00, 0x84), (4, 0x07, 0, 7), (0, 0x09, 0x40, 0x00),
+                 (5, 0x01, 0x00, 0x85)]
+        log = lt.pon_log(pon_raw(POWER_KEY_BOOT + quiet + POWER_KEY_BOOT))
+        reasons = lt.pmic_reasons(lt.last_cycle(log))
+        self.assertEqual((reasons["reset type"], reasons["faults"]), ("HARD_RESET", "none"))
+        overtemp = (0, 0x09, 0x80, 0x00)
+        self.assertTrue(lt.is_fault(overtemp))
+        self.assertIn("OVERTEMP_STAGE3 (overtemperature)", lt.pon_entry_text(overtemp))
+
+    def test_bad_pointer_and_laptop_error(self):
+        raw = pon_raw(POWER_KEY_BOOT)
+        sdam = bytearray.fromhex(raw["0x7440"])
+        sdam[lt.REG_PUSH_PTR - lt.PON_LOG_FIRST] = 0x20
+        raw["0x7440"] = sdam.hex()
+        self.assertIn("unexpected log end", lt.decode_pmic({"boot": BOOT_A, "raw": raw})["error"])
+        reading = lt.decode_pmic({"boot": BOOT_A, "error": "no regmap"})
+        self.assertEqual(reading, {"boot": BOOT_A, "error": "no regmap"})
+        self.assertIn("  not read: no regmap", lt.pmic_lines(reading))
+
+    def test_read_regmap(self):
+        path = self.dir / "registers"
+        path.write_text("".join(f"{a:04x}: {a % 251:02x}\n" for a in range(0x10000)))
+        raw = lt.read_regmap(path, (0x7400, 0x7500), 0x40, 0xBF)
+        self.assertEqual(list(raw), ["0x7440", "0x7540"])
+        self.assertEqual(bytes.fromhex(raw["0x7540"]),
+                         bytes(a % 251 for a in range(0x7540, 0x75C0)))
+        path.write_text("".join(f"{a:x}: 00\n" for a in range(0x10000)))
+        with self.assertRaises(ValueError):
+            lt.read_regmap(path, (0x7400,), 0x40, 0xBF)
+
+
+# cpufreq as the A14 reads it, in kHz
+POLICY0 = [355200, 902400, 1056000, 2208000, 3072000, 3225600, 3417600]
+POLICY6 = [355200, 883200, 2188800, 3033600, 3225600, 3436800, 4032000]
+
+
+def cpufreq():
+    return {name: {"min": table[0], "max": table[-1], "available": table,
+                   "min_now": table[0], "max_now": table[-1]}
+            for name, table in (("policy0", POLICY0), ("policy6", POLICY6),
+                                ("policy12", POLICY6))}
+
+
+def cpuidle(cpus=4):
+    """cpuidle as a boot leaves it: WFI and cpu-sleep-0 enabled on every CPU, no entries."""
+    return {f"cpu{n}": {"state0": {"name": "WFI", "disable": 0, "usage": 0},
+                        "state1": {"name": "cpu-sleep-0", "disable": 0, "usage": 0}}
+            for n in range(cpus)}
+
+
+def genpd():
+    """The system and cluster domains as a boot leaves them: no entries."""
+    out = {"power-domain-system": {"S0": {"name": "cluster-ss3", "usage": 0, "rejected": 0}}}
+    for n in range(2):
+        out[f"power-domain-cpu-cluster{n}"] = {"S0": {"name": "cluster-cl5", "usage": 0,
+                                                      "rejected": 0}}
+    return out
+
+
+class FakeHolder:
+    def __init__(self):
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return 0
+
+
+class FixedFrequency(Folder):
+    def test_freq_spec(self):
+        self.assertEqual(lt.freq_spec("max"), "max")
+        self.assertEqual(lt.freq_spec("2400000"), 2400000)
+        for bad in ("fast", "0", "-5", "2.4GHz"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.freq_spec(bad)
+
+    def test_max_is_cpuinfo_max(self):
+        policy = dict(cpufreq()["policy6"], available=POLICY6[:-1])
+        self.assertEqual(lt.fixed_freq("max", policy), 4032000)
+
+    def test_khz_is_highest_available_not_above(self):
+        policy = cpufreq()["policy0"]
+        self.assertEqual(lt.fixed_freq(3417600, policy), 3417600)
+        self.assertEqual(lt.fixed_freq(9000000, policy), 3417600)
+        self.assertEqual(lt.fixed_freq(3300000, policy), 3225600)
+        self.assertEqual(lt.fixed_freq(2208000, policy), 2208000)
+        self.assertEqual(lt.fixed_freq(2207999, policy), 1056000)
+        with self.assertRaises(ValueError):
+            lt.fixed_freq(300000, policy)
+
+    def test_floor_list(self):
+        self.assertEqual(lt.floor_list("355200, 1000000,max"), [355200, 1000000, "max"])
+        with self.assertRaises(lt.argparse.ArgumentTypeError):
+            lt.floor_list("1000000,,max")
+
+    def test_departures_beyond_one_percent(self):
+        fixed = {"policy0": 3417600, "policy6": 4032000}
+        on = json.loads(sample(mhz=3417.6, mhz6=4000.0))     # 0.8 % off: still on
+        self.assertEqual(lt.freq_departures(fixed, fixed, on), {})
+        off = json.loads(sample(mhz=3072.0, mhz6=4032.0))
+        self.assertEqual(lt.freq_departures(fixed, fixed, off), {"policy0": 3072.0})
+        none = json.loads(sample(mhz=None))
+        self.assertEqual(lt.freq_departures(fixed, fixed, none), {})
+
+    def test_departures_from_floor_or_cap_alone(self):
+        floor = {"policy0": 2208000, "policy6": 2188800, "policy12": 2188800}
+        cap = {"policy0": 2208000, "policy6": 2188800, "policy12": 2188800}
+        high = json.loads(sample(mhz=3417.6, mhz6=2200.0, mhz12=1000.0))
+        self.assertEqual(lt.freq_departures(floor, {}, high), {"policy12": 1000.0})
+        self.assertEqual(lt.freq_departures({}, cap, high), {"policy0": 3417.6})
+        self.assertEqual(lt.freq_departures(floor, cap, high),
+                         {"policy0": 3417.6, "policy12": 1000.0})
+
+    def test_limits_text(self):
+        self.assertEqual(lt.limits_text({"p": 2208000}, {"p": 2208000}, "p"), "fixed 2208.0 MHz")
+        self.assertEqual(lt.limits_text({"p": 1056000}, {}, "p"), "floor 1056.0 MHz")
+        self.assertEqual(lt.limits_text({}, {"p": 2208000}, "p"), "cap 2208.0 MHz")
+        self.assertEqual(lt.limits_text({"p": 1056000}, {"p": 2208000}, "p"),
+                         "floor 1056.0 MHz, cap 2208.0 MHz")
+
+    def test_phase_title(self):
+        self.assertEqual(lt.phase_title("bursts"), "CPU bursts")
+        self.assertEqual(lt.phase_title("bursts floor 1000000"), "CPU bursts, floor 1000000")
+
+    def test_laptop_writes_limits(self):
+        root = self.dir / "cpufreq"
+        for name, info in cpufreq().items():
+            (root / name).mkdir(parents=True)
+            for file, text in (("cpuinfo_min_freq", info["min"]),
+                               ("cpuinfo_max_freq", info["max"]),
+                               ("scaling_available_frequencies",
+                                " ".join(map(str, info["available"])) + " "),
+                               ("scaling_min_freq", info["min_now"]),
+                               ("scaling_max_freq", info["max_now"])):
+                (root / name / file).write_text(f"{text}\n")
+        old, lt.CPUFREQ = lt.CPUFREQ, root
+        self.addCleanup(setattr, lt, "CPUFREQ", old)
+        self.assertEqual(lt.laptop_freq_read(), cpufreq())
+        writes = []
+        real = lt.Path.write_text
+
+        def write(path, text):
+            writes.append((path.parent.name, path.name, text))
+            return real(path, text)
+        lt.Path.write_text = write
+        self.addCleanup(setattr, lt.Path, "write_text", real)
+        lt.laptop_freq(["set", "policy0=3417600:3417600,policy6=4032000:4032000"])
+        self.assertEqual(lt.laptop_freq_read()["policy0"]["min_now"], 3417600)
+        self.assertEqual(lt.laptop_freq_read()["policy6"]["max_now"], 4032000)
+        self.assertEqual(writes[:2], [("policy0", "scaling_min_freq", "3417600"),
+                                      ("policy0", "scaling_max_freq", "3417600")])
+        writes.clear()
+        (root / "policy0" / "scaling_max_freq").write_text("1056000\n")
+        (root / "policy0" / "scaling_min_freq").write_text("1056000\n")
+        writes.clear()
+        lt.laptop_freq(["set", "policy0=2208000:3417600"])     # minimum above the maximum
+        self.assertEqual(writes, [("policy0", "scaling_max_freq", "3417600"),
+                                  ("policy0", "scaling_min_freq", "2208000")])
+
+
+class IdleStates(Folder):
+    def test_wfi_disables_all_but_state_0(self):
+        cpus = cpuidle(2)
+        cpus["cpu1"]["state2"] = {"name": "cluster-sleep", "disable": 0, "usage": 5}
+        self.assertEqual(lt.wfi_states(cpus), {"cpu0": {"state1": 1},
+                                               "cpu1": {"state1": 1, "state2": 1}})
+        self.assertEqual(lt.idle_names(cpus), {"state0": "WFI", "state1": "cpu-sleep-0",
+                                               "state2": "cluster-sleep"})
+        cpus["cpu0"]["state1"]["usage"] = 7
+        self.assertEqual(lt.usage_totals(cpus), {"state0": 0, "state1": 7, "state2": 5})
+        self.assertEqual(lt.wfi_states(cpus, [1]), {"cpu1": {"state1": 1, "state2": 1}})
+        self.assertEqual(lt.usage_totals(cpus, [0]), {"state0": 0, "state1": 7})
+        self.assertEqual(lt.group_usage({"cpus": cpus, "groups": {"policy0": [0],
+                                                                  "policy1": [1]}}),
+                         {"policy0": {"state0": 0, "state1": 7},
+                          "policy1": {"state0": 0, "state1": 0, "state2": 5}})
+
+    def test_cpu_list(self):
+        self.assertEqual(lt.cpu_list("0-5,12"), [0, 1, 2, 3, 4, 5, 12])
+        self.assertEqual(lt.cpu_list("7"), [7])
+        self.assertEqual(lt.cpu_list("6-11,0"), [0, 6, 7, 8, 9, 10, 11])
+        for bad in ("", "a", "5-3", "1,,2", "-1", "1-"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.cpu_list(bad)
+        self.assertEqual(lt.cpu_ranges([12, 0, 1, 2, 4]), "0-2,4,12")
+        self.assertEqual(lt.cpu_ranges(lt.cpu_list("6-17")), "6-17")
+
+    def test_usage_between_readings_on_one_boot(self):
+        a = {"boot": BOOT_A, "usage": {"state0": 100, "state1": 50}}
+        b = {"boot": BOOT_A, "usage": {"state0": 160, "state1": 50}}
+        c = {"boot": BOOT_B, "usage": {"state0": 5, "state1": 0}}
+        d = {"boot": BOOT_B, "usage": {"state0": 25, "state1": 0}}
+        self.assertEqual(lt.idle_usage([a, b]), ({"state0": 60, "state1": 0}, False))
+        self.assertEqual(lt.idle_usage([a, c, d]), ({"state0": 20, "state1": 0}, True))
+        self.assertEqual(lt.idle_usage([a, b, c, d]), ({"state0": 80, "state1": 0}, True))
+        self.assertEqual(lt.idle_usage([a, c]), (None, True))
+        self.assertEqual(lt.idle_usage([a]), (None, False))
+
+    def test_laptop_reads_and_writes_idle_states(self):
+        root = self.dir / "cpu"
+        for cpu, states in cpuidle(2).items():
+            for state, info in states.items():
+                folder = root / cpu / "cpuidle" / state
+                folder.mkdir(parents=True)
+                for file in ("name", "disable", "usage"):
+                    (folder / file).write_text(f"{info[file]}\n")
+        (root / "cpu1" / "cpuidle" / "state1" / "usage").write_text("42\n")
+        for policy, cpus in (("policy0", "0 1\n"), ("policy2", "2\n")):
+            (root / "cpufreq" / policy).mkdir(parents=True)
+            (root / "cpufreq" / policy / "related_cpus").write_text(cpus)
+        (root / "cpu2").mkdir()         # a CPU without cpuidle
+        old, lt.CPUS = lt.CPUS, root
+        self.addCleanup(setattr, lt, "CPUS", old)
+        reading = lt.laptop_idle_read()
+        self.assertEqual(list(reading["cpus"]), ["cpu0", "cpu1"])
+        self.assertEqual(reading["groups"], {"policy0": [0, 1], "policy2": [2]})
+        self.assertEqual(reading["cpus"]["cpu1"]["state1"],
+                         {"name": "cpu-sleep-0", "disable": 0, "usage": 42})
+        from io import StringIO
+        out, real = StringIO(), sys.stdout
+        sys.stdout = out
+        try:
+            lt.main(["_idle", "set", "cpu0/state1=1,cpu1/state1=1"])
+        finally:
+            sys.stdout = real
+        printed = json.loads(out.getvalue())
+        self.assertEqual([printed["cpus"][c]["state1"]["disable"] for c in ("cpu0", "cpu1")],
+                         [1, 1])
+        self.assertEqual((root / "cpu0" / "cpuidle" / "state1" / "disable").read_text(), "1")
+        self.assertEqual(printed["cpus"]["cpu0"]["state0"]["disable"], 0)
+
+
+class LaptopReaders(Folder):
+    def test_genpd_reading(self):
+        root = self.dir / "pm_genpd"
+        desc = "State  Latency(us)  Residency(us)  Name\nS0     {}  {}  {}\n"
+        table = ("State  Time(ms)       Usage      Rejected   Above      Below      S2idle\n"
+                 "S0     46002          {}       {}        4365       0          0\n")
+        for name, state, usage, rejected in (
+                ("power-domain-system", "7200 10150 cluster-ss3", 5587, 560),
+                ("power-domain-cpu-cluster0", "4000 9000 cluster-cl5", 7361, 117),
+                ("power-domain-cpu3", "0 0 cpu", 1, 0), ("cx", "", 0, 0)):
+            (root / name).mkdir(parents=True)
+            (root / name / "idle_states_desc").write_text(desc.format(*state.split()) if state
+                                                          else "")
+            (root / name / "idle_states").write_text(table.format(usage, rejected))
+        old, lt.GENPD = lt.GENPD, root
+        self.addCleanup(setattr, lt, "GENPD", old)
+        self.assertEqual(lt.laptop_genpd_read()["domains"], {
+            "power-domain-system": {"S0": {"name": "cluster-ss3", "usage": 5587,
+                                           "rejected": 560}},
+            "power-domain-cpu-cluster0": {"S0": {"name": "cluster-cl5", "usage": 7361,
+                                                 "rejected": 117}}})
+        lt.GENPD = self.dir / "none"
+        with self.assertRaises(SystemExit):
+            lt.laptop_genpd_read()
+
+    def test_latency_holder_writes_and_holds(self):
+        device = self.dir / "cpu_dma_latency"
+        device.write_bytes(lt.struct.pack("i", 2000000000))
+        old, lt.LATENCY = lt.LATENCY, device
+        self.addCleanup(setattr, lt, "LATENCY", old)
+        signals = {s: lt.signal.getsignal(s) for s in (lt.signal.SIGTERM, lt.signal.SIGHUP)}
+        for sig, handler in signals.items():
+            self.addCleanup(lt.signal.signal, sig, handler)
+
+        class Gone:
+            """Standard output whose reader goes away after the first heartbeat."""
+            def __init__(self):
+                self.lines = []
+
+            def write(self, text):
+                if text == "held" and "held" in self.lines:
+                    raise BrokenPipeError
+                self.lines.append(text)
+
+            def flush(self):
+                pass
+        out, real = Gone(), sys.stdout
+        sys.stdout = out
+        try:
+            self.assertEqual(lt.laptop_latency(5000, beat=0.01), 0)
+        finally:
+            sys.stdout = real
+        self.assertEqual(json.loads(out.lines[0]), {"requested_us": 5000, "now_us": 5000})
+        self.assertEqual(lt.struct.unpack("i", device.read_bytes()[:4])[0], 5000)
+        self.assertIn("held", out.lines)
+        self.assertEqual(lt.latency_us("5000"), 5000)
+        for bad in ("-1", "x"):
+            with self.assertRaises(lt.argparse.ArgumentTypeError):
+                lt.latency_us(bad)
+
+
 class FakeRun(lt.Run):
     """A run whose laptop is a script: boot IDs answered in turn, no SSH."""
 
@@ -88,6 +457,88 @@ class FakeRun(lt.Run):
         super().__init__(folder, "tester")
         self.answers = list(answers)
         self.restarts = []
+        self.cpufreq = cpufreq()
+        self.releases = ["7.4.0-test"]
+        self.freq_writes = []
+        self.cpuidle, self.idle_boot, self.idle_writes = cpuidle(), BOOT_A, []
+        self.genpd, self.watchdog, self.holders = genpd(), "0", []
+        self.latency_now = None         # what the laptop reads back; None: as asked
+        self.netconsole_calls, self.printk = [], 4
+        self.tz = []        # (status, readings, other output) answered in turn; then pointer 0
+
+    def tzlog_script(self):
+        if self.tz:
+            return self.tz.pop(0)
+        return 0, [{"boot": self.idle_boot, "pointer": 0}], ""
+
+    def start_receiver(self):
+        self.receiver, self.pi_ip = "listening", "10.42.0.1"
+
+    def stop_receiver(self):
+        self.receiver = None
+
+    def netconsole_script(self, *args):
+        """netconsole as the laptop sets it: the level goes to what is asked."""
+        self.netconsole_calls.append(args)
+        reading = {"boot": self.idle_boot, "level_before": self.printk}
+        if args[0] == "on":
+            reading.update(settings=dict(lt.netconsole_settings(
+                "enx020000000002", "10.42.0.2", args[1], "02:00:00:00:00:01", args[2])),
+                enabled=True)
+        self.printk = int(args[-1])
+        return dict(reading, level=self.printk)
+
+    def latency_holder(self, us):
+        self.holders.append(FakeHolder())
+        return self.holders[-1], {"requested_us": us,
+                                  "now_us": us if self.latency_now is None else self.latency_now}
+
+    def genpd_script(self):
+        """Each call counts 5 entries into each cluster state, none into the system state, and
+        1 rejection of each."""
+        for domain, states in self.genpd.items():
+            for info in states.values():
+                info["usage"] += 0 if domain.endswith("system") else 5
+                info["rejected"] += 1
+        return json.loads(json.dumps({"boot": self.idle_boot, "domains": self.genpd}))
+
+    def bootstatus(self):
+        return self.watchdog
+
+    def kernel_release(self):
+        return self.releases[0]
+
+    def freq_script(self, *args):
+        if args[0] == "set":
+            self.freq_writes.append(args[1])
+            for item in args[1].split(","):
+                name, _, limits = item.partition("=")
+                low, high = (int(v) for v in limits.split(":"))
+                self.cpufreq[name].update(min_now=low, max_now=high)
+        return json.loads(json.dumps(self.cpufreq))
+
+    def idle_script(self, *args):
+        """Each call counts 10 entries per CPU into every enabled state."""
+        if args[0] == "set":
+            self.idle_writes.append(args[1])
+            for item in args[1].split(","):
+                where, _, value = item.partition("=")
+                cpu, _, state = where.partition("/")
+                self.cpuidle[cpu][state]["disable"] = int(value)
+        for states in self.cpuidle.values():
+            for info in states.values():
+                info["usage"] += 0 if info["disable"] else 10
+        return json.loads(json.dumps({"boot": self.idle_boot, "cpus": self.cpuidle,
+                                      "groups": {"policy0": [0, 1], "policy2": [2, 3]}}))
+
+    def reboot(self, boot=BOOT_B):
+        """A boot restores the default limits and idle states."""
+        self.cpufreq, self.cpuidle, self.idle_boot = cpufreq(), cpuidle(), boot
+        self.genpd = genpd()
+
+    def pmic(self):
+        return lt.decode_pmic({"boot": self.answers[0],
+                               "raw": pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT)})
 
     def boot_id(self):
         return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
@@ -122,10 +573,16 @@ class ResetDetection(Folder):
         last = run.last_time
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
         events = lt.read_events(self.dir)
-        self.assertEqual([e["kind"] for e in events], ["streams-stopped", "reset"])
+        self.assertEqual([e["kind"] for e in events],
+                         ["streams-stopped", "reset", "kernel", "pmic", "watchdog",
+                          "domain-usage"])
+        self.assertEqual(events[4]["bootstatus"], 0)
+        self.assertEqual(events[2]["release"], "7.4.0-test")
         reset = events[1]
         self.assertEqual((reset["boot_before"], reset["boot_after"]), (BOOT_A, BOOT_B))
         self.assertEqual((reset["phase"], reset["last_sample"]), ("cpu", last))
+        self.assertEqual(events[3]["last"]["power-on trigger"], "KPDPWR_N (power key) [0x0087]")
+        self.assertEqual(events[3]["phase"], "cpu")
         self.assertEqual(run.restarts, [BOOT_B])
 
     def test_same_boot_id_is_not_a_reset(self):
@@ -136,6 +593,7 @@ class ResetDetection(Folder):
         kinds = [e["kind"] for e in lt.read_events(self.dir)]
         self.assertIn("link-lost", kinds)
         self.assertNotIn("reset", kinds)
+        self.assertNotIn("pmic", kinds)
 
     def test_no_answer_is_lost(self):
         run = self.run_of(FakeRun(self.dir, [None, None, None]))
@@ -143,11 +601,523 @@ class ResetDetection(Folder):
         self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "lost")
         self.assertEqual(lt.read_events(self.dir)[-1]["kind"], "no-answer")
 
+    def test_reset_records_kernel_and_rewrites_fixed_freq(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.floor_spec = run.cap_spec = "max"
+        run.fix_freq("start")
+        self.assertEqual(run.floor, {"policy0": 3417600, "policy6": 4032000,
+                                     "policy12": 4032000})
+        self.assertEqual(run.cap, run.floor)
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        run.releases = ["7.4.0-other"]
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertEqual(run.cpufreq["policy0"]["min_now"], 3417600)
+        run.restore_freq()
+        self.assertEqual(run.cpufreq, cpufreq())
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "freq-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "freq-set",
+            "domain-usage", "freq-restored"])
+        self.assertEqual(events[3]["release"], "7.4.0-other")
+        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual(events[0]["before_khz"]["policy6"], [355200, 4032000])
+
+    def test_no_freq_writes_nothing(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.fix_freq("start")
+        run.restore_freq()
+        run.fix_idle("start")
+        run.read_idle_usage()
+        run.restore_idle()
+        self.assertEqual((run.freq_writes, run.idle_writes), ([], []))
+        self.assertFalse((self.dir / "events.log").exists())
+
+    def test_reset_rewrites_idle_states_and_restores_them(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.cpuidle["cpu3"]["state1"]["disable"] = 1        # disabled before the run
+        run.idle_spec = "wfi"
+        run.fix_idle("start")
+        self.assertEqual(run.idle_writes, ["cpu0/state1=1,cpu1/state1=1,cpu2/state1=1,"
+                                           "cpu3/state1=1"])
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertTrue(all(s["state1"]["disable"] for s in run.cpuidle.values()))
+        run.restore_idle()
+        self.assertEqual(run.idle_writes[-1], "cpu0/state1=0,cpu1/state1=0,cpu2/state1=0,"
+                                              "cpu3/state1=1")
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "idle-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog", "idle-set",
+            "domain-usage", "idle-restored"])
+        first, again = events[0], events[6]
+        self.assertEqual((first["why"], first["ok"], first["disabled"], first["cpus"]),
+                         ("start", True, ["state1"], 4))
+        self.assertEqual(first["names"], {"state0": "WFI", "state1": "cpu-sleep-0"})
+        self.assertEqual(first["before"]["cpu3"], {"state0": 0, "state1": 1})
+        self.assertEqual((again["why"], again["ok"], again["boot"], again["phase"]),
+                         ("reset", True, BOOT_B, "bursts"))
+        self.assertTrue(events[6]["ok"])
+
+    def test_idle_cpus_limits_the_cpus(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.idle_spec, run.idle_cpus = "wfi", [2, 3]
+        run.fix_idle("start")
+        self.assertEqual(run.idle_writes, ["cpu2/state1=1,cpu3/state1=1"])
+        self.assertEqual([run.cpuidle[c]["state1"]["disable"] for c in sorted(run.cpuidle)],
+                         [0, 0, 1, 1])
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertEqual(run.idle_writes[-1], "cpu2/state1=1,cpu3/state1=1")
+        run.restore_idle()
+        self.assertEqual(run.idle_writes[-1], "cpu2/state1=0,cpu3/state1=0")
+        first = lt.read_events(self.dir)[0]
+        self.assertEqual((first["cpus"], first["limited"], first["only"]), (2, [2, 3], "2-3"))
+        self.assertEqual(first["groups"], {"policy0": [0, 1], "policy2": [2, 3]})
+        # two calls (read, set); the set's 10 entries miss the disabled state on CPUs 2-3
+        self.assertEqual(first["group_usage"], {"policy0": {"state0": 40, "state1": 40},
+                                                "policy2": {"state0": 40, "state1": 20}})
+
+    def test_idle_cpus_without_states(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.idle_spec, run.idle_cpus = "wfi", [3, 4, 5]
+        with self.assertRaises(lt.Failure):
+            run.fix_idle("start")
+        self.assertIn("--idle-cpus: CPUs 4-5 have no cpuidle states",
+                      lt.read_events(self.dir)[0]["error"])
+        self.assertEqual(run.idle_writes, [])
+
+    def test_reset_holds_latency_again_and_reads_bootstatus(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.latency_us, run.watchdog = 5000, "32"
+        run.hold_latency("start")
+        first = run.holders[0]
+        run.phase = "bursts"
+        self.feed(run, BOOT_A, 2)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        self.assertTrue(first.killed)
+        self.assertEqual(len(run.holders), 2)
+        run.release_latency()
+        self.assertTrue(run.holders[1].killed)
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "latency-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+            "latency-set", "domain-usage", "latency-released"])
+        self.assertEqual((events[0]["why"], events[0]["now_us"], events[0]["ok"]),
+                         ("start", 5000, True))
+        self.assertEqual(events[5]["bootstatus"], 32)
+        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual(events[7]["boot"], BOOT_B)
+
+    def test_latency_start_failures(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.latency_us, run.latency_now = 5000, 0       # another holder asks for less
+        with self.assertRaises(lt.Failure):
+            run.hold_latency("start")
+        run.hold_latency("reset")                       # after a reset, an event only
+        run.latency_holder = lambda us: (_ for _ in ()).throw(lt.Failure("no reading"))
+        with self.assertRaises(lt.Failure):
+            run.hold_latency("start")
+        run.watchdog = "x"
+        run.read_bootstatus()
+        events = lt.read_events(self.dir)
+        self.assertEqual([(e["kind"], e.get("ok"), e.get("error")) for e in events], [
+            ("latency-set", False, None), ("latency-set", False, None),
+            ("latency-set", None, "no reading"), ("watchdog", None,
+                                                  "invalid literal for int() with base 10: 'x'")])
+
+    def test_idle_start_failures(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.idle_spec = "wfi"
+        run.cpuidle = {"cpu0": {"state0": {"name": "WFI", "disable": 0, "usage": 0}}}
+        with self.assertRaises(lt.Failure):
+            run.fix_idle("start")
+        self.assertIn("no cpuidle state besides state 0", lt.read_events(self.dir)[0]["error"])
+        run.cpuidle = cpuidle()
+        run.idle_script = lambda *args: {"boot": BOOT_A, "cpus": cpuidle()}   # writes ignored
+        with self.assertRaises(lt.Failure):
+            run.fix_idle("start")
+        self.assertFalse(lt.read_events(self.dir)[1]["ok"])
+        run.fix_idle("reset")            # after a reset, an event and no error
+        self.assertEqual(lt.read_events(self.dir)[2]["why"], "reset")
+
+    def test_unknown_khz_stops_the_start(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.floor_spec = 100000
+        with self.assertRaises(lt.Failure):
+            run.fix_freq("start")
+        self.assertIn("--floor 100000: no available frequency",
+                      lt.read_events(self.dir)[0]["error"])
+
+    def test_floor_above_cap_stops_the_start(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.floor_spec, run.cap_spec = "max", 2208000
+        with self.assertRaises(lt.Failure):
+            run.fix_freq("start")
+        self.assertIn("floor above cap", lt.read_events(self.dir)[0]["error"])
+        self.assertEqual(run.freq_writes, [])
+
+    def test_floor_or_cap_alone_keeps_the_other_limit(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.cap_spec = 2208000
+        run.fix_freq("start")
+        self.assertEqual(run.freq_writes[-1], "policy0=355200:2208000,policy6=355200:2188800,"
+                                              "policy12=355200:2188800")
+        self.assertEqual(run.floor, {})
+        run.cap_spec, run.floor_spec = None, 1000000
+        run.fix_freq("step")
+        self.assertEqual(run.freq_writes[-1], "policy0=902400:3417600,policy6=883200:4032000,"
+                                              "policy12=883200:4032000")
+        self.assertEqual(run.cap, {})
+        run.restore_freq()
+        self.assertEqual(run.cpufreq, cpufreq())
+        set_events = [e for e in lt.read_events(self.dir) if e["kind"] == "freq-set"]
+        self.assertEqual([(e["why"], e["floor"], e["cap"]) for e in set_events],
+                         [("start", "", 2208000), ("step", 1000000, "")])
+
+    def test_left_and_back(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.floor_spec = run.cap_spec = "max"
+        run.fix_freq("start")
+        run.phase = "cpu"
+        for mhz, mhz6 in ((3417.6, 4032.0), (2208.0, 4032.0), (1056.0, 3033.6),
+                          (3417.6, 3033.6), (3417.6, 4032.0), (3072.0, 4032.0)):
+            run.take_sample(sample(mhz=mhz, mhz6=mhz6))
+        events = [e for e in lt.read_events(self.dir) if e["kind"].startswith("freq-")][1:]
+        self.assertEqual([(e["kind"], e["policy"]) for e in events], [
+            ("freq-left", "policy0"), ("freq-left", "policy6"), ("freq-back", "policy0"),
+            ("freq-back", "policy6"), ("freq-left", "policy0")])
+        self.assertEqual((events[0]["mhz"], events[2]["lowest_mhz"]), (2208.0, 1056.0))
+        self.assertEqual(events[2]["n"], events[0]["n"])
+
     def test_samples_keep_coming(self):
         run = self.run_of(FakeRun(self.dir, []))
         self.feed(run, BOOT_A, 1)
         self.assertEqual(run.watch(time.monotonic() + 0.1, tick=0.05), "done")
         self.assertFalse((self.dir / "events.log").exists())
+
+
+class PhaseRun(Folder):
+    def test_idle_usage_at_phase_start_and_end_of_idle(self):
+        class Load:
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 0
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.remote = lambda command: Load()
+        run.watch = lambda until, tick=1.0: "done"
+        run.idle_spec = "wfi"
+        run.fix_idle("start")
+        self.assertEqual(lt.run_phase(run, "bursts", 60, "bursts run 1"), "done")
+        events = [e for e in lt.read_events(self.dir) if e["kind"] != "load"]
+        self.assertEqual([(e["kind"], e["phase"]) for e in events[1:]], [
+            ("idle-usage", "bursts run 1"), ("domain-usage", "bursts run 1"),
+            ("phase-start", "bursts run 1"), ("phase-end", "bursts run 1"),
+            ("domain-usage", "bursts run 1"),
+            ("idle-usage", "bursts run 1 idle"), ("domain-usage", "bursts run 1 idle")])
+        self.assertEqual(events[5]["at"], "phase-end")
+        self.assertEqual(lt.idle_usage([events[1], events[-2]]),
+                         ({"state0": 40, "state1": 0}, False))
+
+
+class UptimeRun(FakeRun):
+    """A laptop whose uptime advances by each watch window, which reboots when asked (if it
+    obeys) and resets at the uptimes in resets_at."""
+
+    def __init__(self, folder, uptime, resets_at=(), obeys=True):
+        super().__init__(folder, [BOOT_A])
+        self.clock, self.resets_at, self.obeys = uptime, list(resets_at), obeys
+        self.boots, self.pending, self.windows = [BOOT_B, BOOT_C], False, []
+        self.take_sample(sample(uptime=self.clock))
+
+    def laptop(self, command, timeout=60, check=True):
+        if command == "sudo systemctl reboot" and self.obeys:
+            self.pending = True
+        return ""
+
+    def watch(self, until, tick=1.0):
+        window = max(0.0, until - time.monotonic())
+        self.windows.append(window)
+        if self.pending or self.resets_at and self.clock + window >= self.resets_at[0]:
+            if self.pending:
+                self.pending = False
+            else:
+                self.take_sample(sample(boot=self.boot, uptime=self.resets_at.pop(0)))
+            self.answers, self.clock = [self.boots.pop(0)], 30.0
+            return self.dropped()
+        self.clock += window
+        self.take_sample(sample(boot=self.boot, uptime=self.clock))
+        return "done"
+
+
+class UptimeWait(Folder):
+    def kinds(self):
+        return [e["kind"] for e in lt.read_events(self.dir)]
+
+    def test_up_too_long_reboots_then_waits(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0))
+        self.assertEqual(run.wait_uptime(3600, "bursts run 1"), "done")
+        self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
+                                        "pmic", "watchdog", "domain-usage", "uptime-reached"])
+        events = lt.read_events(self.dir)
+        self.assertEqual((events[0]["uptime_s"], events[0]["phase"]),
+                         (5000.0, "bursts run 1 wait"))
+        self.assertEqual((events[2]["uptime_s"], events[2]["boot_after"]), (5000.0, BOOT_B))
+        self.assertGreaterEqual(events[-1]["uptime_s"], 3600)
+        self.assertLess(events[-1]["uptime_s"], 3611)
+        self.assertFalse(run.rebooting)
+        self.assertLessEqual(max(run.windows[2:]), 10.5)
+
+    def test_up_too_short_waits_without_reboot(self):
+        run = self.run_of(UptimeRun(self.dir, 40.0))
+        self.assertEqual(run.wait_uptime(120, "bursts"), "done")
+        self.assertEqual(self.kinds(), ["uptime-reached"])
+        self.assertGreaterEqual(lt.read_events(self.dir)[-1]["uptime_s"], 120)
+
+    def test_reset_while_waiting_is_a_reset(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0, resets_at=[52.0]))
+        self.assertEqual(run.wait_uptime(120, "bursts run 2"), "done")
+        self.assertEqual(self.kinds(), ["reboot-asked", "streams-stopped", "reboot", "kernel",
+                                        "pmic", "watchdog", "domain-usage", "streams-stopped",
+                                        "reset", "kernel", "pmic", "watchdog", "domain-usage",
+                                        "uptime-reached"])
+        reset = lt.read_events(self.dir)[8]
+        self.assertEqual((reset["phase"], reset["uptime_s"], reset["boot_after"]),
+                         ("bursts run 2 wait", 52.0, BOOT_C))
+
+    def test_no_reboot_is_an_error(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0, obeys=False))
+        old = lt.REBOOT_WAIT
+        lt.REBOOT_WAIT = 30
+        self.addCleanup(setattr, lt, "REBOOT_WAIT", old)
+        with self.assertRaises(lt.Failure):
+            run.wait_uptime(120, "bursts")
+
+
+class Commands(Folder):
+    """run and sweep against a FakeRun: the steps, their floors and the limits written."""
+
+    def setUp(self):
+        super().setUp()
+        settings = self.dir / "settings.json"
+        settings.write_text('{"user": "tester"}')
+        self.phases, test = [], self
+
+        class CommandRun(FakeRun):
+            def __init__(self, folder, user):
+                super().__init__(folder, [BOOT_A])
+                test.run = self
+
+            def laptop(self, command, timeout=60, check=True):
+                return "7.4.0-test" if command == "uname -r" else "3417600 4032000 4032000"
+
+            def watch(self, until, tick=1.0):
+                return "done"
+
+            def wait_uptime(self, seconds, label):
+                test.phases.append(("wait", seconds, label))
+                return "done"
+
+        def run_phase(run, name, seconds, label=None):
+            self.phases.append((name, seconds, label, run.floor_spec, run.cap_spec,
+                                dict(run.floor), dict(run.cap), run.idle_spec))
+            return "done"
+        for name, value in (("SETTINGS", settings), ("RUNS", self.dir / "runs"),
+                            ("Run", CommandRun), ("run_phase", run_phase),
+                            ("install_packages", lambda run: None)):
+            self.addCleanup(setattr, lt, name, getattr(lt, name))
+            setattr(lt, name, value)
+        self.addCleanup(setattr, lt.os, "geteuid", lt.os.geteuid)
+        lt.os.geteuid = lambda: 0
+        self.addCleanup(setattr, lt.subprocess, "run", lt.subprocess.run)
+        lt.subprocess.run = lambda *a, **k: type("Done", (), {"stdout": "yes\n"})()
+        self.addCleanup(setattr, sys, "stdout", sys.stdout)
+        sys.stdout = open(self.dir / "stdout", "w")
+        self.addCleanup(sys.stdout.close)
+
+    def test_sweep_steps_through_the_floors(self):
+        self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "10", "--floor",
+                                  "355200,1000000,max", "--cap", "4032000"]), 0)
+        self.assertEqual([p[:5] for p in self.phases], [
+            ("bursts", 600, "bursts floor 355200", 355200, 4032000),
+            ("bursts", 600, "bursts floor 1000000", 1000000, 4032000),
+            ("bursts", 600, "bursts floor max", "max", 4032000)])
+        self.assertEqual(self.phases[1][5], {"policy0": 902400, "policy6": 883200,
+                                             "policy12": 883200})
+        self.assertEqual(self.phases[2][5], {"policy0": 3417600, "policy6": 4032000,
+                                             "policy12": 4032000})
+        self.assertEqual(self.phases[2][6], self.phases[2][5])
+        self.assertEqual(self.run.freq_writes[-1], "policy0=355200:3417600,"
+                                                   "policy6=355200:4032000,"
+                                                   "policy12=355200:4032000")
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["phases"], ["bursts floor 355200", "bursts floor 1000000",
+                                               "bursts floor max"])
+        self.assertEqual(events[0]["floors"], [355200, 1000000, "max"])
+        self.assertEqual([e["why"] for e in events if e["kind"] == "freq-set"],
+                         ["start", "step", "step"])
+
+    def test_freq_is_floor_and_cap(self):
+        self.assertEqual(lt.main(["run", "--phase", "cpu", "--minutes", "1", "--freq",
+                                  "2208000"]), 0)
+        self.assertEqual(self.phases[0][:5], ("cpu", 60, "cpu", 2208000, 2208000))
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--cap", "2200000"]), 0)
+        self.assertEqual(self.phases[1][3:5], (None, 2200000))
+        self.assertEqual(self.phases[1][6]["policy0"], 1056000)
+
+    def test_run_reads_the_tz_log_first(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
+        kinds = [e["kind"] for e in lt.read_events(self.run.dir)]
+        self.assertEqual(kinds[:4], ["start", "pmic", "tzlog", "netconsole-set"])
+        self.assertEqual(lt.read_events(self.run.dir)[2]["why"], "start")
+
+    def test_sweep_stops_at_a_floor_above_the_cap(self):
+        self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1", "--floor",
+                                  "1000000,max", "--cap", "3500000"]), 1)
+        self.assertEqual([p[2] for p in self.phases], ["bursts floor 1000000"])
+        self.assertEqual(self.run.cpufreq, cpufreq())
+        self.assertIn("  floor max: not run\n", lt.summary(self.run.dir))
+
+    def test_repeat_waits_before_each_run(self):
+        self.assertEqual(lt.main(["repeat", "--times", "3", "--phase", "bursts", "--minutes",
+                                  "30", "--cap", "2200000", "--uptime", "120"]), 0)
+        self.assertEqual([p[:3] for p in self.phases], [
+            ("wait", 120, "bursts run 1"), ("bursts", 1800, "bursts run 1"),
+            ("wait", 120, "bursts run 2"), ("bursts", 1800, "bursts run 2"),
+            ("wait", 120, "bursts run 3"), ("bursts", 1800, "bursts run 3")])
+        self.assertEqual(self.phases[1][4], 2200000)
+        start = lt.read_events(self.run.dir)[0]
+        self.assertEqual((start["repeat"], start["uptime"], start["phases"][2]),
+                         (3, 120, "bursts run 3"))
+
+    def test_repeat_passes_idle_on(self):
+        self.assertEqual(lt.main(["repeat", "--times", "3", "--phase", "bursts", "--minutes",
+                                  "30", "--uptime", "120", "--idle", "wfi"]), 0)
+        self.assertEqual([p[7] for p in self.phases if p[0] == "bursts"], ["wfi"] * 3)
+        self.assertEqual(self.run.idle_writes, [
+            "cpu0/state1=1,cpu1/state1=1,cpu2/state1=1,cpu3/state1=1",
+            "cpu0/state1=0,cpu1/state1=0,cpu2/state1=0,cpu3/state1=0"])
+        self.assertFalse(any(info["disable"] for states in self.run.cpuidle.values()
+                             for info in states.values()))
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["idle"], "wfi")
+        self.assertEqual([e["kind"] for e in events if e["kind"].startswith("idle-")],
+                         ["idle-set", "idle-restored"])
+        self.phases.clear()
+        self.assertEqual(lt.main(["run", "--phase", "cpu"]), 0)
+        self.assertIsNone(self.phases[0][7])
+        sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            with self.assertRaises(SystemExit):
+                lt.main(["run", "--idle", "deep"])
+        finally:
+            sys.stderr.close()
+            sys.stderr = old
+
+    def test_repeat_passes_idle_cpus_on(self):
+        self.assertEqual(lt.main(["repeat", "--times", "2", "--phase", "bursts", "--uptime",
+                                  "120", "--idle", "wfi", "--idle-cpus", "0-1"]), 0)
+        self.assertEqual(self.run.idle_writes, ["cpu0/state1=1,cpu1/state1=1",
+                                                "cpu0/state1=0,cpu1/state1=0"])
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["idle_cpus"], "0-1")
+        self.assertIn("repeat, 2 runs, --uptime 120 --idle wfi --idle-cpus 0-1:\n",
+                      lt.summary(self.run.dir))
+        sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            self.assertEqual(lt.main(["run", "--phase", "cpu", "--idle-cpus", "0-1"]), 1)
+            with self.assertRaises(SystemExit):
+                lt.main(["run", "--idle", "wfi", "--idle-cpus", "x"])
+        finally:
+            sys.stderr.close()
+            sys.stderr = old
+        self.assertIn("--idle-cpus needs --idle wfi", (self.dir / "stderr").read_text())
+
+    def test_repeat_passes_latency_on(self):
+        self.assertEqual(lt.main(["repeat", "--times", "2", "--phase", "bursts", "--uptime",
+                                  "120", "--latency", "5000"]), 0)
+        self.assertEqual(len(self.run.holders), 1)
+        self.assertTrue(self.run.holders[0].killed)
+        events = lt.read_events(self.run.dir)
+        self.assertEqual(events[0]["latency"], 5000)
+        self.assertEqual([e["kind"] for e in events if e["kind"].startswith("latency")],
+                         ["latency-set", "latency-released"])
+        text = lt.summary(self.run.dir)
+        self.assertIn("CPU latency limit (--latency 5000): held, reads 5000 us\n", text)
+        self.assertIn("repeat, 2 runs, --uptime 120 --latency 5000:\n", text)
+
+    def test_run_waits_once(self):
+        self.assertEqual(lt.main(["run", "--phase", "cpu", "--phase", "bursts", "--uptime",
+                                  "3600"]), 0)
+        self.assertEqual([p[:3] for p in self.phases], [
+            ("wait", 3600, "cpu"), ("cpu", 1800, "cpu"), ("bursts", 1800, "bursts")])
+        self.phases.clear()
+        self.assertEqual(lt.main(["run", "--phase", "cpu"]), 0)
+        self.assertEqual([p[0] for p in self.phases], ["cpu"])
+
+    def test_freq_min_and_idle_phase(self):
+        self.assertEqual(lt.main(["run", "--phase", "idle", "--minutes", "10", "--freq",
+                                  "min"]), 0)
+        self.assertEqual(self.phases[0][:5], ("idle", 600, "idle", "min", "min"))
+        self.assertEqual(self.run.freq_writes[0], "policy0=355200:355200,"
+                                                  "policy6=355200:355200,"
+                                                  "policy12=355200:355200")
+        self.assertEqual(self.run.freq_writes[-1], "policy0=355200:3417600,"
+                                                   "policy6=355200:4032000,"
+                                                   "policy12=355200:4032000")
+        self.phases.clear()
+        self.assertEqual(lt.main(["run"]), 0)       # all phases but idle
+        self.assertEqual([p[0] for p in self.phases], ["cpu", "bursts", "gpu", "cpu+gpu"])
+
+    def test_run_sets_netconsole_and_restores_the_level(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts"]), 0)
+        self.assertEqual(self.run.netconsole_calls, [("on", "10.42.0.1", "6666", "8"),
+                                                     ("off", "4")])
+        self.assertEqual(self.run.printk, 4)
+        events = lt.read_events(self.run.dir)
+        on = next(e for e in events if e["kind"] == "netconsole-set")
+        self.assertEqual((on["why"], on["ok"], on["level"], on["level_before"]),
+                         ("start", True, 8, 4))
+        self.assertEqual(events[-1]["kind"], "netconsole-off")
+        self.assertIsNone(self.run.receiver)
+        self.assertIn("netconsole: enx020000000002 10.42.0.2 -> 10.42.0.1:6666, console log "
+                      "level 8 (was 4)\n", lt.summary(self.run.dir))
+
+    def test_netconsole_failure_stops_the_start(self):
+        old = FakeRun.netconsole_script
+        self.addCleanup(setattr, FakeRun, "netconsole_script", old)
+        FakeRun.netconsole_script = lambda run, *args: {"boot": BOOT_A, "level_before": 4,
+                                                        "error": "no ARP entry for 10.42.0.1"}
+        sys.stderr, err = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            self.assertEqual(lt.main(["run", "--phase", "bursts"]), 1)
+        finally:
+            sys.stderr.close()
+            sys.stderr = err
+        self.assertEqual(self.phases, [])
+        self.assertIn("netconsole: not set: no ARP entry for 10.42.0.1",
+                      lt.summary(self.run.dir))
+
+    def test_bad_combinations(self):
+        sys.stderr, old = open(self.dir / "stderr", "w"), sys.stderr
+        try:
+            self.assertEqual(lt.main(["run", "--freq", "max", "--cap", "2200000"]), 1)
+            self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--phase", "cpu",
+                                      "--minutes", "1", "--floor", "max"]), 1)
+            self.assertEqual(lt.main(["sweep", "--phase", "bursts", "--minutes", "1",
+                                      "--floor", "max,max"]), 1)
+            self.assertEqual(lt.main(["repeat", "--times", "0", "--phase", "bursts"]), 1)
+        finally:
+            sys.stderr.close()
+            sys.stderr = old
+        self.assertEqual(self.phases, [])
 
 
 class Summary(Folder):
@@ -172,6 +1142,8 @@ class Summary(Folder):
         run.kernel.flush()
         run.event("reset", phase="bursts", last_sample=run.last_time, boot_before=BOOT_A,
                   boot_after=BOOT_B, ssh_back_after_s=95)
+        run.event("pmic", phase="bursts", **lt.decode_pmic(
+            {"boot": BOOT_B, "raw": pon_raw(POWER_KEY_BOOT + UVLO_OFF + POWER_KEY_BOOT)}))
         run.phase = "bursts idle"
         run.take_sample(sample(boot=BOOT_B, mhz=800))
         run.event("phase-skipped", phase="gpu", reason="no Vulkan GPU device (vkmark -L)")
@@ -205,12 +1177,29 @@ class Summary(Folder):
         self.assertEqual(len(rows), 11)
         self.assertTrue(all(r[2] == BOOT_A for r in rows[1:]))
         self.assertEqual(rows[-1][rows[0].index("freq_policy0_mhz")], "1011")
-        kernel = bursts.split("last 50 kernel log lines:\n")[1].splitlines()
+        kernel = bursts.split("last 50 kernel log lines:\n")[1].split("  PMIC")[0].splitlines()
         kernel = [k for k in kernel if k.startswith("    ")]
         self.assertEqual(len(kernel), 50)
         self.assertTrue(kernel[0].endswith("line a10"))
         self.assertTrue(kernel[-1].endswith("line a59"))
         self.assertNotIn("Booting Linux", bursts)
+        pmic = bursts.split("  PMIC, last power-off or reset (read ")[1].splitlines()
+        self.assertEqual(pmic[1:5], [
+            "    reset trigger: PS_HOLD (PS_HOLD/MSM controlled shutdown) [0x0084]",
+            "    reset type: SHUTDOWN",
+            "    faults: FAULT_REASON1 UVLO (undervoltage lockout); FAULT_REASON2 RESTART_PON",
+            "    power-on trigger: KPDPWR_N (power key) [0x0087]"])
+
+    def test_reset_with_no_pmic_reading(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.phase = "cpu"
+        run.take_sample(sample())
+        run.close()
+        run.event("reset", phase="cpu", last_sample=run.last_time, boot_before=BOOT_A,
+                  boot_after=BOOT_B, ssh_back_after_s=40)
+        run.event("pmic", phase="cpu", boot=BOOT_B, error="no regmap")
+        self.assertIn("  PMIC: not read: no regmap\n", lt.summary(self.dir))
 
     def test_report_command_prints_the_summary(self):
         self.write_run()
@@ -243,6 +1232,314 @@ class Summary(Folder):
         self.assertNotIn("no reset", gpu)
         self.assertTrue(text.endswith("no SSH answer after 1 stop\n"))
 
+    def test_fixed_frequency(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.floor_spec = run.cap_spec = 3300000
+        run.event("start", phases=["cpu", "bursts"], minutes=30, kernel="7.4.0-rc5-test",
+                  boot_id=BOOT_A, floor=3300000, cap=3300000)
+        run.fix_freq("start")
+        run.phase = "cpu"
+        for mhz in [3225.6] * 3 + [902.4, 355.2, 3225.6] + [2208.0, 3225.6] * 11:
+            run.take_sample(sample(mhz=mhz, mhz6=3225.6, mhz12=3225.6))
+        run.phase = "bursts"
+        run.take_sample(sample(mhz=3225.6, mhz6=3225.6, mhz12=3225.6))
+        run.kernel.write(f"2026-11-30T19:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        run.event("reset", phase="bursts", last_sample=run.last_time, boot_before=BOOT_A,
+                  boot_after=BOOT_B, ssh_back_after_s=30)
+        run.event("kernel", phase="bursts", release="7.4.0-rc5-test", boot_id=BOOT_B)
+        run.event("pmic", phase="bursts", boot=BOOT_B, error="no regmap")
+        run.reboot()
+        run.fix_freq("reset")
+        run.restore_freq()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("kernel 7.4.0-rc5-test, phases cpu, bursts", text)
+        self.assertIn("CPU clock limits (--floor 3300000 --cap 3300000): policy0 fixed 3225.6 "
+                      "MHz, policy6 fixed 3225.6 MHz, policy12 fixed 3225.6 MHz\n", text)
+        self.assertIn("  limits before the run (min-max): policy0 355.2-3417.6 MHz", text)
+        self.assertIn("  limits restored at the end\n", text)
+        cpu = text.split("cpu: CPU sustained")[1].split("bursts: CPU bursts")[0]
+        self.assertIn("  left the limits: policy0 12 times, lowest 355 MHz\n", cpu)
+        listed = [line for line in cpu.splitlines() if line.startswith("    20")]
+        self.assertEqual(len(listed), 10)
+        self.assertRegex(listed[0], r"policy0 at 902 MHz \(fixed 3225.6 MHz\), back after \d+ s, "
+                                    r"lowest 355 MHz$")
+        self.assertIn("    and 2 more in events.log", cpu)
+        self.assertTrue(cpu.rstrip().endswith("no reset"))
+        bursts = text.split("bursts: CPU bursts")[1]
+        self.assertNotIn("left the limits", bursts)
+        self.assertIn("  kernel after the reset: 7.4.0-rc5-test\n", bursts)
+        self.assertIn("  clock limits written again: ok\n", bursts)
+
+    def test_runs_from_before_floor_and_cap(self):
+        fixed = {"policy0": 3417600, "policy6": 4032000}
+        before = {"policy0": [355200, 3417600], "policy6": [355200, 4032000]}
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["cpu"], minutes=30, kernel="k", boot_id=BOOT_A, freq="max")
+        run.event("freq-set", phase="start", why="start", freq="max", fixed_khz=fixed,
+                  before_khz=before, now_khz=before, ok=True)
+        run.phase = "cpu"
+        run.take_sample(sample(mhz=2630.4))
+        run.event("freq-left", phase="cpu", policy="policy0", n=1, at=run.last_time, mhz=2630.4,
+                  fixed_mhz=3417.6)
+        run.event("freq-restored", restored_khz=before, now_khz=before, ok=True)
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU clock limits (--freq max): policy0 fixed 3417.6 MHz, policy6 fixed "
+                      "4032.0 MHz\n", text)
+        self.assertIn("policy0 at 2630 MHz (fixed 3418 MHz), not back in this phase", text)
+
+    def test_sweep(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        floors = [355200, 1000000, 2208000, "max"]
+        labels = [f"bursts floor {f}" for f in floors]
+        run.event("start", phases=labels, minutes=10, kernel="7.4.0-test", boot_id=BOOT_A,
+                  floor=355200, cap=2208000, sweep="bursts", floors=floors)
+        run.floor_spec, run.cap_spec = 355200, 2208000
+        run.fix_freq("start")
+        run.kernel.write(f"2026-11-30T19:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        for n, (label, floor) in enumerate(zip(labels[:3], floors)):
+            if n:
+                run.floor_spec = floor
+                run.fix_freq("step")
+            run.phase = label
+            started = f"2026-11-30T19:{n}0:00Z"
+            with open(self.dir / "events.log", "a") as events:
+                events.write(f'{started} phase-start {{"phase": "{label}", "seconds": 600}}\n')
+            run.take_sample(sample(mhz=2208.0, mhz6=2188.8, mhz12=2188.8))
+            if n == 0:
+                run.event("reset", phase=label, last_sample="2026-11-30T19:00:13Z",
+                          boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+                run.event("reset", phase=label + " idle", last_sample="2026-11-30T19:11:00Z",
+                          boot_before=BOOT_B, boot_after=BOOT_A, ssh_back_after_s=30)
+            if n == 1:
+                run.event("streams-stopped", phase=label + " idle",
+                          last_sample="2026-11-30T19:10:42Z", boot_id=BOOT_A)
+                run.event("reset", phase=label + " idle", last_sample="2026-11-30T19:10:42Z",
+                          boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+        run.restore_freq()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU clock limits (--floor 355200,1000000,2208000,max --cap 2208000): "
+                      "per step below\n", text)
+        self.assertIn("bursts floor 1000000: CPU bursts, floor 1000000\n  limits: policy0 "
+                      "floor 902.4 MHz, cap 2208.0 MHz, policy6 floor 883.2 MHz, cap 2188.8 MHz",
+                      text)
+        self.assertIn("bursts floor 2208000: CPU bursts, floor 2208000\n  limits: policy0 "
+                      "fixed 2208.0 MHz", text)
+        self.assertIn("bursts floor max: CPU bursts, floor max\n  not run\n", text)
+        sweep = text.split("sweep of bursts, cap 2208000:\n")[1]
+        self.assertEqual(sweep.splitlines()[:6], [
+            "  floor 355200: 2 resets, first 13 s after the step started",
+            "  floor 1000000: 1 reset, first 42 s after the step started in the idle",
+            "  floor 2208000: no reset",
+            "  floor max: not run",
+            "lowest floor with no reset: 2208000",
+            ""])
+
+    def test_repeat(self):
+        run = lt.Run(self.dir, "tester")
+        labels = ["bursts run 1", "bursts run 2", "bursts run 3"]
+        run.event("start", phases=labels, minutes=30, kernel="k", boot_id=BOOT_A, cap=2200000,
+                  uptime=120, repeat=3)
+        run.close()
+        with open(self.dir / "events.log", "a") as events:
+            for line in (
+                    '2026-12-01T10:00:00Z reboot-asked {"phase": "bursts run 1 wait", '
+                    '"uptime_s": 4000.0, "wanted_s": 120}',
+                    '2026-12-01T10:00:40Z reboot {"phase": "bursts run 1 wait", "last_sample": '
+                    '"2026-12-01T10:00:05Z", "uptime_s": 4005.0, "boot_before": "a", '
+                    '"boot_after": "b", "ssh_back_after_s": 35}',
+                    '2026-12-01T10:02:00Z phase-start {"phase": "bursts run 1", "seconds": 1800, '
+                    '"uptime_s": 121.4}',
+                    '2026-12-01T10:02:15Z reset {"phase": "bursts run 1", "last_sample": '
+                    '"2026-12-01T10:02:13Z", "uptime_s": 134.0, "boot_before": "b", '
+                    '"boot_after": "c", "ssh_back_after_s": 30}',
+                    '2026-12-01T10:03:30Z reset {"phase": "bursts run 2 wait", "last_sample": '
+                    '"2026-12-01T10:03:20Z", "uptime_s": 52.0, "boot_before": "c", '
+                    '"boot_after": "d", "ssh_back_after_s": 30}',
+                    '2026-12-01T10:05:00Z phase-start {"phase": "bursts run 2", "seconds": 1800, '
+                    '"uptime_s": 120.2}',
+                    '2026-12-01T10:37:00Z phase-start {"phase": "bursts run 3", "seconds": 1800, '
+                    '"uptime_s": 123.0}',
+                    '2026-12-01T10:38:40Z reset {"phase": "bursts run 3", "last_sample": '
+                    '"2026-12-01T10:38:30Z", "uptime_s": 213.0, "boot_before": "e", '
+                    '"boot_after": "f", "ssh_back_after_s": 30}',
+                    '2026-12-01T10:40:40Z reset {"phase": "bursts run 3 idle", "last_sample": '
+                    '"2026-12-01T10:40:30Z", "uptime_s": 95.0, "boot_before": "f", '
+                    '"boot_after": "g", "ssh_back_after_s": 30}'):
+                events.write(line + "\n")
+        text = lt.summary(self.dir)
+        repeat = text.split("repeat, 3 runs, --cap 2200000 --uptime 120:\n")[1].splitlines()
+        self.assertEqual(repeat[:5], [
+            "  run 1: started at uptime 121 s; reset 13 s after the start (uptime 134 s)",
+            "  run 2: started at uptime 120 s; no reset",
+            "  run 3: started at uptime 123 s; reset 90 s after the start (uptime 213 s); reset "
+            "210 s after the start in the idle (uptime 95 s)",
+            "2 of 3 runs reset; median time to the first reset 52 s; uptime at each reset: "
+            "134 s, 213 s, 95 s",
+            "resets while waiting for the uptime: 1 (uptime 52 s)"])
+        run1 = text.split("bursts run 1: CPU bursts, run 1\n")[1].split("bursts run 2:")[0]
+        self.assertIn("  started at uptime 121 s\n", run1)
+        self.assertIn("  rebooted for --uptime at 2026-12-01T10:00:40Z (uptime 4005 s), SSH back "
+                      "after 35 s\n", run1)
+        self.assertIn("RESET in bursts run 1: last sample 2026-12-01T10:02:13Z at uptime 134 s, "
+                      "boot ID b -> c", run1)
+        run2 = text.split("bursts run 2: CPU bursts, run 2\n")[1].split("bursts run 3:")[0]
+        self.assertIn("RESET in bursts run 2 wait", run2)
+        self.assertNotIn("no reset", run2)
+
+    def test_idle_wfi(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        labels = ["bursts run 1", "bursts run 2"]
+        run.event("start", phases=labels, minutes=30, kernel="k", boot_id=BOOT_A, uptime=120,
+                  idle="wfi", repeat=2)
+        run.cpuidle["cpu2"]["state1"]["disable"] = 1
+        run.idle_spec = "wfi"
+        run.fix_idle("start")
+        run.kernel.write(f"2026-12-01T10:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        run.phase = labels[0]
+        run.read_idle_usage()                           # each read: 40 WFI entries
+        run.event("phase-start", phase=labels[0], seconds=1800, uptime_s=121.0)
+        run.take_sample(sample())
+        run.event("reset", phase=labels[0], last_sample=run.last_time, uptime_s=134.0,
+                  boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+        run.reboot()
+        run.fix_idle("reset")
+        run.phase = labels[0] + " idle"
+        run.read_idle_usage()
+        run.phase = labels[1]
+        run.read_idle_usage()
+        run.event("phase-start", phase=labels[1], seconds=1800, uptime_s=120.0)
+        run.cpuidle["cpu0"]["state1"]["usage"] = 3      # a CPU in a disabled state
+        run.phase = labels[1] + " idle"
+        run.read_idle_usage()
+        run.restore_idle()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU idle states (--idle wfi): disabled state1 cpu-sleep-0 on 4 CPUs\n"
+                      "  CPU groups: policy0 (CPUs 0-1) WFI only, policy2 (CPUs 2-3) WFI only\n"
+                      "  idle states disabled before the run: cpu2 state1\n"
+                      "  idle states restored at the end\n", text)
+        run1 = text.split("bursts run 1: CPU bursts, run 1\n")[1].split("bursts run 2:")[0]
+        self.assertIn("  idle state entries, all CPUs: state0 WFI 40, state1 cpu-sleep-0 "
+                      "(disabled) 0; not counted before a reset\n", run1)
+        self.assertIn("  idle states written again: ok\n", run1)
+        run2 = text.split("bursts run 2: CPU bursts, run 2\n")[1]
+        self.assertIn("  idle state entries, all CPUs: state0 WFI 40, state1 cpu-sleep-0 "
+                      "(disabled) 3\n"
+                      "  idle state entries, policy0 (CPUs 0-1): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 3\n"
+                      "  idle state entries, policy2 (CPUs 2-3): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 0\n", run2)
+        self.assertIn("repeat, 2 runs, --uptime 120 --idle wfi:\n", text)
+
+    def test_idle_cpus_groups(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  idle="wfi", idle_cpus="1-3")
+        run.idle_spec, run.idle_cpus = "wfi", [1, 2, 3]
+        run.fix_idle("start")
+        run.phase = "bursts"
+        run.read_idle_usage()
+        run.phase = "bursts idle"
+        run.read_idle_usage()
+        run.restore_idle()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("CPU idle states (--idle wfi): disabled state1 cpu-sleep-0 on 3 CPUs "
+                      "(--idle-cpus 1-3)\n"
+                      "  CPU groups: policy0 (CPUs 0-1) WFI only on 1 of 2 CPUs, "
+                      "policy2 (CPUs 2-3) WFI only\n", text)
+        self.assertIn("  idle state entries, all CPUs: state0 WFI 40, state1 cpu-sleep-0 "
+                      "(disabled) 10\n"
+                      "  idle state entries, policy0 (CPUs 0-1): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 10\n"
+                      "  idle state entries, policy2 (CPUs 2-3): state0 WFI 20, state1 "
+                      "cpu-sleep-0 (disabled) 0\n", text)
+        run = FakeRun(self.dir / "two", [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  idle="wfi", idle_cpus="2-3")
+        run.idle_spec, run.idle_cpus = "wfi", [2, 3]
+        run.fix_idle("start")
+        run.close()
+        self.assertIn("  CPU groups: policy0 (CPUs 0-1) idle states as before, "
+                      "policy2 (CPUs 2-3) WFI only\n", lt.summary(self.dir / "two"))
+
+    def test_domain_entries_and_bootstatus(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  latency=5000)
+        run.latency_us = 5000
+        run.hold_latency("start")
+        run.kernel.write(f"2026-12-01T10:00:00Z === dmesg boot_id={BOOT_A}\n")
+        run.kernel.flush()
+        run.phase = "bursts"
+        run.read_domains()
+        run.event("phase-start", phase="bursts", seconds=1800, uptime_s=121.0)
+        run.read_domains()
+        run.take_sample(sample())
+        run.event("reset", phase="bursts", last_sample=run.last_time, uptime_s=134.0,
+                  boot_before=BOOT_A, boot_after=BOOT_B, ssh_back_after_s=30)
+        run.reboot()
+        run.watchdog = "0"
+        run.read_bootstatus()
+        run.hold_latency("reset")
+        run.read_domains()
+        run.phase = "bursts idle"
+        run.read_domains()
+        run.release_latency()
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("  domain idle entries (0 s counted): system cluster-ss3 0 (? /s, "
+                      "rejected 2), cpu-cluster0 cluster-cl5 10 (? /s, rejected 2), "
+                      "cpu-cluster1 cluster-cl5 10 (? /s, rejected 2); not counted across a "
+                      "reset\n", text)
+        self.assertIn("  latency limit held again: ok\n"
+                      "  watchdog bootstatus: 0 (not the watchdog)\n", text)
+        run.event("domain-usage", phase="cpu", error="pm_genpd on the laptop failed")
+        self.assertEqual(lt.domain_usage_lines(lt.read_events(self.dir), ("cpu",)), [])
+
+    def test_domain_state_names(self):
+        run = FakeRun(self.dir, [BOOT_A])
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A)
+        run.phase = "bursts"
+        run.read_domains()
+        run.read_domains()
+        text = lt.summary(self.dir)
+        self.assertIn("domain idle states: system cluster-ss3; cpu-cluster0 cluster-cl5; "
+                      "cpu-cluster1 cluster-cl5\n", text)
+        self.assertNotIn("DIFFERENT", text)
+        cl4 = {"name": "cluster-cl4", "usage": 0, "rejected": 0}
+        for n in range(2):
+            states = run.genpd[f"power-domain-cpu-cluster{n}"]
+            states["S1"] = states["S0"]
+            states["S0"] = dict(cl4)
+        run.phase = "bursts idle"
+        run.read_domains()
+        run.close()
+        events = lt.read_events(self.dir)
+        lines = lt.domain_names_lines(events)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1], f"  DIFFERENT at {events[-1]['time']} (bursts idle): "
+                         "system cluster-ss3; cpu-cluster0 cluster-cl4, cluster-cl5; "
+                         "cpu-cluster1 cluster-cl4, cluster-cl5")
+        run.event("domain-usage", phase="cpu", error="pm_genpd on the laptop failed")
+        self.assertEqual(len(lt.domain_names_lines(lt.read_events(self.dir))), 2)
+        self.assertEqual(lt.domain_names_lines([]), [])
+
+    def test_idle_not_set(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A,
+                  idle="wfi")
+        run.event("idle-set", phase="start", why="start", error="cpuidle on the laptop failed")
+        run.close()
+        self.assertIn("CPU idle states (--idle wfi): not set: cpuidle on the laptop failed\n",
+                      lt.summary(self.dir))
+
     def test_no_reset(self):
         run = lt.Run(self.dir, "tester")
         run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
@@ -251,6 +1548,646 @@ class Summary(Folder):
         run.close()
         text = lt.summary(self.dir)
         self.assertTrue(text.endswith("no reset in the load test\n"))
+
+
+class FreqMin(unittest.TestCase):
+    def test_min_spec(self):
+        self.assertEqual(lt.freq_spec("min"), "min")
+        self.assertEqual(lt.floor_list("min,1000000,max"), ["min", 1000000, "max"])
+        self.assertEqual(lt.fixed_freq("min", cpufreq()["policy0"]), 355200)
+        self.assertEqual(lt.fixed_freq("max", cpufreq()["policy6"]), 4032000)
+        with self.assertRaises(lt.argparse.ArgumentTypeError):
+            lt.freq_spec("lowest")
+
+
+class IdlePhase(Folder):
+    def test_idle_phase_runs_no_load(self):
+        out = self.dir / "out"
+        old = sys.stdout
+        sys.stdout = open(out, "w")
+        try:
+            self.assertEqual(lt.laptop_load("idle", 0.2, "-"), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = old
+        self.assertEqual(out.read_text(), "started no load\nfinished\n")
+        self.assertEqual(lt.phase_title("idle run 1"), "Idle, run 1")
+
+
+def write_events(folder, lines):
+    """events.log from (time, kind, data) with chosen times."""
+    with open(Path(folder) / "events.log", "w") as events:
+        for when, kind, data in lines:
+            events.write(f"{when} {kind} {json.dumps(data)}\n")
+
+
+def domains(cl4, ss3=0):
+    """A domain reading with cl4 entries on each of two clusters."""
+    out = {"power-domain-system": {"S0": {"name": "cluster-ss3", "usage": ss3, "rejected": 0}}}
+    for n in range(2):
+        out[f"power-domain-cpu-cluster{n}"] = {"S0": {"name": "cluster-cl4", "usage": cl4 * (n + 1),
+                                                      "rejected": 1}}
+    return out
+
+
+class DomainRate(Folder):
+    def test_entries_per_second_load_and_idle(self):
+        write_events(self.dir, [
+            ("2026-12-04T10:00:00Z", "start", {"phases": ["bursts"], "minutes": 30,
+                                               "kernel": "k", "boot_id": BOOT_A}),
+            ("2026-12-04T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(1000)}),
+            ("2026-12-04T10:00:00Z", "phase-start", {"phase": "bursts", "seconds": 1800}),
+            ("2026-12-04T10:30:00Z", "phase-end", {"phase": "bursts", "result": "done"}),
+            ("2026-12-04T10:30:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(1000 + 1800 * 50),
+                                                      "at": "phase-end"}),
+            ("2026-12-04T10:32:00Z", "domain-usage", {"phase": "bursts idle", "boot": BOOT_A,
+                                                      "domains": domains(91000 + 120 * 200)})])
+        lines = lt.domain_usage_lines(lt.read_events(self.dir), ("bursts", "bursts idle"))
+        self.assertEqual(lines, [
+            "  domain idle entries (1800 s counted): system cluster-ss3 0 (0.0/s, rejected 0), "
+            "cpu-cluster0 cluster-cl4 90000 (50/s, rejected 0), cpu-cluster1 cluster-cl4 "
+            "180000 (100/s, rejected 0)",
+            "  domain idle entries in the idle after it (120 s counted): system cluster-ss3 0 "
+            "(0.0/s, rejected 0), cpu-cluster0 cluster-cl4 24000 (200/s, rejected 0), "
+            "cpu-cluster1 cluster-cl4 48000 (400/s, rejected 0)"])
+
+    def test_phase_cut_short_by_a_reset(self):
+        write_events(self.dir, [
+            ("2026-12-04T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(0)}),
+            ("2026-12-04T10:01:15Z", "streams-stopped", {"phase": "bursts"}),
+            ("2026-12-04T10:01:16Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(9700 * 70),
+                                                      "at": "last-reading",
+                                                      "read_at": "2026-12-04T10:01:10Z"}),
+            ("2026-12-04T10:02:00Z", "reset", {"phase": "bursts"}),
+            ("2026-12-04T10:02:05Z", "domain-usage", {"phase": "bursts", "boot": BOOT_B,
+                                                      "domains": domains(5000)}),
+            ("2026-12-04T10:02:05Z", "domain-usage", {"phase": "bursts", "boot": BOOT_B,
+                                                      "domains": domains(5000),
+                                                      "at": "phase-end"}),
+            ("2026-12-04T10:04:05Z", "domain-usage", {"phase": "bursts idle", "boot": BOOT_B,
+                                                      "domains": domains(5000 + 120 * 100)})])
+        lines = lt.domain_usage_lines(lt.read_events(self.dir), ("bursts", "bursts idle"))
+        self.assertEqual(lines[0], "  domain idle entries (70 s counted): system cluster-ss3 0 "
+                         "(0.0/s, rejected 0), cpu-cluster0 cluster-cl4 679000 (9700/s, "
+                         "rejected 0), cpu-cluster1 cluster-cl4 1358000 (19400/s, rejected 0); "
+                         "not counted across a reset")
+        self.assertIn("cpu-cluster0 cluster-cl4 12000 (100/s, rejected 0)", lines[1])
+
+    def test_runs_without_a_phase_end_reading_get_one_line(self):
+        write_events(self.dir, [
+            ("2026-12-04T10:00:00Z", "domain-usage", {"phase": "bursts", "boot": BOOT_A,
+                                                      "domains": domains(0)}),
+            ("2026-12-04T10:32:00Z", "domain-usage", {"phase": "bursts idle", "boot": BOOT_A,
+                                                      "domains": domains(1920 * 10)})])
+        self.assertEqual(lt.domain_usage_lines(lt.read_events(self.dir),
+                                               ("bursts", "bursts idle")),
+                         ["  domain idle entries (1920 s counted): system cluster-ss3 0 (0.0/s, "
+                          "rejected 0), cpu-cluster0 cluster-cl4 19200 (10/s, rejected 0), "
+                          "cpu-cluster1 cluster-cl4 38400 (20/s, rejected 0)"])
+
+
+def quick_watch(test):
+    """Short stalls and sleeps for watch() in a test."""
+    old = lt.STALL, lt.WAIT_SSH, lt.time.sleep
+    lt.STALL, lt.WAIT_SSH = 0.2, 1
+    lt.time.sleep = lambda s: old[2](min(s, 0.05))
+    test.addCleanup(lambda: setattr(lt, "STALL", old[0]) or setattr(lt, "WAIT_SSH", old[1])
+                    or setattr(lt.time, "sleep", old[2]))
+
+
+class DomainStream(Folder):
+    def setUp(self):
+        super().setUp()
+        quick_watch(self)
+
+    def feed(self, run, boot, count):
+        for _ in range(count):
+            run.take_sample(sample(boot=boot))
+
+    def test_last_reading_before_a_reset_is_recorded(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.phase = "bursts"
+        run.read_domains()
+        self.feed(run, BOOT_A, 2)
+        stream = {"boot": BOOT_A, "domains": domains(700)}
+        run.domain_last = ("2026-12-04T10:01:10Z", time.monotonic(), stream)
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "domain-usage", "streams-stopped", "domain-usage", "reset", "kernel", "pmic",
+            "watchdog", "domain-usage"])
+        last = events[2]
+        self.assertEqual((last["phase"], last["boot"], last["at"], last["read_at"]),
+                         ("bursts", BOOT_A, "last-reading", "2026-12-04T10:01:10Z"))
+        self.assertEqual(last["domains"], stream["domains"])
+
+    def test_older_or_other_boot_readings_are_not_recorded(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.phase = "bursts"
+        run.domain_last = ("2026-12-04T10:01:10Z", time.monotonic(),
+                           {"boot": BOOT_A, "domains": domains(1)})
+        run.read_domains()                  # newer than the stream's reading
+        run.last_domains("bursts", BOOT_A)
+        run.domain_last = ("2026-12-04T10:01:20Z", time.monotonic(),
+                           {"boot": BOOT_B, "domains": domains(1)})
+        run.last_domains("bursts", BOOT_A)
+        self.assertEqual([e.get("at") for e in lt.read_events(self.dir)], [None])
+
+    def test_genpd_stream_prints_until_the_pipe_breaks(self):
+        printed = []
+        old_read, old_sleep = lt.laptop_genpd_read, lt.time.sleep
+        self.addCleanup(setattr, lt, "laptop_genpd_read", old_read)
+        lt.laptop_genpd_read = lambda: {"boot": BOOT_A, "domains": {}}
+
+        def sleep(seconds):
+            printed.append(seconds)
+            if len(printed) == 3:
+                raise BrokenPipeError
+        lt.time.sleep = sleep
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            self.assertEqual(lt.laptop_genpd(["10"]), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+            lt.time.sleep = old_sleep
+        self.assertEqual(printed, [10.0, 10.0, 10.0])
+        self.assertEqual(len((self.dir / "out").read_text().splitlines()), 3)
+
+
+ARP_TABLE = """IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.1         0x1         0x2         52:54:00:00:00:01     *        wlan0
+10.42.0.1        0x1         0x2         02:00:00:00:00:01     *        enx020000000002
+10.42.0.9        0x1         0x0         00:00:00:00:00:00     *        enx020000000002
+"""
+
+
+class Netconsole(Folder):
+    def test_configfs_settings(self):
+        self.assertEqual(lt.netconsole_settings("enx020000000002", "10.42.0.2", "10.42.0.1",
+                                                "02:00:00:00:00:01", 6666), [
+            ("dev_name", "enx020000000002"), ("local_ip", "10.42.0.2"),
+            ("remote_ip", "10.42.0.1"), ("remote_mac", "02:00:00:00:00:01"),
+            ("remote_port", "6666")])
+        self.assertNotIn("remote_mac", dict(lt.netconsole_settings("usb0", "a", "b", None, 1)))
+        self.assertEqual(lt.arp_entry(ARP_TABLE, "10.42.0.1"),
+                         ("enx020000000002", "02:00:00:00:00:01"))
+        self.assertIsNone(lt.arp_entry(ARP_TABLE, "10.42.0.9"))     # incomplete entry
+        self.assertIsNone(lt.arp_entry(ARP_TABLE, "10.42.0.7"))
+
+    def laptop(self, *argv):
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            self.assertEqual(lt.laptop_netconsole(list(argv)), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+        return json.loads((self.dir / "out").read_text())
+
+    def test_laptop_sets_and_removes_the_target(self):
+        root, printk, arp, kmsg = (self.dir / "netconsole", self.dir / "printk",
+                                   self.dir / "arp", self.dir / "kmsg")
+        root.mkdir()
+        printk.write_text("4\t4\t1\t7\n")
+        arp.write_text(ARP_TABLE.replace("10.42.0.1 ", "127.0.0.1 "))
+        modprobe = []
+        for name, value in (("NETCONSOLE", root), ("PRINTK", printk), ("ARP", arp),
+                            ("KMSG", kmsg)):
+            self.addCleanup(setattr, lt, name, getattr(lt, name))
+            setattr(lt, name, value)
+        self.addCleanup(setattr, lt.subprocess, "run", lt.subprocess.run)
+        lt.subprocess.run = lambda argv, **k: modprobe.append(argv) or type(
+            "Done", (), {"returncode": 0, "stdout": ""})()
+        reading = self.laptop("on", "127.0.0.1", "6666", "8")
+        self.assertNotIn("error", reading)
+        self.assertEqual(modprobe, [["modprobe", "netconsole"]])
+        target = root / "load"
+        self.assertEqual({f.name: f.read_text() for f in target.iterdir()}, {
+            "dev_name": "enx020000000002", "local_ip": "127.0.0.1", "remote_ip": "127.0.0.1",
+            "remote_mac": "02:00:00:00:00:01", "remote_port": "6666", "enabled": "1"})
+        self.assertEqual((reading["level_before"], reading["level"], reading["enabled"]),
+                         (4, 8, True))
+        self.assertEqual(kmsg.read_text(), "load-test: netconsole to 127.0.0.1:6666\n")
+        self.assertEqual(printk.read_text(), "8")
+        for f in target.iterdir():          # configfs removes the attributes with the folder
+            f.unlink()
+        reading = self.laptop("off", "4")
+        self.assertEqual((reading["level_before"], reading["level"]), (8, 4))
+        self.assertFalse(target.exists())
+        arp.write_text("")
+        self.assertEqual(self.laptop("on", "127.0.0.1", "6666", "8")["error"],
+                         "no ARP entry for 127.0.0.1")
+
+    def test_reset_sets_netconsole_again(self):
+        quick_watch(self)
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.start_receiver()
+        run.netconsole_on("start", BOOT_A)
+        run.phase = "bursts"
+        run.take_sample(sample())
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        run.netconsole_off()
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], [
+            "netconsole-set", "streams-stopped", "reset", "kernel", "pmic", "watchdog",
+            "netconsole-set", "domain-usage", "netconsole-off"])
+        self.assertEqual((events[6]["why"], events[6]["ok"]), ("reset", True))
+        self.assertEqual(run.netconsole_calls[-1], ("off", "4"))
+        self.assertEqual([line.split(" ", 1)[1] for line in
+                          (self.dir / "netconsole.log").read_text().splitlines()],
+                         [f"=== netconsole boot_id={BOOT_A}", f"=== netconsole boot_id={BOOT_B}"])
+
+    def test_datagrams_become_lines(self):
+        out = self.dir / "net.log"
+        with open(out, "w") as file:
+            log = lt.NetconsoleLog(file)
+            self.assertEqual(log.feed(b"[  1.0] one\n[  1.1] tw", "T1"), ["[  1.0] one"])
+            self.assertEqual(log.feed(b"o\n", "T2"), ["[  1.1] two"])
+            log.feed(b"[  1.2] three", "T3")
+            log.flush()
+            log.feed(b"", "T4")
+        self.assertEqual(out.read_text(), "T1 [  1.0] one\nT1 [  1.1] two\nT3 [  1.2] three\n")
+
+    def test_receiver_writes_what_arrives(self):
+        run = self.run_of(lt.Run(self.dir, "tester"))
+        old = lt.LAPTOP
+        self.addCleanup(setattr, lt, "LAPTOP", old)
+        lt.LAPTOP = "127.0.0.1"
+        port = lt.NETCONSOLE_PORT
+        self.addCleanup(setattr, lt, "NETCONSOLE_PORT", port)
+        probe = lt.socket.socket(lt.socket.AF_INET, lt.socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        lt.NETCONSOLE_PORT = probe.getsockname()[1]
+        probe.close()
+        run.start_receiver()
+        sender = lt.socket.socket(lt.socket.AF_INET, lt.socket.SOCK_DGRAM)
+        crashes = []
+        run.kernel_line = crashes.append
+        sender.sendto(b"[ 5.0] hello\n", ("127.0.0.1", lt.NETCONSOLE_PORT))
+        sender.close()
+        deadline = time.monotonic() + 5
+        while "hello" not in (self.dir / "netconsole.log").read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        run.stop_receiver()
+        self.assertTrue((self.dir / "netconsole.log").read_text().endswith(" [ 5.0] hello\n"))
+        self.assertEqual(crashes, ["[ 5.0] hello"])      # every line goes to the crash trigger
+
+    def test_lines_shown_before_a_reset(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["bursts"], minutes=30, kernel="k", boot_id=BOOT_A)
+        run.event("netconsole-set", phase="start", why="start", ok=True, boot=BOOT_A,
+                  level_before=4, level=8, enabled=True,
+                  settings={"dev_name": "usb", "local_ip": "10.42.0.2",
+                            "remote_ip": "10.42.0.1", "remote_port": "6666"})
+        run.phase = "bursts"
+        run.take_sample(sample())
+        with open(self.dir / "netconsole.log", "w") as log:
+            log.write(f"2026-12-04T10:00:00Z === netconsole boot_id={BOOT_A}\n")
+            for n in range(30):
+                log.write(f"2026-12-04T10:01:{n:02d}Z [ {n}.0] line {n}\n")
+            log.write(f"2026-12-04T10:03:00Z === netconsole boot_id={BOOT_B}\n")
+            log.write("2026-12-04T10:03:01Z [ 9.0] load-test: netconsole to 10.42.0.1:6666\n")
+        run.event("reset", phase="bursts", last_sample=run.last_time, boot_before=BOOT_A,
+                  boot_after=BOOT_B, ssh_back_after_s=40)
+        run.event("netconsole-set", phase="bursts", why="reset", ok=False,
+                  error="no ARP entry for 10.42.0.1")
+        run.close()
+        text = lt.summary(self.dir)
+        shown = text.split("  last 20 netconsole lines:\n", 1)[1].split("\n  kernel after")[0]
+        self.assertEqual(shown.splitlines(), [f"    2026-12-04T10:01:{n:02d}Z [ {n}.0] line {n}"
+                                              for n in range(10, 30)])
+        self.assertIn("  netconsole set again: failed: no ARP entry for 10.42.0.1\n", text)
+
+
+class Dumps(Folder):
+    def test_crash_trigger(self):
+        self.assertEqual(lt.crashed("[  190.1] remoteproc remoteproc1: crash detected in adsp: "
+                                    "type fatal error"), "adsp")
+        self.assertEqual(lt.crashed("2026-12-03T05:34:36Z [ 1.0] remoteproc remoteproc2: "
+                                    "crash detected in cdsp: type watchdog"), "cdsp")
+        self.assertIsNone(lt.crashed("[ 1.0] qcom_q6v5_pas: TZ force stop"))
+        self.assertIsNone(lt.crashed("[ 1.0] remoteproc remoteproc0: recovering soccp"))
+
+    def dumping_run(self, present):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.boot, run.phase = BOOT_A, "bursts"
+        run.devcd_names = lambda: list(present)
+        copied = []
+
+        def copy(devcd, path):
+            copied.append(devcd)
+            path.write_bytes(b"x" * 1000)
+            return 1000
+        run.copy_devcd = copy
+        old = lt.DUMP_GAP
+        self.addCleanup(setattr, lt, "DUMP_GAP", old)
+        lt.DUMP_GAP = 0.01
+        return run, copied
+
+    def test_crash_copies_every_dump_once(self):
+        run, copied = self.dumping_run(["devcd1", "devcd2"])
+        line = "[ 190.1] remoteproc remoteproc1: crash detected in adsp: type fatal error"
+        run.copy_dumps("adsp", line, BOOT_A, "bursts")
+        run.copy_dumps("cdsp", line.replace("adsp", "cdsp"), BOOT_A, "bursts")
+        self.assertEqual(copied, ["devcd1", "devcd2"])
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], ["crash", "dumps", "crash", "dumps"])
+        self.assertEqual(sorted(n.split("-adsp-")[1] for n in events[1]["saved"]),
+                         ["devcd1.bin", "devcd2.bin"])
+        self.assertEqual(len(list((self.dir / "dumps").iterdir())), 2)
+        lines = lt.crash_lines(events, ("bursts", "bursts idle"))
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith(f"  crash detected in adsp at {events[0]['time']}: "
+                                            "dump saved: dumps/"))
+        self.assertIn("-adsp-devcd2.bin 1000 B", lines[0])
+        self.assertEqual(lines[1], f"  crash detected in cdsp at {events[2]['time']}: "
+                                   "no dump saved")
+
+    def test_no_dump_appears(self):
+        run, copied = self.dumping_run([])
+        run.copy_dumps("soccp", "crash detected in soccp: type fatal error", BOOT_A, "bursts")
+        self.assertEqual(copied, [])
+        self.assertEqual(lt.read_events(self.dir)[-1]["saved"], {})
+
+    def test_kernel_line_triggers_once_per_line(self):
+        run, copied = self.dumping_run(["devcd0"])
+        started = []
+        run.copy_dumps = lambda *args: started.append(args)
+        line = "[ 190.1] remoteproc remoteproc1: crash detected in adsp: type fatal error"
+        run.kernel_line("[ 190.0] qcom_q6v5_pas: TZ force stop")
+        run.kernel_line(line)
+        run.kernel_line(line)           # the same line again after the stream restarts
+        deadline = time.monotonic() + 2
+        while not started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(started, [("adsp", line, BOOT_A, "bursts")])
+
+
+def tz_area(cpus=4, counter=100, resets=1, text="", position=32, ring_len=512, irq=7,
+            ring=None):
+    """A made-up TZ log area: a tzdbg_t header, a 64-bit boot table, the reset table, an
+    interrupt table of 32 slots with 32-bit counts for 8 CPUs, and a ring buffer that text
+    was written into as TZ writes it (wrapping at ring_len), or the bytes ring."""
+    data = bytearray(lt.TZ_LOG_SIZE)
+    vmid = 44
+    boot = vmid + 16 * 8
+    reset = boot + 40 * cpus
+    intr = reset + 8 * cpus + 4
+    stride = 24 + 4 * 8
+    wake = intr + 32 * stride
+    start = wake + 8 * 8 + 8
+    struct.pack_into("<10I", data, 0, 0x4C474244, 0x00090003, cpus, vmid, boot, reset, intr,
+                     start, ring_len, wake)
+    for n in range(cpus):
+        struct.pack_into("<6IQI", data, boot + 40 * n, *([counter + n] * 6), 0x80000000, 0)
+        struct.pack_into("<2I", data, reset + 8 * n, 1, resets)
+    struct.pack_into("<I", data, intr - 4, 2)
+    for n, (number, desc) in enumerate(((0x20, b"Secure Timer"), (0x5, b"XPU"))):
+        struct.pack_into("<HBBI16s8I", data, intr + n * stride, 1, 1, 0, number, desc,
+                         *([irq + n] * 8))
+    wraps = offset = 0
+    if ring is not None:
+        data[start:start + len(ring)] = ring
+        offset = len(ring) % ring_len
+    for byte in text.encode():
+        data[start + offset] = byte
+        offset += 1
+        if offset == ring_len:
+            offset, wraps = 0, wraps + 1
+    if position == 32:
+        struct.pack_into("<2I", data, start - 8, wraps, offset)
+    else:
+        struct.pack_into("<2H", data, start - 4, wraps, offset)
+    return bytes(data)
+
+
+TZ_BOOT = "".join(f"TZ boot line {n}\n" for n in range(5))
+
+
+class TzLog(Folder):
+    def test_read_phys_reads_aligned_words_across_pages(self):
+        path = self.dir / "mem"
+        data = bytes(range(256)) * 64
+        path.write_bytes(data)
+        self.assertEqual(lt.read_phys(path, 0x1720, 4), data[0x1720:0x1724])
+        self.assertEqual(lt.read_phys(path, 0xff8, 0x1010), data[0xff8:0x2008])
+        with self.assertRaises(ValueError):
+            lt.read_phys(path, 0x1722, 4)
+
+    def laptop(self):
+        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
+        try:
+            self.assertEqual(lt.laptop_tzlog(), 0)
+        finally:
+            sys.stdout.close()
+            sys.stdout = out
+        return [json.loads(line) for line in (self.dir / "out").read_text().splitlines()]
+
+    def test_laptop_reads_the_pointer_then_the_area(self):
+        mem = self.dir / "mem"          # sparse: the pointer word and the area it names
+        self.addCleanup(setattr, lt, "DEVMEM", lt.DEVMEM)
+        lt.DEVMEM = mem
+        area = tz_area(text=TZ_BOOT)
+        with open(mem, "wb") as file:
+            file.seek(lt.TZ_LOG_POINTER)
+            file.write(struct.pack("<I", 0x14690000))
+            file.seek(0x14690000)
+            file.write(area)
+        first, last = self.laptop()
+        self.assertEqual(first["pointer"], 0x14690000)
+        self.assertNotIn("raw", first)
+        self.assertEqual(bytes.fromhex(last["raw"]), area)
+        with open(mem, "r+b") as file:
+            file.seek(lt.TZ_LOG_POINTER)
+            file.write(bytes(4))
+        self.assertEqual(self.laptop()[-1], {"boot": self.laptop()[-1]["boot"], "pointer": 0})
+        lt.DEVMEM = self.dir / "missing"
+        reading = self.laptop()
+        self.assertEqual(len(reading), 1)
+        self.assertTrue(reading[0]["error"].startswith("0x14680720: [Errno 2]"))
+
+    def test_decode_plain_log(self):
+        decoded = lt.decode_tzlog(tz_area(text=TZ_BOOT))
+        self.assertEqual(decoded["state"], "plain")
+        self.assertEqual(decoded["boot_layout"], "tzdbg_boot_info64_t")
+        self.assertEqual(decoded["boot"][1]["pc_entry_cnt"], 101)
+        self.assertEqual(decoded["resets"], [[1, 1]] * 4)
+        self.assertEqual(decoded["int_layout"], "56 bytes, 32-bit counts")
+        self.assertEqual(decoded["interrupts"], {"0x20 Secure Timer": [7] * 4, "0x5 XPU": [8] * 4})
+        self.assertEqual(decoded["lines"], [f"TZ boot line {n}" for n in range(5)])
+        self.assertEqual((decoded["ring"]["wrap"], decoded["ring"]["offset"]), (0, 75))
+        text = lt.tz_state_text(decoded)
+        self.assertTrue(text.startswith("plain: tzdbg_t magic 0x4c474244, version 0x00090003, "
+                                        "4 CPUs, boot table tzdbg_boot_info64_t"))
+        self.assertTrue(text.endswith("(32-bit position, wrap 0, offset 75), 5 lines"))
+        self.assertEqual(lt.tz_reset_text(decoded), "cpu0 0x1/1, cpu1 0x1/1, cpu2 0x1/1, "
+                                                    "cpu3 0x1/1")
+
+    def test_decode_wrapped_ring_with_16_bit_position(self):
+        text = "".join(f"line {n:03d} of a long log\n" for n in range(60))
+        decoded = lt.decode_tzlog(tz_area(text=text, position=16))
+        self.assertEqual(decoded["ring"]["format"], "16-bit")
+        self.assertEqual(decoded["ring"]["wrap"], 2)
+        self.assertEqual(decoded["lines"][-1], "line 059 of a long log")
+        self.assertTrue(len(decoded["lines"]) < 60)
+        self.assertTrue(all(line.startswith("line ") for line in decoded["lines"]))
+
+    def test_decode_encrypted_zero_and_unreadable(self):
+        encrypted = lt.decode_tzlog(tz_area(ring=bytes(range(128, 256)) * 4))
+        self.assertEqual(encrypted["state"], "encrypted")
+        self.assertEqual(encrypted["lines"], [])
+        self.assertEqual(encrypted["boot"][0]["wb_entry_cnt"], 100)
+        self.assertTrue(lt.tz_state_text(encrypted).startswith(
+            "ring buffer encrypted (not text), header counters readable: tzdbg_t"))
+        self.assertEqual(lt.decode_tzlog(bytes(lt.TZ_LOG_SIZE)), {"state": "zeros"})
+        self.assertEqual(lt.tz_state_text({"state": "zeros"}), "all zeros")
+        noise = bytes((n * 97 + 13) % 256 for n in range(lt.TZ_LOG_SIZE))
+        unreadable = lt.decode_tzlog(noise)
+        self.assertEqual(unreadable["state"], "unreadable")
+        self.assertTrue(lt.tz_state_text(unreadable).startswith(
+            "unreadable: no tzdbg_t header fits (encrypted or another layout), first words 0x"))
+        self.assertEqual(lt.decode_tzlog(tz_area())["state"], "empty")
+
+    def test_changes_and_survival(self):
+        start = lt.decode_tzlog(tz_area(text=TZ_BOOT))
+        kept = lt.decode_tzlog(tz_area(counter=500, resets=2, irq=9,
+                                       text=TZ_BOOT + "TZ force stop soccp\n"))
+        self.assertEqual(lt.tz_changes(start, kept)[0], "wb_entry_cnt: cpu0 100 -> 500, "
+                         "cpu1 101 -> 501, cpu2 102 -> 502, cpu3 103 -> 503")
+        self.assertIn("reset_cnt: cpu0 1 -> 2, cpu1 1 -> 2, cpu2 1 -> 2, cpu3 1 -> 2",
+                      lt.tz_changes(start, kept))
+        self.assertIn("interrupt 0x20 Secure Timer: cpu0 7 -> 9, cpu1 7 -> 9, cpu2 7 -> 9, "
+                      "cpu3 7 -> 9", lt.tz_changes(start, kept))
+        self.assertEqual(lt.tz_changes(start, start), [])
+        self.assertTrue(lt.tz_survived(start, kept).startswith("yes: boot table counters"))
+        fresh = lt.decode_tzlog(tz_area(counter=3, text="TZ boot line 0\n"))
+        self.assertEqual(lt.tz_survived(kept, fresh),
+                         "no: boot table counters 12036 -> 108, ring buffer bytes written 95 -> 15")
+
+    def test_start_read_saves_the_area(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        area = tz_area(text=TZ_BOOT)
+        run.tz = [(0, [{"boot": BOOT_A, "pointer": 0x14690000},
+                       {"boot": BOOT_A, "pointer": 0x14690000, "raw": area.hex()}], "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        self.assertTrue(run.tz_on)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["kind"], event["result"], event["pointer"], event["file"]),
+                         ("tzlog", "read", "0x14690000", f"tzlog-{BOOT_A}.bin"))
+        self.assertEqual((self.dir / f"tzlog-{BOOT_A}.bin").read_bytes(), area)
+        self.assertEqual(run.tz_file(BOOT_A), f"tzlog-{BOOT_A}-2.bin")
+
+    def test_refused_and_pointer_0(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        self.assertTrue(run.tz_on)
+        self.assertEqual(lt.read_events(self.dir)[-1]["result"], "pointer 0")
+        run.tz = [(0, [{"boot": BOOT_A, "error": "0x14680720: [Errno 1] Operation not "
+                        "permitted"}], "")]
+        run.read_tzlog("reset", BOOT_A)
+        self.assertFalse(run.tz_on)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual(event["result"], "refused")
+        self.assertEqual(lt.tz_result_text(self.dir, event),
+                         "refused (pointer not read): 0x14680720: [Errno 1] Operation not "
+                         "permitted")
+        run.read_tzlog("reset", BOOT_A)         # reads stopped: no new event
+        self.assertEqual(len(lt.read_events(self.dir)), 2)
+
+    def test_read_that_resets_the_laptop(self):
+        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
+        run.tz = [(255, [{"boot": BOOT_A, "pointer": 0x14690000}], "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_B)
+        self.assertFalse(run.tz_on)
+        events = lt.read_events(self.dir)
+        self.assertEqual([e["kind"] for e in events], ["tzlog", "kernel", "pmic", "watchdog"])
+        self.assertEqual((events[0]["result"], events[0]["boot_after"]), ("reset", BOOT_B))
+        self.assertTrue(lt.tz_result_text(self.dir, events[0]).startswith(
+            "the laptop reset during the read (pointer 0x14680720 reads 0x14690000), boot ID "
+            f"{BOOT_A} -> {BOOT_B}, SSH back after "))
+
+    def test_read_that_faults(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.tz = [(135, [{"boot": BOOT_A, "pointer": 0x14690000}], "Bus error")]
+        run.read_tzlog("start", BOOT_A)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["result"], event["status"], event["error"]),
+                         ("faulted", 135, "Bus error"))
+        self.assertFalse(run.tz_on)
+
+    def test_reset_reads_again_and_the_summary_shows_it(self):
+        quick_watch(self)
+        run = self.run_of(FakeRun(self.dir, [BOOT_A, None, BOOT_B]))
+        run.event("start", phases=["bursts"], minutes=1, kernel="k", boot_id=BOOT_A)
+        start = tz_area(text=TZ_BOOT)
+        after = tz_area(counter=500, resets=2, text=TZ_BOOT + "TZ force stop soccp\n")
+        run.tz = [(0, [{"boot": BOOT_A, "pointer": 1, "raw": start.hex()}], ""),
+                  (0, [{"boot": BOOT_B, "pointer": 1, "raw": after.hex()}], "")]
+        run.read_tzlog("start", BOOT_A)
+        run.phase = "bursts"
+        run.take_sample(sample())
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        run.close()
+        kinds = [e["kind"] for e in lt.read_events(self.dir)]
+        self.assertEqual(kinds[kinds.index("reset"):], ["reset", "kernel", "pmic", "watchdog",
+                                                        "tzlog", "domain-usage"])
+        text = lt.summary(self.dir)
+        self.assertIn("TZ log, first read (start): read 0x4000 bytes, pointer 0x14680720 "
+                      f"reads 0x00000001, tzlog-{BOOT_A}.bin: plain: tzdbg_t", text)
+        self.assertIn("  last ring buffer line: TZ boot line 4\n", text)
+        reset = text.split("RESET in bursts")[1]
+        self.assertIn(f"  TZ log after the reset: read 0x4000 bytes, pointer 0x14680720 reads "
+                      f"0x00000001, tzlog-{BOOT_B}.bin: plain", reset)
+        self.assertIn("    reset type/count per CPU: cpu0 0x1/2, cpu1 0x1/2", reset)
+        self.assertIn("    kept the reading before the reset: yes: boot table counters 2436 -> "
+                      "12036", reset)
+        self.assertIn("      reset_cnt: cpu0 1 -> 2", reset)
+        self.assertIn("    last 20 ring buffer lines not in the start reading:\n"
+                      "      TZ force stop soccp\n", reset)
+
+    def test_no_tz_reads_no_lines(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.close()
+        self.assertNotIn("TZ log", lt.summary(self.dir))
+
+    def test_start_read_that_resets_moves_the_run_to_the_new_boot(self):
+        run = self.run_of(FakeRun(self.dir, [BOOT_B]))
+        run.tz = [(255, [], "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_B)
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("TZ log, first read (start): the laptop reset during the read (pointer "
+                      f"not read), boot ID {BOOT_A} -> {BOOT_B}", text)
+        self.assertIn("  TZ log reads stopped for the rest of the run\n", text)
+        self.assertIn("  PMIC after it: reset trigger PS_HOLD", text)
+
+
+class Remoteprocs(Folder):
+    def test_remoteprocs_started_per_boot(self):
+        run = lt.Run(self.dir, "tester")
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        for boot, names in ((BOOT_A, ("soccp", "adsp")), (BOOT_B, ("soccp", "adsp")),
+                            (BOOT_C, ("soccp", "adsp", "cdsp"))):
+            run.kernel.write(f"T === dmesg boot_id={boot}\n")
+            for n, name in enumerate(names):
+                run.kernel.write(f"T [    1.25] remoteproc remoteproc{n}: {name} is available\n")
+                run.kernel.write(f"T [    1.26] remoteproc remoteproc{n}: powering up {name}\n")
+        run.close()
+        lines = lt.remoteproc_lines(lt.read_kernel(self.dir))
+        self.assertEqual(lines, ["remoteprocs in the kernel log: soccp, adsp; cdsp not started",
+                                 f"  DIFFERENT on boot {BOOT_C}: soccp, adsp, cdsp"])
+        self.assertIn(lines[0], lt.summary(self.dir))
+        self.assertEqual(lt.remoteproc_lines({}), [])
 
 
 def tearDownModule():
