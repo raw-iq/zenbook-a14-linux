@@ -106,16 +106,50 @@ Tried in this order; each is screened alone first.
    The kernel log cannot tell this: it prints `sync_state() pending` at a timeout and nothing
    when the state syncs later.
 
+5. **Linux at EL2** (see Lead 5): run only after leads 2 to 4 and the combinations Results names
+   have failed.
+
 A lead that needs an interface the kernel does not offer is reported with what is missing; the
 spec is then revised rather than the lead built differently.
+
+## Lead 5
+
+Linux runs at EL1 under Qualcomm's hypervisor (Gunyah), which Windows replaces with Hyper-V
+through Secure Launch. If the resets come from the hypervisor's part in cluster and system
+power-down, they stop when Linux runs at EL2 without it. The owner has approved this boot change;
+it runs only once leads 2 to 4 and the combinations named in Results have failed.
+
+- **slbounce:** [slbounce](https://github.com/TravMurav/slbounce) is a UEFI driver that uses
+  the firmware's Secure Launch to start the next image at EL2 instead of under the hypervisor.
+  It is built from its source on the lab computer (never on the laptop), and its `slbounce.efi`
+  goes to the ESP in a folder of its own. A GRUB menu entry of its own loads it before the
+  kernel; the normal entries stay as they are.
+- **tcblaunch.exe:** slbounce needs Windows' Secure Launch binary. The install copies
+  `Windows/System32/tcblaunch.exe` from the laptop's Windows partition (`OS`, NTFS, mounted
+  read-only for the copy) to the ESP next to `slbounce.efi`. The file is Microsoft's: it is
+  never committed, published or copied off the laptop.
+- **EL2 device tree:** the kernel has no Glymur EL2 overlay. A patch adds
+  `glymur-asus-zenbook-a14-el2.dtb`, the A14 device tree with an overlay written after
+  `x1-el2.dtso`: the APSS watchdog on and the SBSA watchdog off, the GPU zap shader and the
+  video codec off, the PCIe SMMU on with `iommu-map` and `msi-map` on the PCIe controllers, and
+  `iommus` on the adsp and cdsp, with Glymur's stream IDs. The EL2 entry boots it with the
+  test kernel and the lead's own command line.
+- **First boot:** the EL2 entry is booted once with `grub-reboot`, so a boot that fails or
+  hangs (the watchdog or `panic=10` resets it) falls back to the normal entry. The GRUB default
+  stays on the normal test entry until the EL2 boot reaches SSH with `uname -r` the test
+  release and the boot log showing the kernel started at EL2 (`CPU: All CPU(s) started at
+  EL2`); only then does the EL2 entry become the default for the test.
+- **Nothing writes firmware:** no UEFI variable, capsule, flash or firmware setting changes.
+  The ESP gains the slbounce folder and GRUB its entry; both are removed when the tests end.
+- **Test:** test 7's `repeat` on the EL2 boot, with no other lead. The summary states the
+  exception level of each boot.
 
 ## Revising
 
 After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
 has passed, names the next step: the next lead, a combination of the leads that lowered the
-reset count, or a new lead from the findings with its reason. A lead that changes how the laptop
-boots (for example Linux at EL2 instead of under the hypervisor) needs the owner's approval
-before it is specced.
+reset count, or a new lead from the findings with its reason. Lead 5 (Linux at EL2) comes
+only after the other leads and their combinations have failed.
 
 ## Acceptance
 
@@ -145,7 +179,9 @@ runs are repeated on that build, and the pull request for this branch carries it
    cluster at idle).
 5. **Unattended.** Lead 2, the same.
 6. **Unattended.** Lead 3, the same.
-7. **Unattended.** Lead 4, the same; the summary says when the cdsp started and why.
+7. **Unattended.** Lead 4, the same; the summary says when the cdsp started and why. Then,
+   only once leads 2 to 4 and the combinations named in Results have failed, lead 5 (Linux at
+   EL2) the same way.
 8. **Unattended.** Any lead or combination with no reset in 3 runs: the acceptance runs.
 9. **Unattended.** The passing change made unconditional: the acceptance runs again, then one
    suspend and wake through the Pi (specs/PI-BENCH.md) to show that suspend still works.
@@ -180,4 +216,16 @@ PHY and the RTC offset); the rebased branch numbers them 0018 to 0022.
   history 358 to 11,731, ipi 9 to 63; the system domain only 4 (ipi). Fewer and slower cluster
   power-downs do not stop the resets; 2 of 3 against 3 of 3 is within chance.
 
-Next: test 5, lead 2 (`qcom_q6v5_pas.keep_proxy=cdsp`).
+Build `7.4.0-rc5-a14-cluster-fix-36`, the rebased branch (patches 0018 to 0022 on `main`), runs
+test 5 on. On it test 2 passes again: CL4 and CL5 on every cluster, every lead parameter off.
+
+- **Test 5, lead 2** (`qcom_q6v5_pas.keep_proxy=cdsp`; the kernel logs that the cdsp keeps its
+  proxy votes past handover): 3 of 3 runs reset, 292, 544 and 72 s into the bursts (uptime
+  413, 665 and 193 s), PS_HOLD hard resets with no PMIC fault. Entries per second in the
+  bursts, per cluster: CL4 0.9 to 3.8, CL5 9.1 to 32, SS3 15 to 16, as in test 3; the system
+  domain still enters SS3 with the cdsp's CX, MXC and NSP held at the top level, and 55 to 75 %
+  of those entries are rejected. Before the run 3 reset soccp, cdsp and adsp each reported a
+  watchdog crash within 34 ms, 2 s before the reset. Keeping the cdsp's votes does not stop the
+  resets.
+
+Next: test 6, lead 3 (`qcom_q6v5_pas.pwr_state=1`).
