@@ -477,8 +477,15 @@ baseline, and its 3 of 3 resets stand as the baseline result.
   deeper states and less in CL4, because its governor picks CL5 whenever the next timer allows;
   read literally, the CL4 share fails acceptance while the cluster is in a deeper state for the
   rest of the time.
+- **Lead 9, coherency as the IORT** (`7.4.0-rc5-a14-cluster-fix-39`, the noncoherent device
+  tree with SS1; 11 `dma-coherent` properties left of 33): 3 of 3 runs reset, 52, 652 and 68 s
+  into the bursts (uptime 174, 774 and 189 s), and once more at uptime 57 s in run 3's idle,
+  all PS_HOLD hard resets with no PMIC fault. In the bursts the system spent 42 to 44 % of the
+  time in SS1 and each cluster 46 to 48 % in CL5. Coherency as Windows has it does not stop the
+  resets.
 
-Next: lead 9 (coherency as the IORT) on the SS1 target, then the device bisection.
+Next: the device bisection of lead 7 on the SS1 target, one group at a time: GPU, cameras,
+audio, fastrpc, Wi-Fi (the video codec is already disabled).
 
 ## Open questions
 
