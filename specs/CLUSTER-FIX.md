@@ -53,9 +53,9 @@ From LOAD tests 6 to 19 and the idle-state research:
   system domain SS1 (`0x02000154`, entry and exit latency 100 us, minimum residency 7500 us,
   from the firmware's `_LPI`) for runtime idle. These are the states Windows enters at idle.
   SS3 (DRIPS, `0x0200c354`) stays for suspend only, as on Windows; until a change keeps it out
-  of runtime idle while suspend still uses it, runs use SS1 alone (lead 8's device tree,
-  `glymur-asus-zenbook-a14-ux3407na-ss1.dtb`). Both become device tree patches in
-  `kernel/patches`.
+  of runtime idle while suspend still uses it, the system domain has SS1 alone. Patches 0016
+  (CL4) and 0025 (SS1) carry this in the A14 device tree; device tree variants for single
+  leads (patches 0024 and 0026) include it.
 - **No workaround settings** in any run that counts: no `--latency`, `--idle`, `--freq`,
   `--floor` or `--cap`, no disabled remoteproc, no disabled idle state.
 
@@ -470,5 +470,19 @@ messages around SS3) is recorded in the next result.
 The target configuration now follows Windows (SS1 at runtime, SS3 for suspend; see Target
 configuration and Acceptance), so the remaining leads run on lead 8's device tree as their
 baseline, and its 3 of 3 resets stand as the baseline result.
+- **Idle residency on the SS1 target** (`run --phase idle --minutes 2 --uptime 300`, no
+  reset): in the 2-minute idle and the 2 minutes after it, each cluster spent 91.5 to 98.3 % of
+  the time in CL5 and 0.8 to 3.1 % in CL4, and the system 82.0 to 90.1 % in SS1, against
+  Windows' 32 to 51 % (CL5), 15 to 18 % (CL4) and 42 % (SS1). Linux spends more time in the
+  deeper states and less in CL4, because its governor picks CL5 whenever the next timer allows;
+  read literally, the CL4 share fails acceptance while the cluster is in a deeper state for the
+  rest of the time.
 
 Next: lead 9 (coherency as the IORT) on the SS1 target, then the device bisection.
+
+## Open questions
+
+- Acceptance counts each state's share on its own. On the SS1 target Linux spends less time
+  than Windows in CL4 (0.8 to 3.1 % against 15 to 18 %) because it spends more in CL5 (91.5 to
+  98.3 % against 32 to 51 %). Does time in a deeper state count toward a shallower state's
+  share (CL4 share read as CL4 plus CL5), or must CL4 itself reach Windows' share?
