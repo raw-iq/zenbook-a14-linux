@@ -487,8 +487,25 @@ baseline, and its 3 of 3 resets stand as the baseline result.
 - **Lead 7 bisection, GPU group** (`nogpu` device tree, GPU and GMU disabled, SS1 target,
   `7.4.0-rc5-a14-cluster-fix-39`): 3 of 3 runs reset, at uptime 317, 314 and 337 s.
 
-Next: the remaining groups of the bisection, in order: cameras, audio, fastrpc, Wi-Fi (the
-video codec is already disabled).
+- **Lead 7 bisection, the other groups** (same build and target): cameras 3 of 3 runs reset
+  (uptime 445, 140 and 138 s); audio 2 of 3 (uptime 142 and 168 s; run 2 ran 30 minutes
+  without one; run 3 reset once more at uptime 9 s in its idle); fastrpc 3 of 3 (uptime 546,
+  161 and 593 s); Wi-Fi 3 of 3 (uptime 169, 450 and 133 s). No group's variant runs 3 runs
+  without a reset, so none is split further: with any one of GPU, cameras, audio, fastrpc or
+  Wi-Fi disabled the resets remain. The video codec was already disabled.
+
+Lead 7 found no difference in the memory map, and neither the coherency nor the device groups
+stop the resets. The one setting that ever stopped them with a cluster state on is the cdsp
+kept from starting (LOAD test 15, CL4 alone, 0 of 3), and TZ's forced stops before resets name
+soccp, then the cdsp and adsp. The next lead narrows that down on the target configuration.
+
+10. **Remote processor bisection** (patch 0027 builds `nocdsp`, `noadsp` and `nosoccp`
+    device trees on the SS1 target, each with one remoteproc node disabled): test 3's `repeat`
+    on each, in that order, stopping at the first with no reset in 3 runs. A disabled
+    remoteproc is not a fix (it is a workaround setting); a variant without resets says which
+    subsystem the next lead acts on, for example its start-up order, its votes or its memory.
+
+Next: lead 10, the cdsp first.
 
 ## Open questions
 
