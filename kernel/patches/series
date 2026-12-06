@@ -22,3 +22,5 @@
 0022-remoteproc-qcom-pas-Leave-named-remoteprocs-unstarte.patch
 0023-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-an-EL2-de.patch
 0024-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-SS1-and-n.patch
+0025-arm64-dts-qcom-glymur-asus-zenbook-a14-Idle-the-syst.patch
+0026-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-device-gr.patch

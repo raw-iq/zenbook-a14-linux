@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Sun, 6 Dec 2026 11:53:23 +0100
+Subject: [PATCH 25/26] arm64: dts: qcom: glymur-asus-zenbook-a14: Idle the
+ system domain in SS1
+
+The firmware offers Windows two system states for the CPU domains: SS1
+(composed PSCI state 0x02000154, residency 7500 us, wake latency 100 us)
+and DRIPS (0x0200c354, the device tree's cluster-ss3). Windows idles in
+SS1 and vetoes DRIPS at runtime, entering it only in standby.
+
+Give the A14's system domain SS1 as its runtime state in place of SS3.
+This replaces the SS1 test variant, which is now the normal device tree.
+---
+ arch/arm64/boot/dts/qcom/Makefile             |  2 --
+ arch/arm64/boot/dts/qcom/glymur-a14-ss1.dtso  | 28 -------------------
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts | 13 +++++++++
+ 3 files changed, 13 insertions(+), 30 deletions(-)
+ delete mode 100644 arch/arm64/boot/dts/qcom/glymur-a14-ss1.dtso
+
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 3829fdc6d26c..fc979543df05 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -20,8 +20,6 @@ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-ascent-qn10.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na.dtb
+ glymur-asus-zenbook-a14-ux3407na-el2-dtbs	:= glymur-asus-zenbook-a14-ux3407na.dtb glymur-el2.dtbo
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-el2.dtb
+-glymur-asus-zenbook-a14-ux3407na-ss1-dtbs	:= glymur-asus-zenbook-a14-ux3407na.dtb glymur-a14-ss1.dtbo
+-dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-ss1.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-noncoherent.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a16-ux3607oa.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-crd.dtb
+diff --git a/arch/arm64/boot/dts/qcom/glymur-a14-ss1.dtso b/arch/arm64/boot/dts/qcom/glymur-a14-ss1.dtso
+deleted file mode 100644
+index 922bb4a13aea..000000000000
+--- a/arch/arm64/boot/dts/qcom/glymur-a14-ss1.dtso
++++ /dev/null
+@@ -1,28 +0,0 @@
+-// SPDX-License-Identifier: BSD-3-Clause
+-
+-/*
+- * Test variant: the system domain enters SS1 at runtime, as Windows does,
+- * instead of SS3 (DRIPS, which Windows enters only in standby). SS1 values
+- * from the firmware's _LPI: composed state 0x02000154, residency 7500 us,
+- * wake latency 100 us.
+- */
+-
+-/dts-v1/;
+-/plugin/;
+-
+-&cpus {
+-	domain-idle-states {
+-		domain_ss1: domain-sleep-1 {
+-			compatible = "domain-idle-state";
+-			idle-state-name = "cluster-ss1";
+-			arm,psci-suspend-param = <0x02000154>;
+-			entry-latency-us = <100>;
+-			exit-latency-us = <100>;
+-			min-residency-us = <7500>;
+-		};
+-	};
+-};
+-
+-&system_pd {
+-	domain-idle-states = <&domain_ss1>;
+-};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 38e26bd6ccbe..e7899b42add3 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -531,6 +531,15 @@ cluster_cl4: cluster-sleep-1 {
+ 			exit-latency-us = <500>;
+ 			min-residency-us = <2500>;
+ 		};
++
++		domain_ss1: domain-sleep-1 {
++			compatible = "domain-idle-state";
++			idle-state-name = "cluster-ss1";
++			arm,psci-suspend-param = <0x02000154>;
++			entry-latency-us = <100>;
++			exit-latency-us = <100>;
++			min-residency-us = <7500>;
++		};
+ 	};
+ };
+ 
+@@ -1000,6 +1009,10 @@ wcd9378c: codec@3,0 {
+ 	};
+ };
+ 
++&system_pd {
++	domain-idle-states = <&domain_ss1>;
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <4 4>, /* EC Secure */
+ 			       <10 2>, /* OOB UART */
+-- 
+2.53.0
+

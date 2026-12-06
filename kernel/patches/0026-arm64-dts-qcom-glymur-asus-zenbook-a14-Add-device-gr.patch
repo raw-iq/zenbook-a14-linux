@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Sun, 6 Dec 2026 11:07:01 +0100
+Subject: [PATCH 26/26] arm64: dts: qcom: glymur-asus-zenbook-a14: Add device
+ group test variants
+
+Five device tree variants of the A14 for bisecting a fault by device
+group, each built as its own blob beside the normal one and each with
+one group of DMA-capable devices disabled:
+
+- nogpu: the GPU and its GMU;
+- nocamera: the camera subsystem and both camera control interfaces;
+- noaudio: the sound card, the SoundWire controllers and the LPASS
+  macros;
+- nofastrpc: the adsp and cdsp fastrpc interfaces (the DSPs still
+  start);
+- nowifi: pcie4, the PCIe controller of the M.2 Wi-Fi card, and its
+  PHY.
+
+The USB ports, the display and the storage stay enabled in all of them.
+The video codec is already disabled in the A14 device tree.
+---
+ arch/arm64/boot/dts/qcom/Makefile             |  5 ++
+ ...ymur-asus-zenbook-a14-ux3407na-noaudio.dts | 47 +++++++++++++++++++
+ ...mur-asus-zenbook-a14-ux3407na-nocamera.dts | 19 ++++++++
+ ...ur-asus-zenbook-a14-ux3407na-nofastrpc.dts | 21 +++++++++
+ ...glymur-asus-zenbook-a14-ux3407na-nogpu.dts | 15 ++++++
+ ...lymur-asus-zenbook-a14-ux3407na-nowifi.dts | 15 ++++++
+ 6 files changed, 122 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noaudio.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocamera.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nofastrpc.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nogpu.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nowifi.dts
+
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index fc979543df05..0104822b2980 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -21,6 +21,11 @@ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na.dtb
+ glymur-asus-zenbook-a14-ux3407na-el2-dtbs	:= glymur-asus-zenbook-a14-ux3407na.dtb glymur-el2.dtbo
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-el2.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-noncoherent.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nogpu.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nocamera.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-noaudio.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nofastrpc.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nowifi.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a16-ux3607oa.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-crd.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-hp-elitebook-x-g2q.dtb
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noaudio.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noaudio.dts
+new file mode 100644
+index 000000000000..8bf99f323b71
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noaudio.dts
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by device group: audio disabled: the sound card, the SoundWire controllers and the LPASS macros.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&{/sound} {
++	status = "disabled";
++};
++
++&swr0 {
++	status = "disabled";
++};
++
++&swr1 {
++	status = "disabled";
++};
++
++&swr2 {
++	status = "disabled";
++};
++
++&swr3 {
++	status = "disabled";
++};
++
++&lpass_rxmacro {
++	status = "disabled";
++};
++
++&lpass_txmacro {
++	status = "disabled";
++};
++
++&lpass_wsamacro {
++	status = "disabled";
++};
++
++&lpass_wsa2macro {
++	status = "disabled";
++};
++
++&lpass_vamacro {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocamera.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocamera.dts
+new file mode 100644
+index 000000000000..6debd39bec42
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocamera.dts
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by device group: the camera subsystem and both camera control interfaces disabled.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&camss {
++	status = "disabled";
++};
++
++&cci0 {
++	status = "disabled";
++};
++
++&cci1 {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nofastrpc.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nofastrpc.dts
+new file mode 100644
+index 000000000000..a430ce8f6274
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nofastrpc.dts
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by device group: the adsp and cdsp fastrpc interfaces disabled; the DSPs still start.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&remoteproc_adsp_glink {
++	fastrpc {
++		status = "disabled";
++	};
++};
++
++&remoteproc_cdsp {
++	glink-edge {
++		fastrpc {
++			status = "disabled";
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nogpu.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nogpu.dts
+new file mode 100644
+index 000000000000..3ecb324c9157
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nogpu.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by device group: the GPU and its GMU disabled.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&gpu {
++	status = "disabled";
++};
++
++&gmu {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nowifi.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nowifi.dts
+new file mode 100644
+index 000000000000..b18b459e06c4
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nowifi.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by device group: the PCIe controller of the M.2 Wi-Fi card (pcie4) disabled.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&pcie4 {
++	status = "disabled";
++};
++
++&pcie4_phy {
++	status = "disabled";
++};
+-- 
+2.53.0
+
