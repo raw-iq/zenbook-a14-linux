@@ -484,8 +484,11 @@ baseline, and its 3 of 3 resets stand as the baseline result.
   time in SS1 and each cluster 46 to 48 % in CL5. Coherency as Windows has it does not stop the
   resets.
 
-Next: the device bisection of lead 7 on the SS1 target, one group at a time: GPU, cameras,
-audio, fastrpc, Wi-Fi (the video codec is already disabled).
+- **Lead 7 bisection, GPU group** (`nogpu` device tree, GPU and GMU disabled, SS1 target,
+  `7.4.0-rc5-a14-cluster-fix-39`): 3 of 3 runs reset, at uptime 317, 314 and 337 s.
+
+Next: the remaining groups of the bisection, in order: cameras, audio, fastrpc, Wi-Fi (the
+video codec is already disabled).
 
 ## Open questions
 
