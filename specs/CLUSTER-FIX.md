@@ -33,6 +33,8 @@ From LOAD tests 6 to 19 and the idle-state research:
 - Linux and Windows run the same soccp, adsp and cdsp images. Neither OS holds a rail, clock
   or bus vote for the cdsp after its start-up handover. Windows sends AOSS a `pwr_state`
   message per subsystem that Linux never sends.
+- Linux starts at EL2 on every boot (`CPU: All CPU(s) started at EL2`, KVM available), through
+  the normal GRUB path; there is no hypervisor below it (see Results, lead 5).
 - Qualcomm's own kernel for this SoC uses the same idle-state values as upstream, but adds a
   cluster governor that vetoes a cluster power-down on a pending IPI, a predicted short stay
   (from recent cluster residencies) or a CPU latency limit. Upstream's genpd governor checks
@@ -286,4 +288,23 @@ found.
 The owner decided: the laptop's own `tcblaunch.exe` first, and GRUB chainloading
 systemd-boot to load slbounce (see Lead 5).
 
-Next: lead 5, Linux at EL2.
+- **Lead 5, Linux at EL2** (`7.4.0-rc5-a14-cluster-fix-36` with the EL2 device tree built from
+  patch 0023 on the lab computer, through GRUB, systemd-boot and slbounce with the laptop's
+  `tcblaunch.exe` 10.0.28000.3501): the first boot reached SSH with `CPU: All CPU(s) started at
+  EL2` and `/dev/kvm`; test 2's checks pass at EL2 (CL4 and CL5 on every cluster, SS3, all
+  entered, every lead parameter off, soccp, adsp and cdsp up). The screening `repeat`: 3 of 3
+  runs reset, 222, 1096 and 357 s into the bursts (uptime 344, 1217 and 478 s), PS_HOLD hard
+  resets with no PMIC fault, every boot through the EL2 entry. Entries per second in the
+  bursts: CL4 0.9 to 5.0 per cluster, CL5 8.5 to 36, SS3 16 to 17 with 73 to 98 % rejected,
+  as in test 3.
+- **Every boot starts at EL2.** The kernel log of every boot in the laptop's journal (from
+  2026-12-05 18:19 on) reads `CPU: All CPU(s) started at EL2`, including the GRUB boots of
+  tests 5 to 7, which had no slbounce, and the `main-24` boot after the slbounce files were
+  removed; KVM initialises on each. Linux on the A14 does not run under a hypervisor at EL1, so
+  the hypervisor premise of lead 5 does not hold, and lead 5 differed from test 3 only in its
+  boot path and the GPU zap shader.
+
+Every lead and named combination has failed, lead 5 included. The kernel build of patch 0023
+had not finished when lead 5 ran; the EL2 device tree it ran came from the same source.
+
+Next: the owner decides the next step.
