@@ -110,15 +110,19 @@ Tried in this order; each is screened alone first.
 
 5. **Linux at EL2** (see Lead 5): run only after leads 2 to 4 and the combinations Results names
    have failed.
+6. **Windows power-down sequence** (see Lead 6): what Windows does around a cluster and system
+   power-down that Linux does not.
+7. **Memory and SMMU setup** (see Lead 7): an access that Linux allows or sets up differently
+   from Windows, which TZ answers with a reset.
 
 A lead that needs an interface the kernel does not offer is reported with what is missing; the
 spec is then revised rather than the lead built differently.
 
 ## Lead 5
 
-Linux runs at EL1 under Qualcomm's hypervisor (Gunyah), which Windows replaces with Hyper-V
-through Secure Launch. If the resets come from the hypervisor's part in cluster and system
-power-down, they stop when Linux runs at EL2 without it. The owner has approved this boot change;
+Lead 5 assumed that Linux runs at EL1 under Qualcomm's hypervisor (Gunyah), which Windows
+replaces with Hyper-V through Secure Launch. Results shows that every boot of the A14 already
+starts Linux at EL2, so the lead tested the slbounce boot path, not the hypervisor. The owner has approved this boot change;
 it runs only once leads 1 to 4 and the combinations named in Results have failed.
 
 - **slbounce:** [slbounce](https://github.com/TravMurav/slbounce) is a UEFI driver that uses
@@ -160,6 +164,60 @@ it runs only once leads 1 to 4 and the combinations named in Results have failed
 - **Tests:** test 2's checks on the EL2 boot first (states listed and entered, parameters off,
   the kernel at EL2), then test 7's `repeat` with no other lead.
 
+## Lead 6
+
+Linux on the A14 runs at EL2, as Windows' Hyper-V does, so both reach TZ by the same route, and
+the resets do not come from a hypervisor. Windows enters the same cluster and system states
+without a reset. Qualcomm's platform extension (PEP) on Windows sends messages to AOSS, RPMh and
+other blocks around coordinated idle states; a step Linux leaves out, or orders differently,
+could leave a block powered down that something then touches.
+
+- **Windows trace:** the laptop boots Windows once (the Pi keyboard picks Windows Boot Manager
+  from the firmware's boot menu or GRUB, as for the earlier Windows trace), and the trace runs
+  over SSH. It lists the registered ETW providers whose names or GUIDs belong to Qualcomm or to
+  the drivers of the PEP, AOSS/QMP, RPMh, SMMU and the subsystems, and records them together
+  with the WPR Power profile through 2 minutes idle, 2 minutes of bursts and 2 minutes idle.
+  Events are decoded with `tracerpt`; WPP events that need format files are decoded where the
+  driver packages' PDBs allow and listed by provider and ID where not.
+- **Linux trace:** the same 6 minutes on the target configuration, with ftrace recording
+  `power:cpu_idle`, the genpd and PSCI domain events the kernel has, `rpmh:rpmh_send_msg`,
+  `rpmh:rpmh_tx_done` and the AOSS QMP messages, to a file on the laptop copied to the Pi.
+- **Comparison:** for each OS, the events within 5 ms before and after each cluster or system
+  state entry and exit (Windows: coordinated idle opcodes 63 and 64; Linux: the last CPU of a
+  cluster entering `cpu-sleep-0` with the domain state), in order, grouped into the sequences
+  that repeat. The result lists each message or resource change Windows makes around a
+  power-down that Linux does not, with its target and values.
+- Windows traces and decoded Windows events stay under the gitignored work directory; the
+  spec and PR quote only the sequence summary. The laptop boots Linux again afterwards.
+- A difference found here becomes a new lead: a kernel patch behind a parameter, as leads 1 to
+  4, screened with test 3's `repeat`.
+
+## Lead 7
+
+TZ resets the chip on access violations (XPU) and bus errors, and reading TZ's own area from
+Linux causes the same reset. Without a hypervisor, Linux sets up which memory is in use and the
+SMMU stream mappings of its devices itself; Windows takes the same from the firmware's ACPI
+tables. A region Linux uses that the firmware reserves, or a device left with a mapping
+Windows never gives it, may only be touched around a power-down (a cache flush, a retention
+save, a wake-up DMA).
+
+- **Memory map:** on Linux, the UEFI memory map (boot with `efi=debug`, read from the kernel
+  log), the device tree's `reserved-memory` nodes and `/proc/iomem`; on Windows, the memory
+  map Windows reports (from the firmware's UEFI map as seen by Windows, for example through the
+  `RAMMap` view or the boot log). The result lists every region the firmware marks reserved or
+  runtime that Linux treats as usable RAM, and every carve-out the device tree has that the
+  firmware does not mark.
+- **SMMU mappings:** the device tree's `iommus` and `iommu-map` stream IDs against the ACPI
+  IORT table and the `_DSD` data in the BIOS 316 tables already extracted, per device. The
+  result lists the devices whose stream IDs or presence differ.
+- **Device bisection:** device-tree variants of the target configuration, each disabling one
+  group of DMA-capable devices the load test does not need: the GPU; the cameras; audio
+  (SoundWire, the adsp's audio graph); the NPU and fastrpc; the video codec; the PCIe Wi-Fi.
+  The USB port the Pi uses, the display and the storage stay. Each variant runs test 3's
+  `repeat`; a group whose variant has no reset in 3 runs is split further, one device at a time.
+- A region or device found here becomes a new lead: the device tree or driver change that
+  matches Windows, screened with test 3's `repeat`.
+
 ## Revising
 
 After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
@@ -198,8 +256,14 @@ runs are repeated on that build, and the pull request for this branch carries it
 7. **Unattended.** Lead 4, the same; the summary says when the cdsp started and why. Then,
    only once leads 2 to 4 and the combinations named in Results have failed, lead 5 (Linux at
    EL2) the same way.
-8. **Unattended.** Any lead or combination with no reset in 3 runs: the acceptance runs.
-9. **Unattended.** The passing change made unconditional: the acceptance runs again, then one
+8. **Unattended.** Any lead or combination with no reset in 3 runs: the acceptance runs; tests
+   9 and 10 are then not run.
+9. **Unattended.** Lead 6: the Windows and Linux traces and their comparison. The summary lists
+   the differences around a power-down; each becomes a new lead screened as test 3.
+10. **Unattended.** Lead 7: the memory map and SMMU comparisons (read only), then the device
+   bisection runs. The summary lists the regions and devices that differ and the resets of each
+   bisection variant.
+11. **Unattended.** The passing change made unconditional: the acceptance runs again, then one
    suspend and wake through the Pi (specs/PI-BENCH.md) to show that suspend still works.
 
 Tests stop at the first lead that passes test 8; the leads after it are not run.
@@ -307,4 +371,4 @@ systemd-boot to load slbounce (see Lead 5).
 Every lead and named combination has failed, lead 5 included. The kernel build of patch 0023
 had not finished when lead 5 ran; the EL2 device tree it ran came from the same source.
 
-Next: the owner decides the next step.
+Next: lead 6 (Windows power-down sequence), then lead 7 (memory and SMMU setup).
