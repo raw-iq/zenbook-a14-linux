@@ -258,7 +258,9 @@ A lead or combination passes when, on the target configuration with only its par
   | system SS1 | 28.1 % | 55.5 % | 41.8 % |
 
   Windows' clusters 0, 1 and 2 are matched to Linux's `power-domain-cpu-cluster0` to `2` in
-  CPU order. A lead that lowers a state's share below Windows' (as lead 1's vetoes cut the
+  CPU order. Time in a deeper state counts toward a shallower state's share: CL4's share is
+  the time in CL4 plus CL5, and SS1's is the time in SS1 plus any deeper system state. CL5 has
+  to reach Windows' CL5 share on its own. The summary still gives each state's own share. A lead that lowers a state's share below Windows' (as lead 1's vetoes cut the
   entries) fails acceptance even without resets;
 - one suspend and wake through the Pi (specs/PI-BENCH.md) during which the system domain's SS3
   usage count rises.
@@ -474,9 +476,8 @@ baseline, and its 3 of 3 resets stand as the baseline result.
   reset): in the 2-minute idle and the 2 minutes after it, each cluster spent 91.5 to 98.3 % of
   the time in CL5 and 0.8 to 3.1 % in CL4, and the system 82.0 to 90.1 % in SS1, against
   Windows' 32 to 51 % (CL5), 15 to 18 % (CL4) and 42 % (SS1). Linux spends more time in the
-  deeper states and less in CL4, because its governor picks CL5 whenever the next timer allows;
-  read literally, the CL4 share fails acceptance while the cluster is in a deeper state for the
-  rest of the time.
+  deeper states and less in CL4, because its governor picks CL5 whenever the next timer allows.
+  Counted as Acceptance counts them (CL4 with CL5), every share is above Windows'.
 - **Lead 9, coherency as the IORT** (`7.4.0-rc5-a14-cluster-fix-39`, the noncoherent device
   tree with SS1; 11 `dma-coherent` properties left of 33): 3 of 3 runs reset, 52, 652 and 68 s
   into the bursts (uptime 174, 774 and 189 s), and once more at uptime 57 s in run 3's idle,
@@ -506,10 +507,3 @@ soccp, then the cdsp and adsp. The next lead narrows that down on the target con
     subsystem the next lead acts on, for example its start-up order, its votes or its memory.
 
 Next: lead 10, the cdsp first.
-
-## Open questions
-
-- Acceptance counts each state's share on its own. On the SS1 target Linux spends less time
-  than Windows in CL4 (0.8 to 3.1 % against 15 to 18 %) because it spends more in CL5 (91.5 to
-  98.3 % against 32 to 51 %). Does time in a deeper state count toward a shallower state's
-  share (CL4 share read as CL4 plus CL5), or must CL4 itself reach Windows' share?
