@@ -371,4 +371,46 @@ systemd-boot to load slbounce (see Lead 5).
 Every lead and named combination has failed, lead 5 included. The kernel build of patch 0023
 had not finished when lead 5 ran; the EL2 device tree it ran came from the same source.
 
-Next: lead 6 (Windows power-down sequence), then lead 7 (memory and SMMU setup).
+- **Lead 6, Windows trace** (6.6 minutes, WPR Power profile with Qualcomm-Combined-Subsystem-
+  Driver, Qualcomm-PEP-ETW_Telemetry, Kernel-Pep and PDC): the two Qualcomm manifest providers
+  log no runtime messages (none from the subsystem driver, 10 device statistics from the PEP);
+  the PEP's AOSS and RPMh traffic goes through WPP, whose control GUIDs are not registered, so
+  it is not in the trace. The coordinated idle states are: per minute at idle, each cluster
+  enters CL4 and CL5 together 900 to 2,500 times and the system SS1 (`0x02000154`) 4,700 to
+  5,400 times (80 to 90 a second); in the bursts SS1 falls to 33 to 160 a minute. DRIPS
+  (`0x0200c354`, the state the device tree calls SS3) is never entered: the kernel records a
+  veto of it 17,038 times (`StateIndex=8`, `VetoReason=5`, which the earlier trace decoded as
+  "RPMh has a vote"), plus 17 each of reasons 134 to 136. Linux enters SS3 16 to 17 times a
+  second in the bursts and 79 to 80 in the idle after them (test 3), so the system state Linux
+  uses at runtime is one Windows keeps for standby.
+- **Lead 7, memory map** (UEFI map from an `efi=debug` boot, `/proc/iomem`, the device tree's
+  carve-outs): no region the firmware marks reserved, runtime or MMIO is in Linux's usable RAM
+  (the only overlap is ACPI reclaim memory, kept reserved inside System RAM as usual); 19 of the
+  21 fixed carve-outs lie in firmware-reserved memory and the other two in holes of the map;
+  every firmware-reserved region without a carve-out stays out of System RAM. No difference.
+- **Lead 7, SMMU mappings** (the device tree against the IORT Windows gets): 115 stream IDs
+  match. Windows maps further streams of enabled devices that Linux does not (GPU 2, 4 and 7,
+  MDSS `0x1de1`, crypto `0x83`, camera `0x1800` to `0x19a0`; by their input IDs probably
+  content-protection streams), and Linux maps streams Windows leaves to the firmware (the adsp
+  and cdsp remoteprocs, the GPI DMA and QUP wrappers). Coherency differs: the IORT marks the
+  page-table walks of the apps and Adreno MMU-500s non-coherent and the USB controllers and
+  the adsp and cdsp fastrpc compute banks non-coherent (CCA 0), while the device tree marks
+  them all `dma-coherent`. PCIe, the SMMUv3 and UFS are coherent on both.
+
+Two new leads follow from these, each a device tree variant built by patch 0024 and installed
+as the test kernel's `/boot/dtb-<release>` (the original kept and put back after), screened
+with test 3's `repeat`:
+
+8. **SS1 at runtime** (`glymur-asus-zenbook-a14-ux3407na-ss1.dtb`): the system domain has
+   SS1 (`0x02000154`, entry and exit latency 100 us, minimum residency 7500 us, from the
+   firmware's `_LPI`) as its only state, in place of SS3, as Windows idles. If it passes, the
+   acceptance requirement of SS3 entries is read as SS1 entries, the system state Windows
+   enters at runtime, and keeping DRIPS for suspend becomes its own step.
+9. **Coherency as the IORT** (`glymur-asus-zenbook-a14-ux3407na-noncoherent.dtb`): the two
+   MMU-500s, the enabled USB controllers and the fastrpc compute banks without
+   `dma-coherent`.
+
+The device bisection of lead 7 follows them. The Linux side of lead 6 (the ftrace of RPMh
+messages around SS3) is recorded in the next result.
+
+Next: lead 8, then lead 9.
