@@ -117,32 +117,46 @@ spec is then revised rather than the lead built differently.
 Linux runs at EL1 under Qualcomm's hypervisor (Gunyah), which Windows replaces with Hyper-V
 through Secure Launch. If the resets come from the hypervisor's part in cluster and system
 power-down, they stop when Linux runs at EL2 without it. The owner has approved this boot change;
-it runs only once leads 2 to 4 and the combinations named in Results have failed.
+it runs only once leads 1 to 4 and the combinations named in Results have failed.
 
 - **slbounce:** [slbounce](https://github.com/TravMurav/slbounce) is a UEFI driver that uses
-  the firmware's Secure Launch to start the next image at EL2 instead of under the hypervisor.
-  It is built from its source on the lab computer (never on the laptop), and its `slbounce.efi`
-  goes to the ESP in a folder of its own. A GRUB menu entry of its own loads it before the
-  kernel; the normal entries stay as they are.
-- **tcblaunch.exe:** slbounce needs Windows' Secure Launch binary. The install copies
-  `Windows/System32/tcblaunch.exe` from the laptop's Windows partition (`OS`, NTFS, mounted
-  read-only for the copy) to the ESP next to `slbounce.efi`. The file is Microsoft's: it is
-  never committed, published or copied off the laptop.
+  the firmware's Secure Launch to start the OS at EL2 instead of under the hypervisor. It is
+  fetched only from its upstream repository and built on the lab computer with its own
+  Makefile (never on the laptop). It switches only when the device tree installed for the
+  kernel has the GPU's `zap-shader` node disabled.
+- **tcblaunch.exe:** slbounce needs Windows' Secure Launch binary. The laptop's own copy
+  (`Windows/System32/tcblaunch.exe`, 10.0.28000.3501) is used, copied from the Windows
+  partition (`OS`, NTFS, mounted read-only for the copy) to the root of the EFI system
+  partition, where slbounce looks for it. Its author reports that versions newer than
+  10.0.26100.1742 lack error handling it relies on; if slbounce fails with this copy, the lead
+  stops and is reported, and no other copy is fetched. The file is Microsoft's: it is never
+  committed, published or copied off the laptop.
+- **Loader:** one GRUB menu entry of its own (an `/etc/grub.d` script) chainloads
+  systemd-boot from the EFI system partition. systemd-boot is the `systemd-bootaa64.efi`
+  binary from Ubuntu's `systemd-boot-efi` package, unpacked on the lab computer, not installed
+  with `bootctl`. systemd-boot loads slbounce from its drivers folder
+  (`/EFI/systemd/drivers/slbounceaa64.efi`) and boots one entry: the test kernel (an EFI zboot
+  image), its initramfs and the EL2 device tree, copied to the EFI system partition, with the
+  test kernel's normal command line. No UEFI boot entry is added and no non-volatile UEFI
+  variable is written: there is no `bootctl install`, no `random-seed` file, no `@saved`
+  default and no `efibootmgr`. systemd-boot sets only its volatile status variables, which a
+  reset clears.
 - **EL2 device tree:** the kernel has no Glymur EL2 overlay. A patch adds
-  `glymur-asus-zenbook-a14-el2.dtb`, the A14 device tree with an overlay written after
-  `x1-el2.dtso`: the APSS watchdog on and the SBSA watchdog off, the GPU zap shader and the
-  video codec off, the PCIe SMMU on with `iommu-map` and `msi-map` on the PCIe controllers, and
-  `iommus` on the adsp and cdsp, with Glymur's stream IDs. The EL2 entry boots it with the
-  test kernel and the lead's own command line.
+  `glymur-asus-zenbook-a14-el2.dtb`, the A14 device tree with an overlay that adds a disabled
+  `zap-shader` node to the GPU (at EL2 Linux cannot load the zap shader, and slbounce checks
+  for it). The Glymur device tree already has what `x1-el2.dtso` adds for X1: the PCIe SMMU
+  enabled with `iommu-map` and `msi-map` on the PCIe controllers, `iommus` on the adsp and
+  cdsp, one watchdog (the APSS one), and the video codec disabled.
 - **First boot:** the EL2 entry is booted once with `grub-reboot`, so a boot that fails or
-  hangs (the watchdog or `panic=10` resets it) falls back to the normal entry. The GRUB default
-  stays on the normal test entry until the EL2 boot reaches SSH with `uname -r` the test
-  release and the boot log showing the kernel started at EL2 (`CPU: All CPU(s) started at
-  EL2`); only then does the EL2 entry become the default for the test.
-- **Nothing writes firmware:** no UEFI variable, capsule, flash or firmware setting changes.
-  The ESP gains the slbounce folder and GRUB its entry; both are removed when the tests end.
-- **Test:** test 7's `repeat` on the EL2 boot, with no other lead. The summary states the
-  exception level of each boot.
+  resets falls back to the normal entry. A boot that stops at a menu or prompt is recovered with
+  the Pi keyboard at GRUB, as for lead 3. The GRUB default stays on the normal test entry until
+  the EL2 boot reaches SSH with `uname -r` the test release and the kernel log showing `CPU: All
+  CPU(s) started at EL2`; only then does the EL2 entry become the default for the test.
+- **Nothing writes firmware:** no capsule, flash or firmware setting changes. The EFI system
+  partition gains `tcblaunch.exe`, the systemd-boot files and the kernel files, and GRUB its
+  entry; all are removed when the tests end.
+- **Tests:** test 2's checks on the EL2 boot first (states listed and entered, parameters off,
+  the kernel at EL2), then test 7's `repeat` with no other lead.
 
 ## Revising
 
@@ -269,5 +283,7 @@ the laptop, all read-only, found three things lead 5 as written cannot get past:
 Secure Boot is off, as slbounce requires. No report of slbounce on a Snapdragon X2 Elite was
 found.
 
-Next: the owner decides how lead 5 gets an older `tcblaunch.exe` and which loader starts
-slbounce.
+The owner decided: the laptop's own `tcblaunch.exe` first, and GRUB chainloading
+systemd-boot to load slbounce (see Lead 5).
+
+Next: lead 5, Linux at EL2.
