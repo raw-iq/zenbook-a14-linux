@@ -114,7 +114,7 @@ REMOTEPROC = Path("/sys/class/remoteproc")      # remoteprocN/{name,state}
 LATE_PARAM = ("qcom_q6v5_pas", "late_boot")     # the remoteprocs the kernel leaves unstarted
 LATE_BY = 90        # uptime in seconds at which a late remoteproc starts whatever is pending
 LATE_WAIT = 150     # seconds the late start may take on the laptop
-STATES = ("cluster-cl4", "cluster-cl5", "cluster-ss3")    # the states the target enters
+STATES = ("cluster-cl4", "cluster-cl5", "cluster-ss1", "cluster-ss3")    # reported if listed
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -278,7 +278,8 @@ def laptop_genpd_read():
                      for row in genpd_table(read(folder / "idle_states_desc"))}
             domains[folder.name] = {row["State"]: {"name": names.get(row["State"], "?"),
                                                    "usage": int(row["Usage"]),
-                                                   "rejected": int(row["Rejected"])}
+                                                   "rejected": int(row["Rejected"]),
+                                                   "time_ms": int(row.get("Time(ms)", 0))}
                                     for row in genpd_table(read(folder / "idle_states"))}
     if not domains:
         raise SystemExit(f"no {' or '.join(DOMAINS)} under {GENPD}")
@@ -2669,7 +2670,8 @@ def entered_lines(events):
     for state in STATES:
         keys = [key for key, name in names.items() if name == state]
         if not keys:
-            parts.append(f"{state} not in the device tree")
+            if state in ("cluster-cl4", "cluster-cl5"):
+                parts.append(f"{state} not in the device tree")
             continue
         missing = [short_domain(key[0]) for key in keys if entries.get(key, 0) <= 0]
         parts.append(f"{state} " + (f"NOT entered on {', '.join(missing)}" if missing else
@@ -2903,6 +2905,21 @@ def veto_counts(readings):
     return counted or {}
 
 
+def domain_shares(readings):
+    """{(domain, state): share of the time counted} from the states' time counters (Time(ms)
+    in pm_genpd), between readings on the same boot; {} when the readings carry no times."""
+    if not all("time_ms" in info for r in readings for states in r["domains"].values()
+               for info in states.values()):
+        return {}
+    times, _ = idle_usage([{"boot": r["boot"], "usage": {
+        (domain, state): info["time_ms"] for domain, states in r["domains"].items()
+        for state, info in states.items()}} for r in readings])
+    _, _, _, seconds, _ = domain_counts(readings)
+    if not times or not seconds:
+        return {}
+    return {key: ms / 1000 / seconds for key, ms in times.items()}
+
+
 def domain_line(title, readings):
     """One summary line of the domain idle state entries, their rate and rejections, and the
     vetoes per domain and reason when the kernel counts them."""
@@ -2910,6 +2927,7 @@ def domain_line(title, readings):
     if entries is None:
         return f"  {title}: not counted (no two readings on one boot)"
     vetoes = veto_counts(readings)
+    shares = domain_shares(readings)
     veto_text = ""
     if vetoes is not None:
         domains = sorted({domain for domain, _ in vetoes})
@@ -2919,7 +2937,9 @@ def domain_line(title, readings):
             for domain in domains) or "none counted")
     return (f"  {title} ({seconds:.0f} s counted): " + ", ".join(
         f"{short_domain(domain)} {names[(domain, state)]} {count} "
-        f"({rate_text(count, seconds)}, rejected {refused.get((domain, state), 0)})"
+        f"({rate_text(count, seconds)}, rejected {refused.get((domain, state), 0)}"
+        + (f", {100 * shares[(domain, state)]:.1f} % of the time"
+           if (domain, state) in shares else "") + ")"
         for (domain, state), count in entries.items()) + veto_text
         + ("; not counted across a reset" if gap else ""))
 

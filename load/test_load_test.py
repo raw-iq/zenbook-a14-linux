@@ -407,9 +407,9 @@ class LaptopReaders(Folder):
         self.addCleanup(setattr, lt, "GENPD", old)
         self.assertEqual(lt.laptop_genpd_read()["domains"], {
             "power-domain-system": {"S0": {"name": "cluster-ss3", "usage": 5587,
-                                           "rejected": 560}},
+                                           "rejected": 560, "time_ms": 46002}},
             "power-domain-cpu-cluster0": {"S0": {"name": "cluster-cl5", "usage": 7361,
-                                                 "rejected": 117}}})
+                                                 "rejected": 117, "time_ms": 46002}}})
         lt.GENPD = self.dir / "none"
         with self.assertRaises(SystemExit):
             lt.laptop_genpd_read()
@@ -2217,9 +2217,9 @@ def tearDownModule():
     shutil.rmtree(HERE / "test-work", ignore_errors=True)
 
 
-def target_domains(cl4, cl5, ss3):
-    """A domain reading of the target device tree: CL4 and CL5 on two clusters, SS3."""
-    out = {"power-domain-system": {"S0": {"name": "cluster-ss3", "usage": ss3, "rejected": 0}}}
+def target_domains(cl4, cl5, ss1):
+    """A domain reading of the target device tree: CL4 and CL5 on two clusters, SS1."""
+    out = {"power-domain-system": {"S0": {"name": "cluster-ss1", "usage": ss1, "rejected": 0}}}
     for n in range(2):
         out[f"power-domain-cpu-cluster{n}"] = {
             "S0": {"name": "cluster-cl4", "usage": cl4, "rejected": 0},
@@ -2429,7 +2429,7 @@ class Vetoes(Folder):
                                           "cpu-cluster1 ipi 0 history 0 bias 240"), lines[1])
         self.assertEqual(lt.entered_lines(events), [
             "states entered in the run: cluster-cl4 entered on all 2 domains; cluster-cl5 NOT "
-            "entered on cpu-cluster0; cluster-ss3 entered on all 1 domains"])
+            "entered on cpu-cluster0; cluster-ss1 entered on all 1 domains"])
 
     def test_no_veto_counts_no_veto_text(self):
         write_events(self.dir, [
@@ -2442,6 +2442,26 @@ class Vetoes(Folder):
         self.assertEqual(lt.entered_lines(events), [
             "states entered in the run: cluster-cl4 entered on all 2 domains; cluster-cl5 not "
             "in the device tree; cluster-ss3 NOT entered on system"])
+
+    def test_time_shares(self):
+        def reading(when, boot, ms):
+            doms = target_domains(10, 10, 10)
+            for states in doms.values():
+                for n, info in enumerate(states.values()):
+                    info["time_ms"] = ms * (n + 1)
+            return (when, "domain-usage", {"phase": "idle", "boot": boot, "domains": doms})
+        write_events(self.dir, [reading("2026-12-06T10:00:00Z", BOOT_A, 1000),
+                                reading("2026-12-06T10:02:00Z", BOOT_A, 61000)])
+        line = lt.domain_usage_lines(lt.read_events(self.dir), ("idle", "idle idle"))[0]
+        self.assertIn("system cluster-ss1 0 (0.0/s, rejected 0, 50.0 % of the time)", line)
+        self.assertIn("cpu-cluster1 cluster-cl5 0 (0.0/s, rejected 0, 100.0 % of the time)",
+                      line)
+        events = lt.read_events(self.dir)
+        for e in events:
+            for states in e["domains"].values():
+                for info in states.values():
+                    del info["time_ms"]
+        self.assertNotIn("of the time", lt.domain_line("x", events))
 
     def test_pwr_state_lines(self):
         kernel = {BOOT_A: ["t qcom_q6v5_pas 32300000.remoteproc: pwr_state cdsp on sent to AOSS",
