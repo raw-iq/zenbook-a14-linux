@@ -3,8 +3,10 @@
 The A14 resets without warning under load on Linux (issue #12) whenever its CPU clusters may
 power down. Turning cluster and system idle states off stops the resets but costs the idle power
 that Windows gets from the same states on the same firmware. This spec finds a kernel change
-that stops the resets with every cluster and system idle state Windows uses enabled and
-entered: CL4 and CL5 on every cluster, and SS3 on the system domain. Each lead is a kernel
+that stops the resets with Linux's power management no worse than Windows' on the same
+laptop: the cluster and system idle states Windows enters at idle (CL4 and CL5 on every
+cluster, SS1 on the system domain) enabled, entered and resided in at least as much as on
+Windows, and SS3 (DRIPS) entered in suspend, as Windows keeps it for standby. Each lead is a kernel
 patch behind a switch, tested on the bench with the load test (specs/LOAD.md). The spec is
 revised after each result until one lead, or a combination, passes the acceptance runs; the
 change that passes then becomes part of the A14 kernel on `main`.
@@ -33,6 +35,9 @@ From LOAD tests 6 to 19 and the idle-state research:
 - Linux and Windows run the same soccp, adsp and cdsp images. Neither OS holds a rail, clock
   or bus vote for the cdsp after its start-up handover. Windows sends AOSS a `pwr_state`
   message per subsystem that Linux never sends.
+- Windows idles the system in SS1 (`0x02000154`) and treats DRIPS (`0x0200c354`, the device
+  tree's SS3) as standby: at runtime it vetoes DRIPS (veto reason 5) and never enters it, while
+  Linux entered SS3 at runtime (lead 6).
 - Linux starts at EL2 on every boot (`CPU: All CPU(s) started at EL2`, KVM available), through
   the normal GRUB path; there is no hypervisor below it (see Results, lead 5).
 - Qualcomm's own kernel for this SoC uses the same idle-state values as upstream, but adds a
@@ -44,9 +49,13 @@ From LOAD tests 6 to 19 and the idle-state research:
 
 - **Device tree:** the released A14 device tree with a `cluster_cl4` domain idle state
   (`arm,psci-suspend-param = <0x01000044>`, entry latency 350 us, exit latency 500 us, minimum
-  residency 2500 us) added to each cluster domain's `domain-idle-states` before CL5, and the
-  system domain's SS3 unchanged. This is LOAD's variant B with SS3; it is the set the firmware
-  offers Windows. It becomes a device tree patch in `kernel/patches`.
+  residency 2500 us) added to each cluster domain's `domain-idle-states` before CL5, and on the
+  system domain SS1 (`0x02000154`, entry and exit latency 100 us, minimum residency 7500 us,
+  from the firmware's `_LPI`) for runtime idle. These are the states Windows enters at idle.
+  SS3 (DRIPS, `0x0200c354`) stays for suspend only, as on Windows; until a change keeps it out
+  of runtime idle while suspend still uses it, runs use SS1 alone (lead 8's device tree,
+  `glymur-asus-zenbook-a14-ux3407na-ss1.dtb`). Both become device tree patches in
+  `kernel/patches`.
 - **No workaround settings** in any run that counts: no `--latency`, `--idle`, `--freq`,
   `--floor` or `--cap`, no disabled remoteproc, no disabled idle state.
 
@@ -231,8 +240,36 @@ A lead or combination passes when, on the target configuration with only its par
 
 - `repeat --times 10 --phase bursts --minutes 30 --uptime 120` has no reset;
 - the run of LOAD test 2 (all phases at 30 minutes) has no reset;
-- every run's summary shows CL4 and CL5 entries on every cluster and SS3 entries on the system
-  domain.
+- every run's summary shows CL4 and CL5 entered on every cluster and SS1 on the system domain;
+- in a 2-minute idle after boot settles (the load test's `run --phase idle --minutes 2
+  --uptime 300`), the share of the idle time Linux spends in each of CL4, CL5 and SS1, from the
+  domain idle state time counters, is at least Windows' share in the idle periods of the lead 6
+  trace. Windows' shares, from its coordinated idle entry and exit events (per period, idle
+  before and idle after the bursts, and their mean, which is the reference):
+
+  | State | Idle before | Idle after | Mean |
+  |---|---:|---:|---:|
+  | cluster 0 CL4 | 15.2 % | 18.0 % | 16.6 % |
+  | cluster 0 CL5 | 24.8 % | 39.9 % | 32.4 % |
+  | cluster 1 CL4 | 17.5 % | 13.3 % | 15.4 % |
+  | cluster 1 CL5 | 47.7 % | 53.3 % | 50.5 % |
+  | cluster 2 CL4 | 19.6 % | 15.6 % | 17.6 % |
+  | cluster 2 CL5 | 33.4 % | 38.6 % | 36.0 % |
+  | system SS1 | 28.1 % | 55.5 % | 41.8 % |
+
+  Windows' clusters 0, 1 and 2 are matched to Linux's `power-domain-cpu-cluster0` to `2` in
+  CPU order. A lead that lowers a state's share below Windows' (as lead 1's vetoes cut the
+  entries) fails acceptance even without resets;
+- one suspend and wake through the Pi (specs/PI-BENCH.md) during which the system domain's SS3
+  usage count rises.
+
+Linux's shares come from the `Time(ms)` column of `/sys/kernel/debug/pm_genpd/<domain>/
+idle_states`: the load test reads it with the usage counts and the summary gives each state's
+time in the phase divided by the phase's length.
+
+**Owner test, optional and not part of acceptance:** with the charger unplugged, the battery
+drain over an hour at idle and over an hour in suspend, under each OS. The Pi cannot unplug the
+charger.
 
 The passing change is then made unconditional (no parameter, on by default), the acceptance
 runs are repeated on that build, and the pull request for this branch carries it.
@@ -375,9 +412,10 @@ had not finished when lead 5 ran; the EL2 device tree it ran came from the same 
   Driver, Qualcomm-PEP-ETW_Telemetry, Kernel-Pep and PDC): the two Qualcomm manifest providers
   log no runtime messages (none from the subsystem driver, 10 device statistics from the PEP);
   the PEP's AOSS and RPMh traffic goes through WPP, whose control GUIDs are not registered, so
-  it is not in the trace. The coordinated idle states are: per minute at idle, each cluster
-  enters CL4 and CL5 together 900 to 2,500 times and the system SS1 (`0x02000154`) 4,700 to
-  5,400 times (80 to 90 a second); in the bursts SS1 falls to 33 to 160 a minute. DRIPS
+  it is not in the trace. The coordinated idle states are: at idle each cluster enters CL4
+  and CL5 together 5,000 to 10,200 times a minute (83 to 170 a second) and the system SS1
+  (`0x02000154`) 4,700 to 5,400 times (80 to 90 a second); in the bursts each cluster enters
+  them 3,500 to 4,000 times a minute (about 60 a second) and SS1 falls to 33 to 160. DRIPS
   (`0x0200c354`, the state the device tree calls SS3) is never entered: the kernel records a
   veto of it 17,038 times (`StateIndex=8`, `VetoReason=5`, which the earlier trace decoded as
   "RPMh has a vote"), plus 17 each of reasons 134 to 136. Linux enters SS3 16 to 17 times a
@@ -412,5 +450,25 @@ with test 3's `repeat`:
 
 The device bisection of lead 7 follows them. The Linux side of lead 6 (the ftrace of RPMh
 messages around SS3) is recorded in the next result.
+- **Lead 6, Linux trace** (`7.4.0-rc5-a14-cluster-fix-37`, target device tree with SS3, 6
+  minutes, ftrace of `psci_domain_idle_enter` and the RPMh messages; a first attempt was lost
+  when the laptop reset 30 s into its bursts): the last CPU of the system asked PSCI for SS3
+  (`0x0200c354`) 840 to 890 times a second at idle and 480 in the bursts, more often than the
+  genpd counters show as entries, since most of those requests are refused (rejected).
+  RPMh carried 20,506 messages in the 6 minutes: 10,960 active votes and 4,773 each of sleep
+  and wake set rewrites, which Linux makes before a system power-down when the votes have
+  changed; 14,653 of them came within 5 ms before an SS3 request. Windows' RPMh traffic is not
+  in its trace (WPP), so the comparison rests on the state choice: Windows never requests
+  DRIPS at runtime.
+- **Lead 8, SS1 at runtime** (the SS1 device tree built from patch 0024, installed as the
+  test kernel's device tree; the system domain lists only `cluster-ss1` and enters it): 3 of
+  3 runs reset, 16, 48 and 1753 s into the bursts (uptime 138, 169 and 1873 s), PS_HOLD hard
+  resets with no PMIC fault. Entries per second in the bursts: CL4 0.9 to 3.6 per cluster,
+  CL5 8.6 to 45, SS1 16 to 18, with rejection counts 0.6 to 2.2 times the entry counts (SS3
+  in test 3 had a similar share). SS1 in place of SS3 does not stop the resets.
 
-Next: lead 8, then lead 9.
+The target configuration now follows Windows (SS1 at runtime, SS3 for suspend; see Target
+configuration and Acceptance), so the remaining leads run on lead 8's device tree as their
+baseline, and its 3 of 3 resets stand as the baseline result.
+
+Next: lead 9 (coherency as the IORT) on the SS1 target, then the device bisection.
