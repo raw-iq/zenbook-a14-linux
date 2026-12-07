@@ -284,8 +284,11 @@ on a variant use `--dtb`.
     `/dev/watchdog0`, sets 30 s, pets once and closes it without the magic character, so the
     watchdog keeps counting with nobody petting. The run records the last sample, the USB drop
     and the PMIC reading after the bite, the signature to compare the two reset classes with.
-    The run without `qcom_wdt` loaded waits for the owner (a hang would then need the power
-    button).
+    Then, approved by the owner while they are at the laptop, test 3's `repeat` on the SS1
+    target with `modprobe.blacklist=qcom_wdt` (checked on `/proc/cmdline`, and `lsmod` shows no
+    `qcom_wdt` on each boot): if the 20 s class still resets at about 21 s, the APSS watchdog is
+    not behind it; if the laptop hangs instead, the run stops at once so the owner can press the
+    power button, and the camera shows the frozen screen.
 14. **Lead 1 at stronger settings** (`cpuidle_psci_domain.veto=1
     cpuidle_psci_domain.veto_bias_us=100000`), 10 runs of 30-minute bursts: does the reset
     rate keep falling with the entry count?
