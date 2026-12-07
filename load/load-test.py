@@ -108,6 +108,8 @@ TZ_LINES = 20       # TZ log ring buffer lines shown under a reset
 GRUB_DROPIN = "/etc/default/grub.d/a14-load.cfg"    # the --cmdline drop-in on the laptop
 MODULES = Path("/sys/module")       # <module>/parameters/<parameter>
 VETOES = Path("/sys/kernel/debug/cpuidle_psci_domain/vetoes")   # the CPU PM domain vetoes
+QCOM_STATS = Path("/sys/kernel/debug/qcom_stats")     # sleep counters the firmware keeps
+STATS_SHOWN = ("apss", "cxsd", "aosd", "ddr", "cdsp", "adsp", "soccp")  # in the summary
 VETO_REASONS = ("ipi", "history", "bias")
 PLATFORM = Path("/sys/bus/platform/devices")    # <device>/state_synced, <device>/of_node
 PROVIDER_CELLS = ("#interconnect-cells", "#clock-cells", "#power-domain-cells")
@@ -293,6 +295,35 @@ def laptop_genpd_read():
     vetoes = veto_table(read(VETOES))
     if vetoes:
         out["vetoes"] = vetoes
+    stats = qcom_stats(QCOM_STATS)
+    if stats:
+        out["stats"] = stats
+    return out
+
+
+def stats_entry(text):
+    """{"count", "duration"} of one qcom_stats file ("Count: N" ... "Accumulated Duration: N"),
+    or None for a file in another format."""
+    fields = {}
+    for line in (text or "").splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    try:
+        return {"count": int(fields["Count"]), "duration": int(fields["Accumulated Duration"])}
+    except (KeyError, ValueError):
+        return None
+
+
+def qcom_stats(folder):
+    """{name: {"count", "duration"}} of the qcom_stats sleep counters (the firmware's own
+    counts of subsystem and system sleeps); {} without them."""
+    out = {}
+    if not Path(folder).is_dir():
+        return out
+    for path in sorted(Path(folder).iterdir()):
+        entry = stats_entry(read(path))
+        if entry is not None:
+            out[path.name] = entry
     return out
 
 
@@ -1873,7 +1904,8 @@ class Run:
         self.domains_read = time.monotonic()
         self.event("domain-usage", phase=self.phase, boot=reading["boot"],
                    domains=reading["domains"], **({"at": at} if at else {}),
-                   **({"vetoes": reading["vetoes"]} if "vetoes" in reading else {}))
+                   **({"vetoes": reading["vetoes"]} if "vetoes" in reading else {}),
+                   **({"stats": reading["stats"]} if "stats" in reading else {}))
 
     def last_domains(self, phase, boot):
         """Record the domain stream's last reading of boot, taken before the streams stopped,
@@ -1885,7 +1917,8 @@ class Run:
         self.domains_read = last[1]
         self.event("domain-usage", phase=phase, boot=boot, domains=last[2]["domains"],
                    at="last-reading", read_at=last[0],
-                   **({"vetoes": last[2]["vetoes"]} if "vetoes" in last[2] else {}))
+                   **({"vetoes": last[2]["vetoes"]} if "vetoes" in last[2] else {}),
+                   **({"stats": last[2]["stats"]} if "stats" in last[2] else {}))
 
     def read_domain_stream(self, stream):
         for line in stream.stdout:
@@ -3097,6 +3130,14 @@ def domain_line(title, readings):
             f"{short_domain(domain)} " + " ".join(
                 f"{reason} {vetoes.get((domain, reason), 0)}" for reason in VETO_REASONS)
             for domain in domains) or "none counted")
+    stats_text = ""
+    if any("stats" in r for r in readings):
+        counted, _ = idle_usage([{"boot": r["boot"], "usage": {
+            name: entry["count"] for name, entry in r.get("stats", {}).items()}}
+            for r in readings])
+        shown = [n for n in STATS_SHOWN if n in (counted or {})]
+        stats_text = "; firmware sleeps: " + (", ".join(
+            f"{n} {counted[n]} ({rate_text(counted[n], seconds)})" for n in shown) or "none")
     return (f"  {title} ({seconds:.0f} s counted): " + ", ".join(
         f"{short_domain(domain)} {names[(domain, state)]} completed {count} "
         f"({rate_text(count, seconds)}), requested "
@@ -3105,7 +3146,7 @@ def domain_line(title, readings):
         f"{refused.get((domain, state), 0)}"
         + (f", {100 * shares[(domain, state)]:.1f} % of the time"
            if (domain, state) in shares else "")
-        for (domain, state), count in entries.items()) + veto_text
+        for (domain, state), count in entries.items()) + veto_text + stats_text
         + ("; not counted across a reset" if gap else ""))
 
 

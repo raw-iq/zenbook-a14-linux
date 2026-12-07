@@ -2506,6 +2506,27 @@ class Vetoes(Folder):
                     del info["time_ms"]
         self.assertNotIn("of the time", lt.domain_line("x", events))
 
+    def test_firmware_sleep_counters(self):
+        folder = self.dir / "qcom_stats"
+        folder.mkdir()
+        (folder / "apss").write_text("Count: 5311\nLast Entered At: 2\nLast Exited At: 3\n"
+                                     "Accumulated Duration: 1223585463\n")
+        (folder / "ddr_stats").write_text("DDR LPM Stat Name:0xd4\tcount:0\tDuration (ticks):0\n")
+        self.assertEqual(lt.qcom_stats(folder), {"apss": {"count": 5311,
+                                                          "duration": 1223585463}})
+        self.assertEqual(lt.qcom_stats(self.dir / "none"), {})
+
+        def reading(when, count):
+            return (when, "domain-usage", {"phase": "idle", "boot": BOOT_A,
+                                           "domains": target_domains(0, 0, 0),
+                                           "stats": {"apss": {"count": count, "duration": 0},
+                                                     "cxsd": {"count": 0, "duration": 0}}})
+        write_events(self.dir, [reading("2026-12-07T10:00:00Z", 100),
+                                reading("2026-12-07T10:01:40Z", 1100)])
+        line = lt.domain_usage_lines(lt.read_events(self.dir), ("idle", "idle idle"))[0]
+        self.assertTrue(line.endswith("; firmware sleeps: apss 1000 (10/s), cxsd 0 (0.0/s)"),
+                        line)
+
     def test_pwr_state_lines(self):
         kernel = {BOOT_A: ["t qcom_q6v5_pas 32300000.remoteproc: pwr_state cdsp on sent to AOSS",
                            "t qcom_q6v5_pas 6800000.remoteproc: pwr_state adsp on: AOSS error "
