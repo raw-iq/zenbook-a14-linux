@@ -292,13 +292,31 @@ counters are readable. It is unknown whether the area survives a PS_HOLD reset.
 - The TZ log is read only when asked, with `--tzlog` on `run` and `repeat` (off by default):
   every read so far, in LOAD tests 17 and 19 and CLUSTER-FIX tests 3 and 4, reset the laptop
   before the pointer word was returned, so a run without the option leaves TZ alone.
-- With `--tzlog`, the run reads the TZ log at the start of the run and after every reset: it
-  reads the pointer word and then the area it names (`0x4000` bytes) through a read-only `mmap`
-  of `/dev/mem` on the laptop, as root, in aligned 32-bit words, and saves the raw bytes on the
-  Pi as `tzlog-<boot id>.bin` in the run directory. The bytes stay on the Pi; they are never
-  committed or posted. A `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns
-  EFAULT for any address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is
-  not in it.
+- With `--tzlog`, the run reads the TZ log at the start of the run and after every reset,
+  through a read-only `mmap` of `/dev/mem` on the laptop, as root, in aligned 32-bit words. A
+  `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns EFAULT for any
+  address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is not in it.
+- The read is in stages. The reader on the laptop prints one JSON line per stage, appends the
+  line to `/var/log/a14-tzlog.jsonl` (mode 0600) with `fsync`, and reads the next stage only
+  after the Pi has acknowledged the line on the reader's standard input. The Pi sends the
+  reader's source first on that same standard input, and then one line per acknowledgement.
+  The stages:
+  1. `pointer`: the pointer word at `0x14680720` alone. A pointer of 0 ends the read.
+  2. `classify`: the address the pointer holds, classified with no memory read as inside a
+     `reg` range of a node under the live device tree's `reserved-memory`
+     (`/sys/firmware/devicetree/base/reserved-memory`; a carve-out, with the node's name),
+     else inside a `System RAM` range of `/proc/iomem`, else neither.
+  3. `first word`: the first 32-bit word of the area.
+  4. `header`: the other nine words of the `tzdbg_t` header.
+  5. `page 1`, `page 2`, ...: the rest of the area (`0x4000` bytes from the pointer, which
+     hold the tables and the ring buffer), one stage per page of memory.
+- `--tzlog classify` stops after the `classify` stage, so nothing but the pointer word is
+  read.
+- A reset, a fault or a lost connection during the read is attributed to the stage whose line
+  the Pi did not receive (`pointer` if none arrived): the summary names that stage with its
+  address, and for every read the last stage that read.
+- If every stage reads, the Pi saves the area's raw bytes as `tzlog-<boot id>.bin` in the run
+  directory. The bytes stay on the Pi; they are never committed or posted.
 - The Pi decodes the header with the `tzdbg_t` layout of Qualcomm's `tz_log.c` and the ring
   buffer as text. The summary shows, under each reset, the reset type and count per CPU, the
   counters that changed against the reading at the run start, and the last 20 ring buffer lines
