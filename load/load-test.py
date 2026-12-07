@@ -36,8 +36,9 @@ Commands:
 
 Every run also has the laptop's netconsole send each kernel message over UDP to the Pi
 (netconsole.log), copies the devcoredump data to the run directory when a remoteproc crashes
-(dumps/; firmware memory, kept on the Pi), and with --tzlog reads TZ's diagnostic log at the
-start and after every reset (tzlog-<boot id>.bin; kept on the Pi).
+(dumps/; firmware memory, kept on the Pi), and with --tzlog reads TZ's diagnostic log in
+stages at the start and after every reset (tzlog-<boot id>.bin; kept on the Pi). --tzlog
+classify stops after the stage that says where the log's address is, before the log is read.
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
 the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
@@ -584,20 +585,84 @@ def read_phys(path, address, size):
     return struct.pack(f"<{len(values)}I", *values)
 
 
-def laptop_tzlog():
-    """Print the TZ log pointer and then the area it names as JSON lines (root). The pointer
-    line comes first, so a read of the area that kills this process still leaves it."""
-    out = {"boot": read("/proc/sys/kernel/random/boot_id")}
-    where = TZ_LOG_POINTER
-    try:
-        out["pointer"] = struct.unpack("<I", read_phys(DEVMEM, where, 4))[0]
-        print(json.dumps(out), flush=True)
-        if out["pointer"]:
-            where = out["pointer"]
-            out["raw"] = read_phys(DEVMEM, where, TZ_LOG_SIZE).hex()
-    except (OSError, ValueError) as error:
-        out["error"] = f"0x{where:08x}: {error}"
-    print(json.dumps(out), flush=True)
+def tz_classify(address, iomem, reserved):
+    """Where a physical address is, with no memory read: {"where": "carve-out", "name": node}
+    if a reg range of a node in reserved (the device tree's reserved-memory directory) holds
+    it, else {"where": "System RAM"} if a System RAM range of iomem (the text of /proc/iomem as
+    root reads it) does, else {"where": "neither"}."""
+    address_cells, size_cells = (int.from_bytes((reserved / name).read_bytes(), "big")
+                                 for name in ("#address-cells", "#size-cells"))
+    split, width = 4 * address_cells, 4 * (address_cells + size_cells)
+    for node in sorted(reserved.iterdir()):
+        reg = node / "reg"
+        if not reg.is_file():
+            continue
+        data = reg.read_bytes()
+        for at in range(0, len(data) - width + 1, width):
+            start = int.from_bytes(data[at:at + split], "big")
+            if start <= address < start + int.from_bytes(data[at + split:at + width], "big"):
+                return {"where": "carve-out", "name": node.name}
+    for line in iomem.splitlines():
+        span, _, name = line.partition(" : ")
+        if name.strip() == "System RAM":
+            first, last = (int(end, 16) for end in span.strip().split("-"))
+            if first <= address <= last:
+                return {"where": "System RAM"}
+    return {"where": "neither"}
+
+
+def tz_stages(pointer, page):
+    """The stages that read the TZ log area at pointer, as (stage, address, bytes): the first
+    word, the rest of the tzdbg_t header, then the rest of the area (the tables and the ring
+    buffer) one page of memory at a time."""
+    header = 4 * len(TZ_HEADER)
+    yield "first word", pointer, 4
+    yield "header", pointer + 4, header - 4
+    at, end, n = pointer + header, pointer + TZ_LOG_SIZE, 1
+    while at < end:
+        stop = min(end, at - at % page + page)
+        yield f"page {n}", at, stop - at
+        at, n = stop, n + 1
+
+
+def laptop_tzlog(classify_only, acks):
+    """Read the TZ log in stages (root): the pointer word, where the address it holds is
+    (tz_classify; the last stage if classify_only), then tz_stages. Each stage is one JSON
+    line, printed and appended to TZ_STAGES with fsync, and the next stage is read only once
+    a line has come on acks (the Pi has the stage's line). A stage that cannot read says so
+    in its line and ends the read, as does a pointer of 0. A line names the stage after it
+    ("next"), so whoever holds the last line knows which stage did not report."""
+    boot = read("/proc/sys/kernel/random/boot_id")
+    ahead = [("pointer", TZ_LOG_POINTER, 4)]
+    while ahead:
+        stage, address, size = ahead.pop(0)
+        line = {"boot": boot, "stage": stage, "address": address}
+        try:
+            if stage == "classify":
+                line.update(tz_classify(address, IOMEM.read_text(), RESERVED))
+                if not classify_only:
+                    ahead = list(tz_stages(address, mmap.PAGESIZE))
+            elif stage == "pointer":
+                line["pointer"] = struct.unpack("<I", read_phys(DEVMEM, address, size))[0]
+                if line["pointer"]:
+                    ahead = [("classify", line["pointer"], 0)]
+            else:
+                line["raw"] = read_phys(DEVMEM, address, size).hex()
+        except (OSError, ValueError) as error:
+            line["error"] = str(error)
+            ahead = []
+        if ahead:
+            line["next"] = list(ahead[0][:2])
+        text = json.dumps(line)
+        print(text, flush=True)
+        fd = os.open(TZ_STAGES, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (text + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if ahead and not acks.readline():
+            break       # the Pi is gone: read no further
     return 0
 
 
@@ -895,6 +960,10 @@ def pmic_reading(user):
 # picks them from the offsets instead and names the layout it chose.
 
 DEVMEM = Path("/dev/mem")
+IOMEM = Path("/proc/iomem")
+RESERVED = Path("/sys/firmware/devicetree/base/reserved-memory")
+TZ_STAGES = Path("/var/log/a14-tzlog.jsonl")    # every stage line of the reader, on the laptop
+TZ_WAIT = 60        # seconds for the whole staged read
 TZ_LOG_POINTER = 0x14680720
 TZ_LOG_SIZE = 0x4000
 TZ_HEADER = ("magic_num", "version", "cpu_count", "vmid_info_off", "boot_info_off",
@@ -1401,6 +1470,12 @@ class NetconsoleLog:
 
 # On the Pi: the run
 
+def stdin_script(length):
+    """Python source for python3 -c that runs the first length bytes of standard input as
+    the script and leaves the rest of standard input to it. No double quote in it."""
+    return f"import sys; exec(compile(sys.stdin.buffer.read({length}), 'load-test.py', 'exec'))"
+
+
 def ssh_argv(user, command):
     return ["ssh", "-i", str(PI_KEY), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -1443,6 +1518,7 @@ class Run:
         self.copied = set()         # (boot, devcdN) copied
         self.dump_lock = threading.Lock()
         self.tz_on = False          # the TZ log reads work: read again after each reset
+        self.tz_classify = False    # --tzlog classify: stop before the TZ log area is read
         self.cmdline = None         # --cmdline: the words added to the kernel command line
         self.dropin = False         # the --cmdline GRUB drop-in is on the laptop
         self.late = []              # remoteprocs the run starts on each boot (late_boot)
@@ -2079,27 +2155,52 @@ class Run:
             reading = {"error": str(error)}
         self.event("pmic", phase=self.phase, **reading)
 
+    def tzlog_argv(self, length):
+        """The command that runs the TZ log reader on the laptop: Python takes the reader's
+        source as the first length bytes of standard input, which leaves the rest of standard
+        input to the reader for the acknowledgements."""
+        return ssh_argv(self.user, f'sudo python3 -I -c "{stdin_script(length)}" _tzlog'
+                        + (" classify" if self.tz_classify else ""))
+
     def tzlog_script(self):
-        """(exit status or None, the JSON readings, the other output) of the TZ log reader on
-        the laptop."""
-        with open(__file__, "rb") as script:
-            try:
-                result = subprocess.run(ssh_argv(self.user, "sudo python3 -I - _tzlog"),
-                                        stdin=script, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, timeout=60)
-            except subprocess.TimeoutExpired:
-                return None, [], "no answer in 60 s"
+        """(exit status or None, the stage lines, the other output) of the TZ log reader on
+        the laptop. Every stage line is acknowledged as it arrives, so the reader reads its
+        next stage only when the Pi has the line of the one before."""
+        source = Path(__file__).read_bytes()
+        process = subprocess.Popen(self.tzlog_argv(len(source)), stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        timer = threading.Timer(TZ_WAIT, process.kill)
+        timer.start()
         readings, other = [], []
-        for line in result.stdout.splitlines():
+        try:
+            process.stdin.write(source)
+            process.stdin.flush()
+        except OSError:
+            pass            # the reader is gone: its output and exit status say how
+        for raw in process.stdout:
+            line = raw.decode("utf-8", "replace").strip()
             try:
                 reading = json.loads(line)
             except ValueError:
                 reading = None
-            if isinstance(reading, dict):
+            if isinstance(reading, dict) and "stage" in reading:
                 readings.append(reading)
-            elif line.strip():
-                other.append(line.strip())
-        return result.returncode, readings, "\n".join(other)
+                try:
+                    process.stdin.write(b"ack\n")
+                    process.stdin.flush()
+                except OSError:
+                    pass
+            elif line:
+                other.append(line)
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        status = process.wait()
+        timer.cancel()
+        if status == -signal.SIGKILL:
+            return None, readings, f"no answer in {TZ_WAIT} s"
+        return status, readings, "\n".join(other)
 
     def wait_answer(self):
         """(the boot ID once the laptop answers SSH, seconds waited), or (None, WAIT_SSH)."""
@@ -2119,33 +2220,44 @@ class Run:
         return name
 
     def read_tzlog(self, why, boot):
-        """Read the TZ log into tzlog-<boot>.bin: at the start, and after a reset while the
-        reads work. A read that is refused, faults or resets the laptop stops the reads for
-        the run. Returns the boot ID after the read, or None if the laptop does not answer."""
+        """Read the TZ log in stages into tzlog-<boot>.bin: at the start, and after a reset
+        while the reads work. A read that is refused, faults or resets the laptop stops the
+        reads for the run, and is put down to the stage whose line did not arrive. Returns
+        the boot ID after the read, or None if the laptop does not answer."""
         if why != "start" and not self.tz_on:
             return boot
         status, readings, other = self.tzlog_script()
         last = readings[-1] if readings else {}
         data = {"phase": self.phase, "why": why, "boot": boot}
-        if "pointer" in last:
-            data["pointer"] = f"0x{last['pointer']:08x}"
-        if "raw" in last:
+        for line in readings:
+            if "pointer" in line:
+                data["pointer"] = f"0x{line['pointer']:08x}"
+            if "where" in line:
+                data["area_in"] = {key: line[key] for key in ("where", "name") if key in line}
+            if "error" not in line:
+                data["last_stage"] = [line["stage"], f"0x{line['address']:08x}"]
+        raw = bytes.fromhex("".join(line.get("raw", "") for line in readings))
+        missing = last.get("next") if readings else ["pointer", TZ_LOG_POINTER]
+        if "error" in last:
+            data.update(result="refused", error=f"{last['stage']} at 0x{last['address']:08x}: "
+                                                f"{last['error']}")
+        elif missing:
+            data.update(result="faulted", status=status, error=(other or "no output")[-500:],
+                        missing_stage=[missing[0], f"0x{missing[1]:08x}"])
+        elif len(raw) == TZ_LOG_SIZE:
             name = self.tz_file(boot)
-            (self.dir / name).write_bytes(bytes.fromhex(last["raw"]))
+            (self.dir / name).write_bytes(raw)
             data.update(result="read", file=name)
-        elif "error" in last:
-            data.update(result="refused", error=last["error"])
-        elif last.get("pointer") == 0 and status == 0:
+        elif last.get("pointer") == 0:
             data["result"] = "pointer 0"
         else:
-            data.update(result="faulted", status=status,
-                        error=(other or "no output")[-500:])
+            data["result"] = "classified"
         now, waited = self.wait_answer()
         if now is None:
             data.update(result="no answer", waited_s=waited)
         elif now != boot:
             data.update(result="reset", boot_after=now, ssh_back_after_s=waited)
-        self.tz_on = data["result"] in ("read", "pointer 0")
+        self.tz_on = data["result"] in ("read", "pointer 0", "classified")
         self.event("tzlog", **data)
         if data["result"] == "reset":
             self.event("kernel", phase=self.phase, release=self.kernel_release(), boot_id=now)
@@ -2434,6 +2546,7 @@ def load_run(args, steps, cap, extra):
     run.idle_cpus = getattr(args, "idle_cpus", None)
     run.latency_us = getattr(args, "latency", None)
     run.cmdline = getattr(args, "cmdline", None)
+    run.tz_classify = getattr(args, "tzlog", False) == "classify"
     run.dtb = getattr(args, "dtb", None)
     run.late = late_names(run.cmdline)
     if run.idle_cpus is not None and run.idle_spec is None:
@@ -2448,7 +2561,7 @@ def load_run(args, steps, cap, extra):
               idle=run.idle_spec or "",
               idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "",
               latency=run.latency_us if run.latency_us is not None else "",
-              cmdline=run.cmdline or "", tzlog=bool(getattr(args, "tzlog", False)),
+              cmdline=run.cmdline or "", tzlog=getattr(args, "tzlog", False),
               **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
@@ -2962,27 +3075,40 @@ def tz_decoded(folder, event):
 
 
 def tz_result_text(folder, event):
-    """What a TZ log read did, in words."""
+    """What a TZ log read did, in words: the pointer, where the address it holds is, the last
+    stage that read and, for a read that did not finish, the stage whose line did not
+    arrive. A reading with no stages recorded only says that it happened during the read."""
     result, pointer = event["result"], event.get("pointer")
     at = f"pointer 0x{TZ_LOG_POINTER:08x} reads {pointer}" if pointer else "pointer not read"
+    area, last, missing = (event.get(key) for key in ("area_in", "last_stage", "missing_stage"))
+    if area:
+        at += ", an address in " + {"carve-out": f"the carve-out {area.get('name')}",
+                                    "System RAM": "System RAM",
+                                    "neither": "neither System RAM nor a carve-out"}[area["where"]]
+    if last:
+        at += f", last stage read: {last[0]} at {last[1]}"
+    where = (f"in the stage {missing[0]} at {missing[1]}, whose line did not arrive" if missing
+             else "during the read")
     if result == "read":
         decoded = tz_decoded(folder, event)
         return (f"read 0x{TZ_LOG_SIZE:x} bytes, {at}, {event['file']}: "
                 + (tz_state_text(decoded) if decoded else "file missing"))
     if result == "pointer 0":
         return f"{at}: no TZ log area"
+    if result == "classified":
+        return f"{at}: stopped after the classification, the area was not read"
     if result == "refused":
         return f"refused ({at}): {event['error']}"
     if result == "faulted":
-        return f"faulted ({at}), exit status {event.get('status')}: {event['error']}"
+        return f"faulted {where} ({at}), exit status {event.get('status')}: {event['error']}"
     if result == "reset":
-        return (f"the laptop reset during the read ({at}), boot ID {event['boot']} -> "
+        return (f"the laptop reset {where} ({at}), boot ID {event['boot']} -> "
                 f"{event['boot_after']}, SSH back after {event['ssh_back_after_s']} s")
-    return f"no SSH answer within {event.get('waited_s')} s after the read ({at})"
+    return f"no SSH answer within {event.get('waited_s')} s, lost {where} ({at})"
 
 
 def tz_stop_lines(events, tz, indent):
-    if tz["result"] in ("read", "pointer 0"):
+    if tz["result"] in ("read", "pointer 0", "classified"):
         return []
     out = [f"{indent}TZ log reads stopped for the rest of the run"]
     if tz["result"] == "reset":
@@ -3520,7 +3646,7 @@ def main(argv=None):
     if argv[:1] == ["_netconsole"]:
         return laptop_netconsole(argv[1:])
     if argv[:1] == ["_tzlog"]:
-        return laptop_tzlog()
+        return laptop_tzlog(argv[1:] == ["classify"], sys.stdin)
     if argv[:1] == ["_latency"]:
         return laptop_latency(int(argv[1]))
     if argv[:1] == ["_params"]:
@@ -3568,9 +3694,12 @@ def main(argv=None):
                              help="a device tree blob on the laptop to boot for the test: "
                                   "installed as the running kernel's /boot/dtb (original kept), "
                                   "then a reboot; put back at the end")
-        command.add_argument("--tzlog", action="store_true",
-                             help="read TZ's diagnostic log at the start and after every reset "
-                                  "(every read so far reset the laptop)")
+        command.add_argument("--tzlog", nargs="?", const=True, default=False,
+                             choices=("classify",),
+                             help="read TZ's diagnostic log in stages at the start and after "
+                                  "every reset (every read so far reset the laptop); with "
+                                  "classify, stop after the stage that says where the log's "
+                                  "address is, before the log is read")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "

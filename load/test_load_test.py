@@ -2,11 +2,15 @@
 """Unit tests of load-test.py with made-up data; no SSH and no laptop."""
 
 import csv
+import hashlib
 import importlib.util
+import io
 import json
 import re
+import shlex
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import unittest
@@ -477,7 +481,7 @@ class FakeRun(lt.Run):
         self.genpd, self.watchdog, self.holders = genpd(), "0", []
         self.latency_now = None         # what the laptop reads back; None: as asked
         self.netconsole_calls, self.printk = [], 4
-        self.tz = []        # (status, readings, other output) answered in turn; then pointer 0
+        self.tz = []        # (status, stage lines, other output) answered in turn; then pointer 0
         self.params_calls, self.param_values, self.late_calls = [], {}, 0
         self.cmdline_now = "BOOT_IMAGE=/boot/vmlinuz ro quiet"
 
@@ -502,7 +506,8 @@ class FakeRun(lt.Run):
     def tzlog_script(self):
         if self.tz:
             return self.tz.pop(0)
-        return 0, [{"boot": self.idle_boot, "pointer": 0}], ""
+        return 0, [{"boot": self.idle_boot, "stage": "pointer",
+                    "address": lt.TZ_LOG_POINTER, "pointer": 0}], ""
 
     def start_receiver(self):
         self.receiver, self.pi_ip = "listening", "10.42.0.1"
@@ -1011,6 +1016,16 @@ class Commands(Folder):
         kinds = [e["kind"] for e in lt.read_events(self.run.dir)]
         self.assertEqual(kinds[:5], ["start", "cmdline", "pmic", "tzlog", "netconsole-set"])
         self.assertEqual(lt.read_events(self.run.dir)[3]["why"], "start")
+
+    def test_tzlog_classify_stops_the_reader_at_the_classification(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1", "--tzlog"]), 0)
+        self.assertFalse(self.run.tz_classify)
+        self.assertIs(lt.read_events(self.run.dir)[0]["tzlog"], True)
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1", "--tzlog",
+                                  "classify"]), 0)
+        self.assertTrue(self.run.tz_classify)
+        starts = [e for e in lt.read_events(self.run.dir) if e["kind"] == "start"]
+        self.assertEqual(starts[-1]["tzlog"], "classify")
 
     def test_run_leaves_the_tz_log_alone_by_default(self):
         self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
@@ -2013,6 +2028,20 @@ def tz_area(cpus=4, counter=100, resets=1, text="", position=32, ring_len=512, i
 
 
 TZ_BOOT = "".join(f"TZ boot line {n}\n" for n in range(5))
+TZ_AREA = 0x14690000    # where the made-up pointer word says the area is
+# /proc/iomem as root reads it; the reserved-memory nodes of TzLog.machine go with it
+TZ_IOMEM = """14680000-1468ffff : 14680000.sram sram@14680000
+80000000-80bfffff : System RAM
+  80010000-80a8ffff : Kernel code
+  80a90000-80bfffff : reserved
+81c00000-81ffffff : reserved
+a0000000-bfffffff : System RAM
+"""
+
+
+def run_pages():
+    """The page stages of the made-up area on this machine, as (stage, address, bytes)."""
+    return list(lt.tz_stages(TZ_AREA, lt.mmap.PAGESIZE))[2:]
 
 
 class TzLog(Folder):
@@ -2025,37 +2054,226 @@ class TzLog(Folder):
         with self.assertRaises(ValueError):
             lt.read_phys(path, 0x1722, 4)
 
-    def laptop(self):
-        sys.stdout, out = open(self.dir / "out", "w"), sys.stdout
-        try:
-            self.assertEqual(lt.laptop_tzlog(), 0)
-        finally:
-            sys.stdout.close()
-            sys.stdout = out
-        return [json.loads(line) for line in (self.dir / "out").read_text().splitlines()]
+    def machine(self, area=None, pointer=TZ_AREA, carve=None):
+        """A made-up laptop for the reader: a sparse file for /dev/mem with the pointer word
+        and the area it names, /proc/iomem, a reserved-memory directory (with the node carve
+        over the area if given) and the file of stage lines."""
+        for name in ("DEVMEM", "IOMEM", "RESERVED", "TZ_STAGES"):
+            self.addCleanup(setattr, lt, name, getattr(lt, name))
+        lt.DEVMEM, lt.IOMEM = self.dir / "mem", self.dir / "iomem"
+        lt.RESERVED, lt.TZ_STAGES = self.dir / "reserved-memory", self.dir / "stages.jsonl"
+        with open(lt.DEVMEM, "wb") as file:
+            file.seek(lt.TZ_LOG_POINTER)
+            file.write(struct.pack("<I", pointer))
+            if pointer:
+                file.seek(pointer)
+                file.write(tz_area(text=TZ_BOOT) if area is None else area)
+            file.truncate(max(file.tell(), lt.TZ_LOG_POINTER + 0x10000))
+        lt.IOMEM.write_text(TZ_IOMEM)
+        shutil.rmtree(lt.RESERVED, ignore_errors=True)
+        lt.RESERVED.mkdir()
+        (lt.RESERVED / "#address-cells").write_bytes(struct.pack(">I", 2))
+        (lt.RESERVED / "#size-cells").write_bytes(struct.pack(">I", 2))
+        (lt.RESERVED / "ranges").write_bytes(b"")
+        nodes = {"linux,cma": None, "ramoops@a0000000": [(0xa0000000, 0x100000)],
+                 "tz-mem@d8000000": [(0xd0000000, 0x1000), (0xd8000000, 0x200000)]}
+        if carve:
+            nodes[carve] = [(pointer, lt.TZ_LOG_SIZE)]
+        for name, reg in nodes.items():
+            (lt.RESERVED / name).mkdir()
+            if reg:
+                (lt.RESERVED / name / "reg").write_bytes(
+                    b"".join(struct.pack(">2Q", *span) for span in reg))
 
-    def test_laptop_reads_the_pointer_then_the_area(self):
-        mem = self.dir / "mem"          # sparse: the pointer word and the area it names
-        self.addCleanup(setattr, lt, "DEVMEM", lt.DEVMEM)
-        lt.DEVMEM = mem
+    def laptop(self, classify_only=False, acks=None):
+        """The stage lines the reader prints; every line acknowledged unless acks is given."""
+        real, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            self.assertEqual(lt.laptop_tzlog(classify_only, acks or io.StringIO("ack\n" * 99)),
+                             0)
+            text = sys.stdout.getvalue()
+        finally:
+            sys.stdout = real
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_stages_of_an_area(self):
+        self.assertEqual(list(lt.tz_stages(0x14690800, 0x1000)), [
+            ("first word", 0x14690800, 4), ("header", 0x14690804, 36),
+            ("page 1", 0x14690828, 0x7d8), ("page 2", 0x14691000, 0x1000),
+            ("page 3", 0x14692000, 0x1000), ("page 4", 0x14693000, 0x1000),
+            ("page 5", 0x14694000, 0x800)])
+
+    def test_laptop_reads_the_stages_in_order(self):
         area = tz_area(text=TZ_BOOT)
-        with open(mem, "wb") as file:
-            file.seek(lt.TZ_LOG_POINTER)
-            file.write(struct.pack("<I", 0x14690000))
-            file.seek(0x14690000)
-            file.write(area)
-        first, last = self.laptop()
-        self.assertEqual(first["pointer"], 0x14690000)
-        self.assertNotIn("raw", first)
-        self.assertEqual(bytes.fromhex(last["raw"]), area)
-        with open(mem, "r+b") as file:
-            file.seek(lt.TZ_LOG_POINTER)
-            file.write(bytes(4))
-        self.assertEqual(self.laptop()[-1], {"boot": self.laptop()[-1]["boot"], "pointer": 0})
+        self.machine(area)
+        lines = self.laptop()
+        plan = [("pointer", lt.TZ_LOG_POINTER), ("classify", TZ_AREA)] + [
+            stage[:2] for stage in lt.tz_stages(TZ_AREA, lt.mmap.PAGESIZE)]
+        self.assertEqual([(line["stage"], line["address"]) for line in lines], plan)
+        self.assertEqual([name for name, _ in plan][:5],
+                         ["pointer", "classify", "first word", "header", "page 1"])
+        self.assertEqual([line.get("next") for line in lines],
+                         [list(stage) for stage in plan[1:]] + [None])
+        self.assertEqual(lines[0]["pointer"], TZ_AREA)
+        self.assertEqual(lines[1]["where"], "neither")
+        self.assertEqual(bytes.fromhex(lines[2]["raw"]), area[:4])
+        self.assertEqual(bytes.fromhex(lines[3]["raw"]), area[4:40])
+        self.assertEqual(bytes.fromhex("".join(line.get("raw", "") for line in lines)), area)
+        self.assertTrue(all(line["boot"] == lines[0]["boot"] for line in lines))
+        self.assertEqual([json.loads(line) for line in lt.TZ_STAGES.read_text().splitlines()],
+                         lines)
+        self.assertEqual(lt.TZ_STAGES.stat().st_mode & 0o777, 0o600)
+        self.laptop(classify_only=True)         # the file keeps the lines of every read
+        self.assertEqual(len(lt.TZ_STAGES.read_text().splitlines()), len(lines) + 2)
+
+    def test_laptop_reads_no_stage_before_the_line_before_it_is_acknowledged(self):
+        self.machine()
+        reads, real, test = [], lt.read_phys, self
+        self.addCleanup(setattr, lt, "read_phys", real)
+        lt.read_phys = lambda path, address, size: reads.append(address) or real(path, address,
+                                                                                 size)
+
+        class Acks:
+            """Acknowledges until left acknowledgements are used up; at each wait, the stage
+            lines printed and saved so far are the stages read so far."""
+            def __init__(self, left):
+                self.left, self.waits = left, 0
+
+            def readline(self):
+                self.waits += 1
+                printed = [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
+                saved = [json.loads(line) for line in lt.TZ_STAGES.read_text().splitlines()]
+                test.assertEqual(len(printed), self.waits)
+                test.assertEqual(saved[-self.waits:], printed)
+                test.assertEqual(reads, [line["address"] for line in printed
+                                         if line["stage"] != "classify"])
+                self.left -= 1
+                return "ack\n" if self.left >= 0 else ""
+        acks = Acks(99)
+        lines = self.laptop(acks=acks)
+        self.assertEqual(acks.waits, len(lines) - 1)    # nothing waits after the last stage
+        self.assertEqual(len(reads), len(lines) - 1)
+        del reads[:]
+        lines = self.laptop(acks=Acks(2))       # the line of the first word is not acknowledged
+        self.assertEqual([line["stage"] for line in lines], ["pointer", "classify", "first word"])
+        self.assertEqual(reads, [lt.TZ_LOG_POINTER, TZ_AREA])
+        self.assertEqual(lines[-1]["next"], ["header", TZ_AREA + 4])
+
+    def test_classification(self):
+        self.machine()
+        for address, where in ((0x80000000, {"where": "System RAM"}),
+                               (0x80bfffff, {"where": "System RAM"}),
+                               (0xbfff0000, {"where": "System RAM"}),
+                               (0xd8000000, {"where": "carve-out", "name": "tz-mem@d8000000"}),
+                               (0xd81ffffc, {"where": "carve-out", "name": "tz-mem@d8000000"}),
+                               (0xd0000800, {"where": "carve-out", "name": "tz-mem@d8000000"}),
+                               (0xa0000800, {"where": "carve-out", "name": "ramoops@a0000000"}),
+                               (TZ_AREA, {"where": "neither"}),
+                               (0x80c00000, {"where": "neither"}),
+                               (0xd8200000, {"where": "neither"})):
+            self.assertEqual(lt.tz_classify(address, TZ_IOMEM, lt.RESERVED), where, hex(address))
+
+    def test_laptop_stops_at_the_classification_when_told(self):
+        self.machine(carve="tz-diag@14690000")
+        reads, real = [], lt.read_phys
+        self.addCleanup(setattr, lt, "read_phys", real)
+        lt.read_phys = lambda path, address, size: reads.append(address) or real(path, address,
+                                                                                 size)
+        lines = self.laptop(classify_only=True)
+        self.assertEqual(lines[1:], [{"boot": lines[0]["boot"], "stage": "classify",
+                                      "address": TZ_AREA, "where": "carve-out",
+                                      "name": "tz-diag@14690000"}])
+        self.assertEqual(lines[0]["next"], ["classify", TZ_AREA])
+        self.assertEqual(reads, [lt.TZ_LOG_POINTER])
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.tz = [(0, lines, "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        self.assertTrue(run.tz_on)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["result"], event["last_stage"]),
+                         ("classified", ["classify", "0x14690000"]))
+        self.assertNotIn("file", event)
+        run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.close()
+        text = lt.summary(self.dir)
+        self.assertIn("TZ log, first read (start): pointer 0x14680720 reads 0x14690000, an "
+                      "address in the carve-out tz-diag@14690000, last stage read: classify at "
+                      "0x14690000: stopped after the classification, the area was not read\n",
+                      text)
+        self.assertNotIn("TZ log reads stopped", text)
+
+    def test_laptop_pointer_0_and_a_stage_that_cannot_read(self):
+        self.machine(pointer=0)
+        lines = self.laptop()
+        self.assertEqual(lines, [{"boot": lines[0]["boot"], "stage": "pointer",
+                                  "address": lt.TZ_LOG_POINTER, "pointer": 0}])
+        self.machine(pointer=TZ_AREA + 2)       # not a 32-bit aligned address
+        lines = self.laptop()
+        self.assertEqual([line["stage"] for line in lines], ["pointer", "classify", "first word"])
+        self.assertEqual(lines[-1]["error"], "0x14690002 + 0x4 is not 32-bit aligned")
+        self.assertNotIn("next", lines[-1])
         lt.DEVMEM = self.dir / "missing"
-        reading = self.laptop()
-        self.assertEqual(len(reading), 1)
-        self.assertTrue(reading[0]["error"].startswith("0x14680720: [Errno 2]"))
+        lines = self.laptop()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0]["error"].startswith("[Errno 2]"))
+
+    def test_the_script_and_the_acknowledgements_share_standard_input(self):
+        source = b"import sys\nprint(sys.argv[1:], repr(sys.stdin.readline()), __name__)\n"
+        result = subprocess.run([sys.executable, "-I", "-c", lt.stdin_script(len(source)),
+                                 "_tzlog", "classify"], input=source + b"ack\n",
+                                stdout=subprocess.PIPE, timeout=60)
+        self.assertEqual(result.stdout.decode().strip(),
+                         "['_tzlog', 'classify'] 'ack\\n' __main__")
+        run = self.run_of(lt.Run(self.dir, "tester"))
+        self.assertEqual(run.tzlog_argv(10)[-2], "tester@10.42.0.2")
+        self.assertEqual(shlex.split(run.tzlog_argv(10)[-1]),
+                         ["sudo", "python3", "-I", "-c", lt.stdin_script(10), "_tzlog"])
+        run.tz_classify = True
+        self.assertEqual(shlex.split(run.tzlog_argv(10)[-1])[-2:], ["_tzlog", "classify"])
+
+    def reader_run(self, body):
+        """A run whose TZ log reader is a made-up one on this machine: it takes the source
+        from standard input as the real one does, then runs body."""
+        reader = self.dir / "reader.py"
+        reader.write_text("import hashlib, json, sys, time\n"
+                          "source = hashlib.sha256(sys.stdin.buffer.read(int(sys.argv[1])))"
+                          ".hexdigest()\n" + body)
+
+        class ReaderRun(lt.Run):
+            def tzlog_argv(self, length):
+                return [sys.executable, "-I", str(reader), str(length)]
+        return self.run_of(ReaderRun(self.dir, "tester"))
+
+    def test_the_pi_acknowledges_each_stage_line(self):
+        run = self.reader_run(
+            "acks = []\n"
+            "for n, stage in enumerate(('pointer', 'classify', 'first word')):\n"
+            "    print(json.dumps({'stage': stage, 'address': n, 'source': source,\n"
+            "                      'acks': list(acks)}), flush=True)\n"
+            "    print('not a stage line', flush=True)\n"
+            "    acks.append(sys.stdin.readline())\n"
+            "sys.exit(3)\n")
+        status, readings, other = run.tzlog_script()
+        self.assertEqual(status, 3)
+        self.assertEqual([(r["stage"], r["acks"]) for r in readings],
+                         [("pointer", []), ("classify", ["ack\n"]),
+                          ("first word", ["ack\n", "ack\n"])])
+        self.assertEqual(readings[0]["source"],
+                         hashlib.sha256((HERE / "load-test.py").read_bytes()).hexdigest())
+        self.assertEqual(other, "\n".join(["not a stage line"] * 3))
+
+    def test_a_reader_that_goes_away_or_does_not_answer(self):
+        run = self.reader_run("print(json.dumps({'stage': 'pointer', 'address': 1}), flush=True)\n"
+                              "sys.stdout.close()\nsys.stdin.close()\ntime.sleep(0.3)\n"
+                              "sys.exit(255)\n")
+        status, readings, other = run.tzlog_script()
+        self.assertEqual((status, len(readings), other), (255, 1, ""))
+        self.addCleanup(setattr, lt, "TZ_WAIT", lt.TZ_WAIT)
+        lt.TZ_WAIT = 0.5
+        run = self.reader_run("print(json.dumps({'stage': 'pointer', 'address': 1}), flush=True)\n"
+                              "time.sleep(30)\n")
+        status, readings, other = run.tzlog_script()
+        self.assertEqual((status, len(readings), other), (None, 1, "no answer in 0.5 s"))
 
     def test_decode_plain_log(self):
         decoded = lt.decode_tzlog(tz_area(text=TZ_BOOT))
@@ -2115,16 +2333,23 @@ class TzLog(Folder):
         self.assertEqual(lt.tz_survived(kept, fresh),
                          "no: boot table counters 12036 -> 108, ring buffer bytes written 95 -> 15")
 
+    def stage_lines(self, area, boot=BOOT_A, carve=None):
+        """The stage lines of the reader for area on a made-up laptop running boot."""
+        self.machine(area, carve=carve)
+        return [dict(line, boot=boot) for line in self.laptop()]
+
     def test_start_read_saves_the_area(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
         area = tz_area(text=TZ_BOOT)
-        run.tz = [(0, [{"boot": BOOT_A, "pointer": 0x14690000},
-                       {"boot": BOOT_A, "pointer": 0x14690000, "raw": area.hex()}], "")]
+        run.tz = [(0, self.stage_lines(area), "")]
         self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
         self.assertTrue(run.tz_on)
         event = lt.read_events(self.dir)[-1]
         self.assertEqual((event["kind"], event["result"], event["pointer"], event["file"]),
                          ("tzlog", "read", "0x14690000", f"tzlog-{BOOT_A}.bin"))
+        self.assertEqual(event["area_in"], {"where": "neither"})
+        self.assertEqual(event["last_stage"][0], f"page {len(run_pages())}")
+        self.assertNotIn("missing_stage", event)
         self.assertEqual((self.dir / f"tzlog-{BOOT_A}.bin").read_bytes(), area)
         self.assertEqual(run.tz_file(BOOT_A), f"tzlog-{BOOT_A}-2.bin")
 
@@ -2132,39 +2357,85 @@ class TzLog(Folder):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
         self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
         self.assertTrue(run.tz_on)
-        self.assertEqual(lt.read_events(self.dir)[-1]["result"], "pointer 0")
-        run.tz = [(0, [{"boot": BOOT_A, "error": "0x14680720: [Errno 1] Operation not "
-                        "permitted"}], "")]
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual(event["result"], "pointer 0")
+        self.assertEqual(lt.tz_result_text(self.dir, event), "pointer 0x14680720 reads "
+                         "0x00000000, last stage read: pointer at 0x14680720: no TZ log area")
+        run.tz = [(0, [{"boot": BOOT_A, "stage": "pointer", "address": lt.TZ_LOG_POINTER,
+                        "error": "[Errno 1] Operation not permitted"}], "")]
         run.read_tzlog("reset", BOOT_A)
         self.assertFalse(run.tz_on)
         event = lt.read_events(self.dir)[-1]
         self.assertEqual(event["result"], "refused")
+        self.assertNotIn("last_stage", event)
         self.assertEqual(lt.tz_result_text(self.dir, event),
-                         "refused (pointer not read): 0x14680720: [Errno 1] Operation not "
-                         "permitted")
+                         "refused (pointer not read): pointer at 0x14680720: [Errno 1] "
+                         "Operation not permitted")
         run.read_tzlog("reset", BOOT_A)         # reads stopped: no new event
         self.assertEqual(len(lt.read_events(self.dir)), 2)
 
-    def test_read_that_resets_the_laptop(self):
-        run = self.run_of(FakeRun(self.dir, [None, BOOT_B]))
-        run.tz = [(255, [{"boot": BOOT_A, "pointer": 0x14690000}], "")]
-        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_B)
-        self.assertFalse(run.tz_on)
-        events = lt.read_events(self.dir)
-        self.assertEqual([e["kind"] for e in events], ["tzlog", "kernel", "pmic", "watchdog"])
-        self.assertEqual((events[0]["result"], events[0]["boot_after"]), ("reset", BOOT_B))
-        self.assertTrue(lt.tz_result_text(self.dir, events[0]).startswith(
-            "the laptop reset during the read (pointer 0x14680720 reads 0x14690000), boot ID "
-            f"{BOOT_A} -> {BOOT_B}, SSH back after "))
+    def test_reset_is_put_down_to_the_stage_whose_line_is_missing(self):
+        lines = self.stage_lines(tz_area(text=TZ_BOOT), carve="tz-diag@14690000")
+        for got, missing, last, where in (
+                (0, ["pointer", "0x14680720"], None, "pointer not read"),
+                (1, ["classify", "0x14690000"], ["pointer", "0x14680720"],
+                 "pointer 0x14680720 reads 0x14690000, last stage read: pointer at 0x14680720"),
+                (2, ["first word", "0x14690000"], ["classify", "0x14690000"],
+                 "pointer 0x14680720 reads 0x14690000, an address in the carve-out "
+                 "tz-diag@14690000, last stage read: classify at 0x14690000"),
+                (4, ["page 1", "0x14690028"], ["header", "0x14690004"],
+                 "pointer 0x14680720 reads 0x14690000, an address in the carve-out "
+                 "tz-diag@14690000, last stage read: header at 0x14690004"),
+                (5, ["page 2", "0x14691000"], ["page 1", "0x14690028"],
+                 "pointer 0x14680720 reads 0x14690000, an address in the carve-out "
+                 "tz-diag@14690000, last stage read: page 1 at 0x14690028")):
+            if got == 5 and lt.mmap.PAGESIZE != 0x1000:
+                continue            # the second page starts elsewhere on this machine
+            (self.dir / "events.log").unlink(missing_ok=True)
+            run = self.run_of(FakeRun(self.dir, [BOOT_B]))
+            run.tz = [(255, lines[:got], "")]
+            self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_B)
+            self.assertFalse(run.tz_on)
+            events = lt.read_events(self.dir)
+            self.assertEqual([e["kind"] for e in events], ["tzlog", "kernel", "pmic", "watchdog"])
+            self.assertEqual((events[0]["result"], events[0]["boot_after"]), ("reset", BOOT_B))
+            self.assertEqual(events[0]["missing_stage"], missing)
+            self.assertEqual(events[0].get("last_stage"), last)
+            self.assertNotIn("file", events[0])
+            self.assertTrue(lt.tz_result_text(self.dir, events[0]).startswith(
+                f"the laptop reset in the stage {missing[0]} at {missing[1]}, whose line did "
+                f"not arrive ({where}), boot ID {BOOT_A} -> {BOOT_B}, SSH back after "),
+                lt.tz_result_text(self.dir, events[0]))
+            run.close()
 
-    def test_read_that_faults(self):
-        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
-        run.tz = [(135, [{"boot": BOOT_A, "pointer": 0x14690000}], "Bus error")]
+    def test_reading_with_no_stages_recorded(self):
+        self.assertEqual(lt.tz_result_text(self.dir, {
+            "result": "reset", "pointer": "0x14690000", "boot": BOOT_A, "boot_after": BOOT_B,
+            "ssh_back_after_s": 40}), "the laptop reset during the read (pointer 0x14680720 "
+            f"reads 0x14690000), boot ID {BOOT_A} -> {BOOT_B}, SSH back after 40 s")
+
+    def test_read_that_faults_or_gets_no_answer(self):
+        lines = self.stage_lines(tz_area(text=TZ_BOOT))
+        run = self.run_of(FakeRun(self.dir, [BOOT_A, None]))
+        run.tz = [(135, lines[:3], "Bus error")]
         run.read_tzlog("start", BOOT_A)
         event = lt.read_events(self.dir)[-1]
         self.assertEqual((event["result"], event["status"], event["error"]),
                          ("faulted", 135, "Bus error"))
+        self.assertEqual(lt.tz_result_text(self.dir, event), "faulted in the stage header at "
+                         "0x14690004, whose line did not arrive (pointer 0x14680720 reads "
+                         "0x14690000, an address in neither System RAM nor a carve-out, last "
+                         "stage read: first word at 0x14690000), exit status 135: Bus error")
         self.assertFalse(run.tz_on)
+        self.addCleanup(setattr, lt, "WAIT_SSH", lt.WAIT_SSH)
+        lt.WAIT_SSH = -1
+        run.tz = [(255, lines[:2], "")]
+        self.assertIsNone(run.read_tzlog("start", BOOT_A))
+        self.assertEqual(lt.tz_result_text(self.dir, lt.read_events(self.dir)[-1]),
+                         "no SSH answer within -1 s, lost in the stage first word at "
+                         "0x14690000, whose line did not arrive (pointer 0x14680720 reads "
+                         "0x14690000, an address in neither System RAM nor a carve-out, last "
+                         "stage read: classify at 0x14690000)")
 
     def test_reset_reads_again_and_the_summary_shows_it(self):
         quick_watch(self)
@@ -2172,8 +2443,7 @@ class TzLog(Folder):
         run.event("start", phases=["bursts"], minutes=1, kernel="k", boot_id=BOOT_A)
         start = tz_area(text=TZ_BOOT)
         after = tz_area(counter=500, resets=2, text=TZ_BOOT + "TZ force stop soccp\n")
-        run.tz = [(0, [{"boot": BOOT_A, "pointer": 1, "raw": start.hex()}], ""),
-                  (0, [{"boot": BOOT_B, "pointer": 1, "raw": after.hex()}], "")]
+        run.tz = [(0, self.stage_lines(start), ""), (0, self.stage_lines(after, BOOT_B), "")]
         run.read_tzlog("start", BOOT_A)
         run.phase = "bursts"
         run.take_sample(sample())
@@ -2184,12 +2454,14 @@ class TzLog(Folder):
         self.assertEqual(kinds[kinds.index("reset"):], ["reset", "kernel", "pmic", "watchdog",
                                                         "tzlog", "cmdline", "domain-usage"])
         text = lt.summary(self.dir)
-        self.assertIn("TZ log, first read (start): read 0x4000 bytes, pointer 0x14680720 "
-                      f"reads 0x00000001, tzlog-{BOOT_A}.bin: plain: tzdbg_t", text)
+        last = run_pages()[-1]
+        at = ("read 0x4000 bytes, pointer 0x14680720 reads 0x14690000, an address in neither "
+              f"System RAM nor a carve-out, last stage read: {last[0]} at 0x{last[1]:08x}, ")
+        self.assertIn(f"TZ log, first read (start): {at}tzlog-{BOOT_A}.bin: plain: tzdbg_t",
+                      text)
         self.assertIn("  last ring buffer line: TZ boot line 4\n", text)
         reset = text.split("RESET in bursts")[1]
-        self.assertIn(f"  TZ log after the reset: read 0x4000 bytes, pointer 0x14680720 reads "
-                      f"0x00000001, tzlog-{BOOT_B}.bin: plain", reset)
+        self.assertIn(f"  TZ log after the reset: {at}tzlog-{BOOT_B}.bin: plain", reset)
         self.assertIn("    reset type/count per CPU: cpu0 0x1/2, cpu1 0x1/2", reset)
         self.assertIn("    kept the reading before the reset: yes: boot table counters 2436 -> "
                       "12036", reset)
@@ -2210,8 +2482,9 @@ class TzLog(Folder):
         run.event("start", phases=["cpu"], minutes=1, kernel="k", boot_id=BOOT_A)
         run.close()
         text = lt.summary(self.dir)
-        self.assertIn("TZ log, first read (start): the laptop reset during the read (pointer "
-                      f"not read), boot ID {BOOT_A} -> {BOOT_B}", text)
+        self.assertIn("TZ log, first read (start): the laptop reset in the stage pointer at "
+                      "0x14680720, whose line did not arrive (pointer not read), boot ID "
+                      f"{BOOT_A} -> {BOOT_B}", text)
         self.assertIn("  TZ log reads stopped for the rest of the run\n", text)
         self.assertIn("  PMIC after it: reset trigger PS_HOLD", text)
 
