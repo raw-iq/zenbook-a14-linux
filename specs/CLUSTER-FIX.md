@@ -68,7 +68,9 @@ From LOAD tests 6 to 19 and the idle-state research:
   settings. Each patch says what it changes in its commit message and refers to nothing outside
   this repository.
 - Every parameter is a module or core parameter that can be given on the kernel command line,
-  and reads back from `/sys/module/<name>/parameters/`.
+  and reads back from `/sys/module/<name>/parameters/`. An early parameter that has no
+  `/sys/module` entry (such as `kvm-arm.mode`) is checked on `/proc/cmdline` only, and the
+  summary says so.
 - The kernel is installed as specs/KERNEL-BUILD.md describes and booted once with
   `grub-reboot`. Once it reaches SSH with the expected release, it is made the GRUB default for
   the test, so a reset boots it again; the previous default is restored when the tests end. If
@@ -505,5 +507,26 @@ soccp, then the cdsp and adsp. The next lead narrows that down on the target con
     on each, in that order, stopping at the first with no reset in 3 runs. A disabled
     remoteproc is not a fix (it is a workaround setting); a variant without resets says which
     subsystem the next lead acts on, for example its start-up order, its votes or its memory.
+- **Lead 10, remote processor bisection** (`7.4.0-rc5-a14-cluster-fix-39`, device trees built
+  from patch 0027, SS1 target): without the cdsp 3 of 3 runs reset (uptime 265, 314 and 857
+  s); without the adsp 3 of 3 (uptime 238, 341 and 306 s); without soccp attached 3 of 3
+  (uptime 164, 164 and 305 s). On the target configuration no single subsystem's absence
+  stops the resets; LOAD test 15's 0 of 3 without the cdsp (CL4 alone) does not hold with CL4
+  and CL5.
 
-Next: lead 10, the cdsp first.
+Device groups, subsystems, coherency, the memory map, the system state and the governor have
+all been changed without stopping the resets, while turning the cluster states off stops
+them. What is left is the CPU's own path through a cluster power-down. Every run so far had the
+kernel itself at EL2 (VHE): the firmware starts Linux at EL2, so the kernel runs there, owns
+EL2's state across each power-down and resume, and runs KVM's EL2 setup on every CPU-resume
+path. Windows runs its kernel at EL1 under Hyper-V at EL2, and Qualcomm's own kernels run at
+EL1 under their hypervisor.
+
+11. **Kernel at EL1** (`kvm-arm.mode=nvhe`): the kernel drops to EL1 at boot and KVM keeps only
+    its nVHE hypervisor at EL2, the split Windows has. If it resets too, `kvm-arm.mode=none`
+    (kernel at EL2, no KVM) follows, which separates KVM's EL2 setup from the kernel's own.
+    Neither is a module parameter: the load test checks them on `/proc/cmdline` only, and the
+    summary's kernel log shows the mode (`kvm [1]: Hyp nVHE mode initialized successfully`,
+    or no KVM line for `none`). Each runs test 3's `repeat` on the SS1 target.
+
+Next: lead 11, `kvm-arm.mode=nvhe`.
