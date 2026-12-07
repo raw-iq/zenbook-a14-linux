@@ -528,5 +528,11 @@ EL1 under their hypervisor.
     Neither is a module parameter: the load test checks them on `/proc/cmdline` only, and the
     summary's kernel log shows the mode (`kvm [1]: Hyp nVHE mode initialized successfully`,
     or no KVM line for `none`). Each runs test 3's `repeat` on the SS1 target.
+- **Lead 11, kernel at EL1** (`7.4.0-rc5-a14-cluster-fix-39`, SS1 target; the kernel log
+  read `kvm [1]: Hyp nVHE mode initialized successfully`): 3 of 3 runs reset (uptime 313, 138
+  and 213 s). With `kvm-arm.mode=none` (`KVM disabled from command line`, kernel at EL2): 3 of
+  3 (uptime 187, 236 and 145 s). Neither the exception level of the kernel nor KVM's EL2 setup
+  changes the resets.
 
-Next: lead 11, `kvm-arm.mode=nvhe`.
+Leads 6 and 7, and the leads they produced (8, 9, 10, the device bisection) and lead 11, have
+all failed. The next step needs the owner.
