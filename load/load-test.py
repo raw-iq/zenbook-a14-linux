@@ -1759,17 +1759,19 @@ class Run:
         .orig once)."""
         out = self.laptop(
             f'R=$(uname -r); [ -e /boot/dtb-$R.orig ] || sudo cp /boot/dtb-$R /boot/dtb-$R.orig'
-            f' && sudo cp {self.dtb} /boot/dtb-$R && sha256sum /boot/dtb-$R | cut -d" " -f1',
-            timeout=60)
-        self.dtb_set = True
-        self.event("dtb-set", dtb=self.dtb, sha256=out.strip())
+            f' && sudo cp {self.dtb} /boot/dtb-$R && echo $R && sha256sum /boot/dtb-$R'
+            f' | cut -d" " -f1', timeout=60).split()
+        self.dtb_set = out[0] if out else True
+        self.event("dtb-set", dtb=self.dtb, release=out[0] if out else "",
+                   sha256=out[-1] if out else "")
 
     def restore_dtb(self):
         """Put the original /boot/dtb back; the next boot uses it."""
         if not self.dtb_set:
             return
         try:
-            self.laptop('R=$(uname -r); sudo cp /boot/dtb-$R.orig /boot/dtb-$R', timeout=60)
+            release = self.dtb_set if isinstance(self.dtb_set, str) else "$(uname -r)"
+            self.laptop(f'R={release}; sudo cp /boot/dtb-$R.orig /boot/dtb-$R', timeout=60)
         except Failure as error:
             self.event("dtb-restored", error=str(error))
             return

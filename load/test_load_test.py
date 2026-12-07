@@ -2584,7 +2584,7 @@ class BootChecks(Folder):
 
         def laptop(command, timeout=60, check=True):
             commands.append(command)
-            return "abcdef0123456789\n" if "sha256sum" in command else ""
+            return "7.4-test\nabcdef0123456789\n" if "sha256sum" in command else ""
         run.laptop = laptop
         run.wait_new_boot = lambda before: BOOT_B
         self.assertEqual(run.prepare_boot(BOOT_A), BOOT_B)
@@ -2592,7 +2592,7 @@ class BootChecks(Folder):
         run.restore_dtb()
         self.assertIn("sudo cp /home/user/work/x.dtb /boot/dtb-$R", commands[0])
         self.assertEqual(commands[1], "sudo systemctl reboot")
-        self.assertIn(".orig /boot/dtb-$R", commands[2])
+        self.assertIn("R=7.4-test; sudo cp /boot/dtb-$R.orig /boot/dtb-$R", commands[2])
         self.assertEqual(len(commands), 3)
         kinds = [e["kind"] for e in lt.read_events(self.dir)]
         self.assertEqual(kinds, ["dtb-set", "reboot-asked", "kernel", "dtb-restored"])
