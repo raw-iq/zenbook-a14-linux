@@ -727,5 +727,19 @@ Next: lead 12.
   sleep counter did not move during the bursts (it counts the system's deeper sleep), and
   soccp slept 5.6 times a second.
 
-Next: lead 15, SS1, SS3 and no system state on one build (patch 0029).
+- **Lead 13, no APSS watchdog** (`7.4.0-rc5-a14-cluster-fix-42`, SS1 target, approved by the
+  owner; `modprobe.blacklist=qcom_wdt` alone did not keep the module out, because the lab's own
+  `qcom-wdt.service` loads it, so that service was disabled for the run and enabled again after;
+  no `/dev/watchdog` on any boot): the laptop reset rather than hung, 3 of 3 runs, 1300, 72 and
+  1072 s into the bursts, one per 815 s of bursts. The USB drop came 22.6 s after the last
+  sample in run 1 and 7.1 and 7.0 s in runs 2 and 3: both classes without the APSS watchdog,
+  so neither comes from it. No forced-stop line reached netconsole before these three resets.
+  The run was stopped after its third reset, in run 3's bursts; its summary was written
+  afterwards with `load-test.py report`.
+- **Lead 15** started on the SS1 target and was stopped 3 minutes in, after one reset, to fit in
+  the run above while the owner was at the laptop. It has not run.
+
+Work paused at the owner's request. Still to run, in order: lead 15 (SS1, SS3 and no system
+state, 5 runs each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are
+in the load test), 20 to 25.
 
