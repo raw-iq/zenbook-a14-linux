@@ -767,8 +767,19 @@ Next: lead 12.
 - **Lead 15** started on the SS1 target and was stopped 3 minutes in, after one reset, to fit in
   the run above while the owner was at the laptop. It has not run.
 
-Next: lead 26 (download mode), which the owner chose ahead of the remaining review enquiries.
-Still to run after it, in order: lead 15 (SS1, SS3 and no system state, 5 runs each, on
-`7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
-to 25.
+- **Lead 26, bite with the download mode cookie set** (`7.4.0-rc5-a14-main-24`, idle, the owner
+  at the laptop; the parameter read back `full`, then `mini`, before each bite, and the driver
+  logged no error setting it): both bites reset and booted as a bite without the cookie does.
+  With `full` the watchdog's pretimeout came 28.3 s after arming and the USB drop 8.0 s after
+  it; with `mini`, TZ's forced stop of soccp, the cdsp and the adsp came 1.0 s after the
+  pretimeout and the USB drop 7.0 s after the forced stop. SSH answered 44 s after it stopped
+  both times. The camera's frames, one every 10 s, show the firmware logo, GRUB and the login
+  screen and no dump mode screen. `logdump` and `LogFs` still read all zeros after each. The
+  firmware does not act on the cookie for this reset, or the write does not reach it (the
+  cookie was not read back from the register), so the step with a real reset is not run.
+- **A reset at idle early in a boot.** The boot after the `full` bite reset by itself about
+  59 s in, idle, with no load test and no parameter set; its journal did not reach the disk.
 
+Lead 26 gave no cause. Still to run, in order: lead 15 (SS1, SS3 and no system state, 5 runs
+each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load
+test), 20 to 25.
