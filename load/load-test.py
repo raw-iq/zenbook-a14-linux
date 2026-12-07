@@ -49,6 +49,7 @@ import argparse
 import collections
 import csv
 import datetime
+import hashlib
 import json
 import mmap
 import os
@@ -115,6 +116,11 @@ LATE_PARAM = ("qcom_q6v5_pas", "late_boot")     # the remoteprocs the kernel lea
 LATE_BY = 90        # uptime in seconds at which a late remoteproc starts whatever is pending
 LATE_WAIT = 150     # seconds the late start may take on the laptop
 STATES = ("cluster-cl4", "cluster-cl5", "cluster-ss1", "cluster-ss3")    # reported if listed
+DT_BASE = Path("/sys/firmware/devicetree/base")     # the tree the kernel booted
+WATCH_PARAMS = ("cpuidle.governor", "cpuidle_psci_domain.veto", "qcom_q6v5_pas.keep_proxy",
+                "qcom_q6v5_pas.pwr_state", "qcom_q6v5_pas.late_boot")   # read on every boot
+USB_GAP = 40        # seconds without a dwc2 line before one starts a laptop boot cycle
+USB_LOG = ["journalctl", "-k", "-f", "-n", "0", "-o", "short-iso-precise"]
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -407,18 +413,50 @@ def laptop_latency(us, beat=1.0):
             return 0
 
 
+def tree_hash(root):
+    """sha256 over a device tree in sysfs (path and contents of every property, in order),
+    leaving out /chosen, where the boot loader writes per-boot values."""
+    digest = hashlib.sha256()
+    root = Path(root)
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        rel = Path(folder).relative_to(root)
+        if rel.parts[:1] == ("chosen",):
+            dirs[:] = []
+            continue
+        for name in sorted(files):
+            digest.update(f"{rel / name}\0".encode())
+            try:
+                digest.update((Path(folder) / name).read_bytes())
+            except OSError:
+                digest.update(b"?")
+    return digest.hexdigest()
+
+
+def file_hash(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def laptop_params(names):
-    """`_params MODULE.PARAMETER...`: print the boot's command line and what each module
-    parameter reads in /sys/module (null where there is no such file)."""
+    """`_params MODULE.PARAMETER...`: print the boot's command line, the hash of the device
+    tree it booted, the hash of its /boot/dtb file and what each module parameter (and those of
+    WATCH_PARAMS) reads in /sys/module (null where there is no such file)."""
+    names = list(dict.fromkeys([*names, *WATCH_PARAMS]))
     params, no_entry = {}, []
     for name in names:
         module, _, param = name.partition(".")
         params[name] = read(MODULES / module / "parameters" / param)
         if params[name] is None and not (MODULES / module).is_dir():
             no_entry.append(name)
+    release = os.uname().release
     print(json.dumps({"boot": read("/proc/sys/kernel/random/boot_id"),
                       "cmdline": read("/proc/cmdline"), "params": params,
-                      "no_entry": no_entry}), flush=True)
+                      "no_entry": no_entry, "release": release,
+                      "tree": tree_hash(DT_BASE) if DT_BASE.is_dir() else None,
+                      "dtb_file": file_hash(f"/boot/dtb-{release}")}), flush=True)
     return 0
 
 
@@ -1006,6 +1044,20 @@ def tz_survived(before, now):
 
 # Floor and cap
 
+def usb_line_time(line):
+    """The UTC time of a dwc2 line of the Pi's kernel log (journalctl -o short-iso-precise),
+    or None for any other line."""
+    if "dwc2" not in line:
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(line.split()[0])
+    except (ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        return None
+    return when.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+
 def cmdline_args(text):
     """The words of --cmdline, refusing characters a GRUB drop-in line cannot hold."""
     for bad in '"$`\\\'\n':
@@ -1363,6 +1415,10 @@ class Run:
         self.cmdline = None         # --cmdline: the words added to the kernel command line
         self.dropin = False         # the --cmdline GRUB drop-in is on the laptop
         self.late = []              # remoteprocs the run starts on each boot (late_boot)
+        self.dtb = None             # --dtb: a blob on the laptop to boot for the run
+        self.dtb_set = False        # the blob is installed and the original kept
+        self.expected = None        # (tree hash, watched parameters) of the run's first boot
+        self.usb = None             # the Pi's kernel log follower
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
         self.netlog = NetconsoleLog(open(self.dir / "netconsole.log", "a", errors="replace"))
@@ -1615,6 +1671,35 @@ class Run:
         if not quiet:
             self.event("latency-released")
 
+    # The laptop's USB host, seen from the Pi
+
+    def start_usb_watch(self):
+        """Follow the Pi's kernel log and record the start of every laptop boot cycle (the
+        first dwc2 line after USB_GAP seconds without one) as a usb-drop event."""
+        try:
+            self.usb = subprocess.Popen(USB_LOG, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, errors="replace")
+        except OSError as error:
+            self.event("usb-watch", error=str(error))
+            return
+        threading.Thread(target=self.follow_usb, args=(self.usb,), daemon=True).start()
+
+    def follow_usb(self, follower):
+        last = None
+        for line in follower.stdout:
+            when = usb_line_time(line)
+            if when is None:
+                continue
+            if last is None or (when - last).total_seconds() > USB_GAP:
+                self.event("usb-drop", at=when.strftime("%Y-%m-%dT%H:%M:%S.%fZ")[:-4] + "Z",
+                           phase=self.phase)
+            last = when
+
+    def stop_usb_watch(self):
+        if self.usb is not None:
+            self.usb.kill()
+            self.usb = None
+
     # Kernel command line
 
     def write_laptop(self, path, text):
@@ -1638,13 +1723,42 @@ class Run:
             time.sleep(5)
         return boot
 
-    def set_cmdline(self, boot):
-        """--cmdline: write the GRUB drop-in, update GRUB and reboot the laptop into it; the
-        new boot ID."""
-        self.write_laptop(GRUB_DROPIN, grub_dropin(self.cmdline))
-        self.dropin = True
-        self.laptop("sudo update-grub", timeout=600)
-        self.event("cmdline-set", args=self.cmdline, dropin=GRUB_DROPIN, boot_before=boot)
+    def set_dtb(self):
+        """--dtb: install the blob as the running kernel's /boot/dtb (the original kept as
+        .orig once)."""
+        out = self.laptop(
+            f'R=$(uname -r); [ -e /boot/dtb-$R.orig ] || sudo cp /boot/dtb-$R /boot/dtb-$R.orig'
+            f' && sudo cp {self.dtb} /boot/dtb-$R && sha256sum /boot/dtb-$R | cut -d" " -f1',
+            timeout=60)
+        self.dtb_set = True
+        self.event("dtb-set", dtb=self.dtb, sha256=out.strip())
+
+    def restore_dtb(self):
+        """Put the original /boot/dtb back; the next boot uses it."""
+        if not self.dtb_set:
+            return
+        try:
+            self.laptop('R=$(uname -r); sudo cp /boot/dtb-$R.orig /boot/dtb-$R', timeout=60)
+        except Failure as error:
+            self.event("dtb-restored", error=str(error))
+            return
+        self.dtb_set = False
+        self.event("dtb-restored")
+
+    def prepare_boot(self, boot):
+        """--dtb and --cmdline: install them and reboot once, whatever the uptime; the new boot
+        ID."""
+        if self.dtb:
+            self.set_dtb()
+        if self.cmdline:
+            self.write_laptop(GRUB_DROPIN, grub_dropin(self.cmdline))
+            self.dropin = True
+            self.laptop("sudo update-grub", timeout=600)
+            self.event("cmdline-set", args=self.cmdline, dropin=GRUB_DROPIN, boot_before=boot)
+        return self.setup_reboot(boot)
+
+    def setup_reboot(self, boot):
+        self.event("reboot-asked", phase="start", boot_before=boot, why="setup")
         try:
             self.laptop("sudo systemctl reboot", timeout=30, check=False)
         except Failure:
@@ -1679,7 +1793,21 @@ class Run:
             if why == "cmdline":
                 raise
             return
-        data = {"boot": reading["boot"], "cmdline": reading["cmdline"]}
+        data = {"boot": reading["boot"], "cmdline": reading["cmdline"],
+                "release": reading.get("release"), "tree": reading.get("tree"),
+                "dtb_file": reading.get("dtb_file"),
+                "watched": {n: reading["params"].get(n) for n in WATCH_PARAMS}}
+        now = (data["tree"], data["watched"])
+        if self.expected is None or why in ("cmdline", "start"):
+            self.expected = now
+        else:
+            differs = [f"device tree {data['tree']} (expected {self.expected[0]})"
+                       for _ in [0] if data["tree"] != self.expected[0]]
+            differs += [f"{n} reads {data['watched'].get(n)} (expected {v})"
+                        for n, v in self.expected[1].items() if data["watched"].get(n) != v]
+            data["same"] = not differs
+            if differs:
+                data["differs"] = differs
         if self.cmdline:
             no_entry = set(reading.get("no_entry", []))
             params = {name: {"asked": value, "reads": reading["params"].get(name),
@@ -2271,6 +2399,7 @@ def load_run(args, steps, cap, extra):
     run.idle_cpus = getattr(args, "idle_cpus", None)
     run.latency_us = getattr(args, "latency", None)
     run.cmdline = getattr(args, "cmdline", None)
+    run.dtb = getattr(args, "dtb", None)
     run.late = late_names(run.cmdline)
     if run.idle_cpus is not None and run.idle_spec is None:
         raise Failure("--idle-cpus needs --idle wfi")
@@ -2289,9 +2418,10 @@ def load_run(args, steps, cap, extra):
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
+    run.start_usb_watch()
     try:
-        if run.cmdline:
-            boot = run.set_cmdline(boot)
+        if run.cmdline or run.dtb:
+            boot = run.prepare_boot(boot)
             run.check_cmdline("cmdline")
         else:
             run.check_cmdline("start")
@@ -2304,6 +2434,7 @@ def load_run(args, steps, cap, extra):
         install_packages(run)
     except BaseException:
         run.remove_cmdline()
+        run.restore_dtb()
         raise
     try:
         run.start_receiver()
@@ -2338,6 +2469,8 @@ def load_run(args, steps, cap, extra):
         run.release_latency()
         run.netconsole_off()
         run.remove_cmdline()
+        run.restore_dtb()
+        run.stop_usb_watch()
         run.stop_receiver()
         run.close()
         text = summary(folder)
@@ -2383,6 +2516,8 @@ def summary(folder):
     lines += idle_lines(events, start)
     lines += latency_lines(events, start)
     lines += cmdline_lines(events, start)
+    lines += tree_lines(events)
+    lines += usb_lines(events)
     lines += domain_names_lines(events)
     lines += entered_lines(events)
     lines += netconsole_lines(events)
@@ -2450,7 +2585,9 @@ def summary(folder):
                                      after(events, event, "latency-set"),
                                      after(events, event, "watchdog"),
                                      netconsole if netconsole_lines(events) else None,
-                                     after(events, event, "netconsole-set"))
+                                     after(events, event, "netconsole-set"),
+                                     usb_drop_of(events, event),
+                                     any(e["kind"] == "usb-drop" for e in events))
                 lines += tz_reset_lines(folder, events, event)
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
@@ -2632,6 +2769,24 @@ def cmdline_lines(events, start):
     elif lines:
         out.append("kernel command lines:")
         out += [f"  {', '.join(boots)}: {line}" for line, boots in lines.items()]
+    return out
+
+
+def tree_lines(events):
+    """The device tree of the run's boots: the blob --dtb installed, the hash of the booted
+    tree, and every boot whose tree or watched parameters differ from the first."""
+    out = []
+    dtb = next((e for e in events if e["kind"] == "dtb-set"), None)
+    if dtb:
+        out.append(f"--dtb {dtb['dtb']} (sha256 {dtb['sha256'][:16]}) installed and booted")
+    reads = [e for e in events if e["kind"] == "cmdline" and e.get("tree")]
+    if reads:
+        first = reads[0]
+        out.append(f"booted device tree (hash without /chosen): {first['tree'][:16]}, "
+                   f"/boot/dtb {str(first.get('dtb_file'))[:16]}; watched parameters: "
+                   + ", ".join(f"{n}={v}" for n, v in first.get("watched", {}).items()))
+    out += [f"  DIFFERENT on boot {e['boot']} ({e.get('phase')}): " + "; ".join(e["differs"])
+            for e in reads if e.get("same") is False]
     return out
 
 
@@ -2943,10 +3098,13 @@ def domain_line(title, readings):
                 f"{reason} {vetoes.get((domain, reason), 0)}" for reason in VETO_REASONS)
             for domain in domains) or "none counted")
     return (f"  {title} ({seconds:.0f} s counted): " + ", ".join(
-        f"{short_domain(domain)} {names[(domain, state)]} {count} "
-        f"({rate_text(count, seconds)}, rejected {refused.get((domain, state), 0)}"
+        f"{short_domain(domain)} {names[(domain, state)]} completed {count} "
+        f"({rate_text(count, seconds)}), requested "
+        f"{count + refused.get((domain, state), 0)} "
+        f"({rate_text(count + refused.get((domain, state), 0), seconds)}), refused "
+        f"{refused.get((domain, state), 0)}"
         + (f", {100 * shares[(domain, state)]:.1f} % of the time"
-           if (domain, state) in shares else "") + ")"
+           if (domain, state) in shares else "")
         for (domain, state), count in entries.items()) + veto_text
         + ("; not counted across a reset" if gap else ""))
 
@@ -3024,6 +3182,110 @@ def sweep_lines(events, start):
     return lines
 
 
+def when(text):
+    """A UTC time of events.log ("2026-12-07T10:00:00Z", or with fractions of a second)."""
+    return datetime.datetime.fromisoformat(text.rstrip("Z"))
+
+
+def usb_windows(events):
+    """[(kind, event, start, end)]: the stretches in which a laptop boot cycle is expected: from
+    the last sample before each reset to its reset event, and from each reboot the run asked for
+    to the event that saw the laptop back."""
+    out = []
+    for n, event in enumerate(events):
+        if event["kind"] == "reset" and event.get("last_sample"):
+            out.append(("reset", event, when(event["last_sample"]), when(event["time"])))
+        elif event["kind"] == "reboot-asked":
+            back = next((e for e in events[n + 1:] if e["kind"] in ("reboot", "kernel")), None)
+            out.append(("reboot", event, when(event["time"]),
+                        when(back["time"]) if back else datetime.datetime.max))
+        elif event["kind"] == "tzlog" and event.get("result") == "reset":
+            out.append(("reboot", event, when(event["time"]) - datetime.timedelta(seconds=90),
+                        when(event["time"])))
+    return out
+
+
+def usb_drop_of(events, reset):
+    """The first USB drop at or after a reset's last sample and before its reset event."""
+    start, end = when(reset["last_sample"]), when(reset["time"])
+    for event in events:
+        if event["kind"] == "usb-drop" and start <= when(event["at"]) <= end:
+            return event
+    return None
+
+
+def missed_resets(events):
+    """The USB drops (laptop boot cycles) that no reset or asked reboot accounts for: resets
+    the SSH check missed."""
+    windows = usb_windows(events)
+    out = []
+    for event in events:
+        if event["kind"] != "usb-drop":
+            continue
+        at = when(event["at"])
+        if not any(start - datetime.timedelta(seconds=1) <= at <= end
+                   for _, _, start, end in windows):
+            out.append(event)
+    return out
+
+
+def usb_lines(events):
+    """The boot cycles in the Pi's USB log against the resets and reboots the run counted."""
+    drops = [e for e in events if e["kind"] == "usb-drop"]
+    errors = [e for e in events if e["kind"] == "usb-watch" and "error" in e]
+    if errors:
+        return [f"USB log of the Pi: not followed: {errors[0]['error']}"]
+    if not drops and not any(e["kind"] == "usb-watch" for e in events) and \
+            not any(e["kind"] == "reset" for e in events):
+        return []
+    resets = sum(e["kind"] == "reset" for e in events)
+    asked = sum(e["kind"] == "reboot-asked" for e in events)
+    missed = missed_resets(events)
+    out = [f"laptop boot cycles in the Pi's USB log: {len(drops)} ({resets} resets and {asked} "
+           f"asked reboots counted by SSH; {len(missed)} more resets the SSH check missed)"]
+    out += [f"  reset missed by the SSH check: USB drop at {e['at']} ({e.get('phase', '?')})"
+            for e in missed]
+    return out
+
+
+def run_parts(start, k):
+    labels = [label for label in start["phases"] if label.endswith(f" run {k}")]
+    return labels, {label + part for label in labels for part in ("", " idle", " wait")}
+
+
+def boots_not_counted(events, parts):
+    """The boots of a run whose device tree or watched parameters differ from the first."""
+    return [e for e in events if e["kind"] == "cmdline" and e.get("phase") in parts
+            and e.get("same") is False]
+
+
+def burst_seconds(events, label):
+    """(seconds of bursts run in a phase, resets in them): up to the last sample before its
+    first reset, or the whole phase."""
+    began = next((e for e in events if e["kind"] == "phase-start" and e["phase"] == label), None)
+    if began is None:
+        return 0, 0
+    resets = [e for e in events if e["kind"] == "reset" and e.get("phase") == label]
+    missed = [e for e in missed_resets(events) if e.get("phase") == label]
+    first = min([when(e["last_sample"]) for e in resets]
+                + [when(e["at"]) for e in missed], default=None)
+    if first is not None:
+        return max(0, (first - when(began["time"])).total_seconds()), 1
+    ended = next((e for e in events if e["kind"] == "phase-end" and e["phase"] == label), None)
+    seconds = (when(ended["time"]) - when(began["time"])).total_seconds() if ended else \
+        began.get("seconds", 0)
+    return min(seconds, began.get("seconds", seconds)), 0
+
+
+def rate_line(resets, seconds):
+    if not seconds:
+        return "no bursts run"
+    if not resets:
+        return f"no reset in {seconds:.0f} s of bursts"
+    return (f"{resets} reset{'s' if resets != 1 else ''} in {seconds:.0f} s of bursts: one per "
+            f"{seconds / resets:.0f} s")
+
+
 def repeat_lines(events, start):
     """Per run of a repeat: the uptime at its start, its resets with the seconds from the start
     of its first phase and the uptime; then the runs with a reset, the median time to the
@@ -3035,6 +3297,7 @@ def repeat_lines(events, start):
                        if start.get(o))
     lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
     firsts, uptimes, waiting = [], [], []
+    total_resets, total_seconds, not_counted = 0, 0.0, []
     for k in range(1, times + 1):
         labels = [label for label in start["phases"] if label.endswith(f" run {k}")]
         began = next((e for e in events if e["kind"] == "phase-start"
@@ -3059,6 +3322,17 @@ def repeat_lines(events, start):
             text.append("no reset")
         lost = [e for e in events if e["kind"] == "no-answer" and e.get("phase") in parts]
         text += ["no SSH answer"] if lost else []
+        bursts = [label for label in labels if label.startswith("bursts")]
+        if bursts:
+            seconds, count = burst_seconds(events, bursts[0])
+            text.append(rate_line(count, seconds))
+        wrong = boots_not_counted(events, run_parts(start, k)[1])
+        if wrong:
+            not_counted.append(k)
+            text.append("NOT COUNTED: boot " + wrong[0]["boot"] + " differs: "
+                        + "; ".join(wrong[0]["differs"]))
+        elif bursts:
+            total_resets, total_seconds = total_resets + count, total_seconds + seconds
         lines.append(f"  run {k}: " + "; ".join(text))
     lines.append(f"{len(firsts)} of {times} runs reset" + (
         f"; median time to the first reset {statistics.median(firsts):.0f} s; uptime at each "
@@ -3066,6 +3340,11 @@ def repeat_lines(events, start):
     if waiting:
         lines.append(f"resets while waiting for the uptime: {len(waiting)} (uptime "
                      + ", ".join(fmt(e.get("uptime_s"), "s") for e in waiting) + ")")
+    if total_seconds:
+        lines.append("reset rate over the counted runs: " + rate_line(total_resets, total_seconds))
+    if not_counted:
+        lines.append("runs not counted (another device tree or parameters on a boot): "
+                     + ", ".join(map(str, not_counted)))
     return lines
 
 
@@ -3105,7 +3384,8 @@ def after(events, event, kind):
 
 
 def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=None,
-                latency=None, watchdog=None, netconsole=None, netconsole_set=None):
+                latency=None, watchdog=None, netconsole=None, netconsole_set=None,
+                usb_drop=None, usb_watched=False):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -3116,7 +3396,14 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=No
     else:
         head = (f"  NO ANSWER in {event['phase']}: last sample {event['last_sample']}, boot ID "
                 f"{before}, no SSH within {event['waited_s']} s (off or hung)")
-    out = [head, "  last 10 samples:"]
+    out = [head]
+    if event["kind"] == "reset" and usb_drop is not None:
+        out.append(f"  USB drop at {usb_drop['at']}, "
+                   f"{(when(usb_drop['at']) - when(event['last_sample'])).total_seconds():.1f} s "
+                   "after the last sample")
+    elif event["kind"] == "reset" and usb_watched:
+        out.append("  USB drop: none in the Pi's USB log between the last sample and SSH")
+    out.append("  last 10 samples:")
     if last:
         out.append("    " + ",".join(last[0]))
         out += ["    " + ",".join(r.values()) for r in last]
@@ -3234,6 +3521,10 @@ def main(argv=None):
                              help="add ARGS to the laptop's kernel command line for the test "
                                   f"(a GRUB drop-in, {GRUB_DROPIN}), rebooting into it first; "
                                   "the drop-in is removed at the end")
+        command.add_argument("--dtb", metavar="PATH",
+                             help="a device tree blob on the laptop to boot for the test: "
+                                  "installed as the running kernel's /boot/dtb (original kept), "
+                                  "then a reboot; put back at the end")
         command.add_argument("--tzlog", action="store_true",
                              help="read TZ's diagnostic log at the start and after every reset "
                                   "(every read so far reset the laptop)")
