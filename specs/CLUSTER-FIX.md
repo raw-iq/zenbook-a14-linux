@@ -536,3 +536,41 @@ EL1 under their hypervisor.
 
 Leads 6 and 7, and the leads they produced (8, 9, 10, the device bisection) and lead 11, have
 all failed. The next step needs the owner.
+
+The owner chose lead 12: Qualcomm's governors in full.
+
+12. **Qualcomm's LPM governor and cluster governor** (`cpuidle.governor=qcom-cpu-lpm`, patch
+    0028). Qualcomm's own kernel for SM8850 and Glymur (`drivers/cpuidle/governors/
+    qcom-lpm.c`, `qcom-cluster-lpm.c` and `qcom-lpm.h`, release `kernel.lnx.6.12.r70-rel`, the
+    copy behind the round 3 research) idles the CPUs with its own cpuidle governor and gates
+    each cluster and system power-down with a cluster governor:
+    - The CPU governor predicts each CPU's idle period from its last five residencies (a
+      repeating pattern by standard deviation, or premature exits per state) and from IPI
+      arrival intervals, picks the deepest state the latency limit, the next timer and the
+      prediction allow, and arms a timer that wakes the CPU from a shallow state when the
+      prediction was short. It tracks pending IPIs through the `ipi_raise` and `ipi_entry`
+      tracepoints and idles in WFI while one is pending.
+    - The cluster governor attaches to each CPU PM domain (clusters 0 to 2 and the system
+      domain) through a `qcom,lpm-cluster-dev` device, as Qualcomm's Glymur device tree has
+      them, with a premature count of 2. On `GENPD_NOTIFY_PRE_OFF` it refuses the power-down
+      when a CPU of the domain has an IPI pending, when the CPUs' latency limit is below the
+      state's wake latency, or when the domain's last five residencies (all younger than 40 ms)
+      predict a stay shorter than the state's minimum residency; it then arms a timer so the
+      domain is not held off past the next state's residency. It passes the CPUs' predicted
+      wake-ups to genpd (`GENPD_FLAG_MIN_RESIDENCY`) as the domain's next wake-up.
+
+    Lead 1 kept upstream's cpuidle governor and added only veto checks in the genpd
+    governor: a pending call-function IPI or queued work (upstream's own check plus the
+    scheduler's), a 10 ms bias after every power-on, and an average of recent residencies.
+    Lead 12 replaces the CPU governor itself (prediction, IPI tracking, the wake-up timer),
+    tracks IPIs as they are raised rather than as they are queued, has no bias timer (Glymur
+    does not set `qcom,use-cluster-bias-timer`), restricts by premature exits per state, adds
+    the latency check, and feeds predicted wake-ups into genpd's state choice.
+
+    The port leaves out what the upstream kernel lacks: the WALT scheduler bias, the Android
+    vendor hooks (`select()` covers their IPI bail-out and timer cancel), and the sysfs
+    controls. Its rating is 1, so it runs only when chosen on the command line, and the cluster
+    notifiers act only while it runs. It runs test 3's `repeat` on the SS1 target; the
+    summary's domain lines give the residency shares Acceptance asks for.
+
+Next: lead 12.
