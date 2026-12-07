@@ -325,6 +325,34 @@ on a variant use `--dtb`.
     off half, starting 2 minutes after boot, with AC, power mode and display state logged and
     Kernel-Processor-Power events 83 and 84 decoded from the manifest.
 
+## Lead 26
+
+No log names what triggers TZ's forced stop, and the PMIC reading is the same for every reset.
+Lead 26 asks the boot firmware for the cause. The device tree gives `qcom_scm` the download
+mode cookie (`qcom,dload-mode`), and the driver sets it from `qcom_scm.download_mode` (`off`,
+`full`, `mini`), on the command line or through `/sys/module/qcom_scm/parameters/`. With the
+cookie set, an abnormal reset should enter the firmware's crash dump mode (the firmware
+capsule carries `XblRamdump.elf`) instead of booting; a clean reboot clears the cookie on the
+way down. The laptop has two partitions the firmware may write on such a reset, `logdump`
+(512 MB) and `LogFs` (16 MB); both read all zeros before this lead.
+
+- **Bite with the cookie set:** on an idle laptop, `full` is written to the parameter and read
+  back, then lead 13's deliberate `qcom_wdt` bite follows, which takes TZ's forced-stop path.
+  Recorded: the USB drop and whether the Pi's gadget is enumerated again (a laptop held in dump
+  mode does not enumerate it), a camera frame of the screen every 5 s for 3 minutes, and after
+  the next boot the PMIC reading and the count of nonzero bytes in `logdump` and `LogFs`. A
+  partition that changed is copied to the Pi; the bytes are never committed or posted. If
+  `full` changes nothing, the bite is repeated once with `mini`.
+- **A real reset with the cookie set:** only if the bite showed dump mode on the screen or
+  wrote a partition. Test 3's `repeat` on the SS1 target with `--cmdline
+  "qcom_scm.download_mode=<the value that worked>"`, stopped at its first reset, with the same
+  recordings. The result is what the screen or the partition says about the cause, per delay
+  class if both occur.
+- **Owner.** A laptop held in dump mode may leave it only by a long press of the power button,
+  which the Pi cannot give, so both steps run with the owner at the laptop.
+- If dump mode offers the memory over USB, collecting it is a later step with its own
+  revision: it needs a USB host on one of the laptop's USB-C ports.
+
 ## Revising
 
 After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
@@ -739,7 +767,8 @@ Next: lead 12.
 - **Lead 15** started on the SS1 target and was stopped 3 minutes in, after one reset, to fit in
   the run above while the owner was at the laptop. It has not run.
 
-Work paused at the owner's request. Still to run, in order: lead 15 (SS1, SS3 and no system
-state, 5 runs each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are
-in the load test), 20 to 25.
+Next: lead 26 (download mode), which the owner chose ahead of the remaining review enquiries.
+Still to run after it, in order: lead 15 (SS1, SS3 and no system state, 5 runs each, on
+`7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
+to 25.
 
