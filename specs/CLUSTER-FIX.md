@@ -353,6 +353,35 @@ way down. The laptop has two partitions the firmware may write on such a reset, 
 - If dump mode offers the memory over USB, collecting it is a later step with its own
   revision: it needs a USB host on one of the laptop's USB-C ports.
 
+## Lead 27
+
+The TZ log (specs/LOAD.md, "TZ log") is the one record that may name what triggers a forced
+stop. Every read of it so far reset the laptop with no output, but the reader read the area
+microseconds after printing the pointer, so a line still on its way to the Pi was lost with the
+reset: which of the two reads resets the laptop is not known. Lead 27 finds out whether the log
+can be read at all, and in what form.
+
+- **Firmware files (no laptop):** from the firmware capsule's images already unpacked in the
+  work directory, the value of the devcfg keys `OEM_log_encr_enable` and
+  `OEM_tz_num_of_diag_log_chunks_to_encr`, the SCM calls in the QTEE image that register or
+  return a log buffer (service and command IDs, arguments), and where the image places the diag
+  area. From the Windows driver files already copied, whether any driver reads the TZ log
+  (the `tzdbg` layout, the IMEM word, or those SCM calls) and its call sequence. The result
+  says whether the log is encrypted on this firmware and which accesses the firmware offers.
+- **Staged read:** `--tzlog` reads in stages. The reader on the laptop prints one JSON line per
+  stage, appends it to a file with `fsync`, and reads the next stage only after the Pi has
+  acknowledged the line on the reader's standard input. The stages: the pointer word at
+  `0x14680720` alone; the address it holds classified against `/proc/iomem` and the device
+  tree's `reserved-memory` (System RAM, a carve-out and its name, or neither), with no memory
+  read; the first word of the area; the rest of the `tzdbg_t` header; then the ring buffer one
+  page at a time. A reset is attributed to the stage whose line the Pi did not receive, and the
+  summary names it with its address. The run is on an idle laptop, as LOAD's TZ log section asks.
+  If the firmware files show the area inside memory TZ owns, the stages after the
+  classification are not run.
+- **If the whole area reads:** the summary says whether it decodes as text or reads as
+  encrypted, and one screening `repeat` on the SS1 target with `--tzlog` reads it after each
+  `TZ force stop` line on netconsole, while the kernel still runs, and after each reset.
+
 ## Revising
 
 After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
@@ -433,6 +462,18 @@ runs are repeated on that build, and the pull request for this branch carries it
    bisection variant.
 11. **Unattended.** The passing change made unconditional: the acceptance runs again, then one
    suspend and wake through the Pi (specs/PI-BENCH.md) to show that suspend still works.
+
+12. **Unattended.** Lead 27, firmware files: the result in Results gives the two devcfg values,
+    the log SCM calls and what the Windows drivers do, each with the file and offset it came
+    from in the work directory.
+13. **Unattended.** Unit tests for the staged reader (made-up data, a sparse file for
+    `/dev/mem`, no SSH): the order of the stages, no stage read before the previous line is
+    acknowledged, the classification of an address in System RAM, in a carve-out and in
+    neither, the stages left out when told to stop at the classification, and a reset
+    attributed to the stage whose line is missing.
+14. **Unattended.** Lead 27, staged read on the idle laptop: the summary names the last stage
+    that read and, after a reset, the stage and address that reset. If the whole area read, the
+    screening `repeat` with `--tzlog` follows.
 
 Tests stop at the first lead that passes test 8; the leads after it are not run.
 
@@ -780,6 +821,6 @@ Next: lead 12.
 - **A reset at idle early in a boot.** The boot after the `full` bite reset by itself about
   59 s in, idle, with no load test and no parameter set; its journal did not reach the disk.
 
-Lead 26 gave no cause. Still to run, in order: lead 15 (SS1, SS3 and no system state, 5 runs
+Lead 26 gave no cause. Next: lead 27 (tests 12 to 14). Still to run after it, in order: lead 15 (SS1, SS3 and no system state, 5 runs
 each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load
 test), 20 to 25.
