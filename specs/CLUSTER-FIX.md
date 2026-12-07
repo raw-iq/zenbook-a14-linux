@@ -821,6 +821,40 @@ Next: lead 12.
 - **A reset at idle early in a boot.** The boot after the `full` bite reset by itself about
   59 s in, idle, with no load test and no parameter set; its journal did not reach the disk.
 
-Lead 26 gave no cause. Next: lead 27 (tests 12 to 14). Still to run after it, in order: lead 15 (SS1, SS3 and no system state, 5 runs
-each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load
-test), 20 to 25.
+- **Lead 27, firmware files** (test 12; the BIOS 316 capsule's images, offsets in the work
+  directory's report): the log is not encrypted. devcfg (`/tz/oem`) has
+  `OEM_log_encr_enable` 0 and `OEM_tz_num_of_diag_log_chunks_to_encr` 1, the same in the 310
+  and 315 capsules, and QTEE's built-in defaults are the same. The QTEE image holds the diag
+  area's address as a constant, `0x146a3000`, size `0x4000`, inside the IMEM the device tree
+  maps as `sram@14680000`, and writes it to `0x14680720` at start-up. QTEE has the log calls
+  Qualcomm's `tz_log` driver uses: the encrypted-log query (`0x3200010b`) answers 0 here, the
+  encrypted-log request (`0x3200010c`) fails unless the query answered 1, and the buffer
+  registration (`0x32000106`) is for trusted-application text. No call returns the plain diag
+  area; the driver reads it from memory. Every ring buffer line is written only behind a check
+  of run-time state (by its inputs probably the debug policy and fuses), so the ring may hold no
+  text on a retail laptop; the header's counters are not behind it. Before QTEE clears the
+  area at start-up it copies the old content to a buffer whose address the OS left at IMEM
+  `0x146807b0`, if `0x146807b8` holds `HLOS` and the address passes a range check. Of the 16
+  Windows binaries copied (kernel, loader, the PEP and ten other Qualcomm files) none refers to
+  the TZ log; Windows' SCM driver is not among them.
+- **Lead 27, staged reader** (test 13): 140 unit tests pass.
+- **Lead 27, staged read** (test 14; `7.4.0-rc5-a14-main-24`, idle): with `--tzlog classify`
+  the pointer word read without a reset and holds `0x146a3000`, as the image has it; the
+  address is in neither System RAM nor a carve-out (it is in the `sram@14680000` device
+  region). With every stage, the pointer and the classification arrived and were
+  acknowledged, and the laptop reset on the read of the first word of the area, at
+  `0x146a3000`; SSH answered 26 s later, and the PMIC read PS_HOLD, `HARD_RESET`, no fault.
+  One 32-bit read of the diag area from Linux resets the laptop; the pointer word beside it in
+  IMEM does not. The area did not read, so the screening `repeat` with `--tzlog` is not run.
+
+The firmware files put the protected IMEM range at `0x14693000` to `0x146a3000`, directly below
+the diag area, and took the area itself for readable; the read says the area is protected too.
+Linux cannot read the TZ log in place. The firmware offers one other way to it that Linux has
+not tried: the copy QTEE makes at start-up into a buffer the OS names in IMEM, which would
+hand over the log of the boot that reset, if IMEM keeps its content through the reset. That
+is a candidate lead, not yet specified: it writes two IMEM words, and the range check on the
+buffer address is not decoded.
+
+Still to run, in order: lead 15 (SS1, SS3 and no system state, 5 runs each, on
+`7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
+to 25.
