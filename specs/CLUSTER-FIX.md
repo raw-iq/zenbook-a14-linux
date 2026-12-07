@@ -15,15 +15,25 @@ change that passes then becomes part of the A14 kernel on `main`.
 
 From LOAD tests 6 to 19 and the idle-state research:
 
-- Every reset is a PMIC PS_HOLD hard reset with no PMIC fault and a watchdog boot status of 0:
-  the SoC resets itself. The kernel log, netconsole and pstore show nothing before most resets.
+- Every reset reads in the PMIC log as a PS_HOLD hard reset with no PMIC fault, and the
+  watchdog boot status reads 0. Every reboot the load test asked for reads the same, so the
+  reading only rules out faults the PMIC detects (undervoltage, overtemperature, its own
+  watchdog, the power key); the boot status has never read nonzero and may not survive a hard
+  reset. The samples stop first, and the Pi sees the laptop's USB host drop 6 to 7 s later in
+  about 60 % of the resets and 20 to 22 s later in most of the rest (the review's count over 64
+  resets); in the 6 s class netconsole shows TZ force-stopping soccp and the cdsp and adsp
+  crashing, in the 21 s class nothing arrives. The kernel log and pstore show nothing.
 - Resets need a cluster or system state. With CPU-only idle (`--latency 1500`) or WFI only,
   no run reset. CL4 alone (variant A), CL4 with CL5 (variant B), and the released CL5 with SS3
   all reset, in 1 to 3 of 3 runs, from 27 s to about 20 minutes into the bursts.
-- The rate of cluster entries is not the cause on its own: with CL5 and SS3 the clusters
-  entered CL5 23 to 35 times a second and still reset in 3 of 3 runs; Windows enters cluster
-  states 100 to 230 times a second per cluster without a reset. Linux with CL4 enters it 6,000
-  to 20,000 times a second.
+- The reset rate follows the number of power-downs within a configuration: with lead 1's
+  vetoes (test 4 and the combination) cluster entries fell to a quarter to a third, and the
+  runs had 4 resets in 5,344 s of bursts against 47 in 15,758 s for all other runs on the
+  cluster-fix builds (one per 1,336 s against one per 335 s; about 0.004 by chance). Across
+  states it does not: CL4 alone at 6,000 to 20,000 entries a second resets at a pace similar to
+  CL5 at 23 to 35. Windows logs 100 to 230 cluster-state entries a second per cluster, but half
+  or more of those intervals are shorter than the wake latency, so its completed power-downs are
+  1.5 to 3 times fewer.
 - `local-timer-stop` on the CPU state, a CL4 minimum residency of 20000 us, and fixed maximum
   clocks each still reset.
 - With the cdsp kept from starting, CL4 alone had no reset in 3 runs, but the released CL5 and
@@ -35,9 +45,11 @@ From LOAD tests 6 to 19 and the idle-state research:
 - Linux and Windows run the same soccp, adsp and cdsp images. Neither OS holds a rail, clock
   or bus vote for the cdsp after its start-up handover. Windows sends AOSS a `pwr_state`
   message per subsystem that Linux never sends.
-- Windows idles the system in SS1 (`0x02000154`) and treats DRIPS (`0x0200c354`, the device
-  tree's SS3) as standby: at runtime it vetoes DRIPS (veto reason 5) and never enters it, while
-  Linux entered SS3 at runtime (lead 6).
+- Windows idles the system in SS1 (`0x02000154`): in the 6.5-minute lead 6 trace it entered
+  DRIPS (`0x0200c354`, the device tree's SS3) 0 times, while Linux requested SS3 at runtime.
+  The kernel events 83 and 84 for DRIPS with veto reason 5 alternate 17,038 times each, a set
+  and a clear, not that many refusals; which is which is not decoded. The earlier Windows boot
+  had 1,759 DRIPS entries in 7 hours, and the display state was not recorded in either trace.
 - Linux starts at EL2 on every boot (`CPU: All CPU(s) started at EL2`, KVM available), through
   the normal GRUB path; there is no hypervisor below it (see Results, lead 5).
 - Qualcomm's own kernel for this SoC uses the same idle-state values as upstream, but adds a
@@ -53,9 +65,9 @@ From LOAD tests 6 to 19 and the idle-state research:
   system domain SS1 (`0x02000154`, entry and exit latency 100 us, minimum residency 7500 us,
   from the firmware's `_LPI`) for runtime idle. These are the states Windows enters at idle.
   SS3 (DRIPS, `0x0200c354`) stays for suspend only, as on Windows; until a change keeps it out
-  of runtime idle while suspend still uses it, the system domain has SS1 alone. Patches 0016
-  (CL4) and 0025 (SS1) carry this in the A14 device tree; device tree variants for single
-  leads (patches 0024 and 0026) include it.
+  of runtime idle while suspend still uses it, the system domain has SS1 alone. Patches 0018
+  (CL4) and 0025 (SS1) carry this in the A14 device tree; the device tree variants of patches
+  0024, 0026 and 0027 include it.
 - **No workaround settings** in any run that counts: no `--latency`, `--idle`, `--freq`,
   `--floor` or `--cap`, no disabled remoteproc, no disabled idle state.
 
@@ -287,6 +299,9 @@ A lead or combination passes when, on the target configuration with only its par
   | cluster 2 CL5 | 33.4 % | 38.6 % | 36.0 % |
   | system SS1 | 28.1 % | 55.5 % | 41.8 % |
 
+  Windows logs no cluster state for the cluster whose CPU enters SS1, so its CL5 shares above
+  leave out SS1 time they include on Linux and are low; the "idle before" period began 77 s
+  after boot; 3,216 events were lost. The table is a lower reference, not Windows' residency.
   Windows' clusters 0, 1 and 2 are matched to Linux's `power-domain-cpu-cluster0` to `2` in
   CPU order. Time in a deeper state counts toward a shallower state's share: CL4's share is
   the time in CL4 plus CL5, and SS1's is the time in SS1 plus any deeper system state. CL5 has
@@ -350,20 +365,23 @@ PHY and the RTC offset); the rebased branch numbers them 0018 to 0022.
 - **Test 3:** 3 of 3 runs reset, 188, 1312 and 1039 s into the bursts (uptime 309, 1432 and
   1161 s), and once more at uptime 28 s while run 3 waited for its uptime. Every reset is a
   PS_HOLD hard reset with no PMIC fault. Entries per second in the bursts, per cluster: CL4 0.8
-  to 3.6, CL5 7.8 to 33; SS3 16 to 17 on the system domain, of which 89 to 97 % are counted as
-  rejected (the firmware refused the composite state). In the 2-minute idle after the bursts:
+  to 3.6, CL5 7.8 to 33; SS3 16 to 17 completed on the system domain, with about as many again
+  refused (genpd's `usage` already leaves the refused ones out, so about 32 requests a second,
+  about half refused). In the 2-minute idle after the bursts:
   CL4 12 to 31, CL5 38 to 76, SS3 79 to 80. With CL4 below CL5 the clusters enter cluster
   states at about 10 to 37 times a second under load, far below LOAD test 10's 6,000 to 20,000
   with CL4 alone, and the resets remain.
 - **Test 4, lead 1** (`cpuidle_psci_domain.veto=1`, read back as Y on every boot): 2 of 3 runs
   reset, 1075 and 16 s into the bursts (uptime 1196 and 137 s); run 2 ran 30 minutes without
   one. Every reset is a PS_HOLD hard reset with no PMIC fault. Entries per second in the bursts,
-  per cluster: CL4 0.4 to 1.2, CL5 2.7 to 7.5, a quarter to a third of test 3's; SS3 1.4 to 1.6,
-  of which 0 to 9 % are rejected (test 3: 16 a second, 89 to 97 % rejected). In the idle after
+  per cluster: CL4 0.4 to 1.2, CL5 2.7 to 7.5, a quarter to a third of test 3's; SS3 1.4 to 1.6
+  completed, with refusals 0 to 9 % of that (test 3: about half of the requests refused). In the idle after
   the bursts: CL4 0.7 to 3.8, CL5 5.2 to 16, SS3 2.6 to 2.9, below Windows' 100 to 230 cluster
   entries a second. Vetoes in 30 minutes of bursts (run 2), per cluster: bias 7,212 to 32,420,
-  history 358 to 11,731, ipi 9 to 63; the system domain only 4 (ipi). Fewer and slower cluster
-  power-downs do not stop the resets; 2 of 3 against 3 of 3 is within chance.
+  history 358 to 11,731, ipi 9 to 63; the system domain only 4 (ipi). The vetoes do not stop
+  the resets, but they lower their rate: pooled with the combination, the `veto=1` runs had 4
+  resets in 5,344 s of bursts, one per 1,336 s, against one per 335 s in the other runs on the
+  cluster-fix builds, in step with the cut in entries (see Findings).
 
 Build `7.4.0-rc5-a14-cluster-fix-36`, the rebased branch (patches 0018 to 0022 on `main`), runs
 test 5 on. On it test 2 passes again: CL4 and CL5 on every cluster, every lead parameter off.
@@ -447,12 +465,14 @@ had not finished when lead 5 ran; the EL2 device tree it ran came from the same 
   it is not in the trace. The coordinated idle states are: at idle each cluster enters CL4
   and CL5 together 5,000 to 10,200 times a minute (83 to 170 a second) and the system SS1
   (`0x02000154`) 4,700 to 5,400 times (80 to 90 a second); in the bursts each cluster enters
-  them 3,500 to 4,000 times a minute (about 60 a second) and SS1 falls to 33 to 160. DRIPS
-  (`0x0200c354`, the state the device tree calls SS3) is never entered: the kernel records a
-  veto of it 17,038 times (`StateIndex=8`, `VetoReason=5`, which the earlier trace decoded as
-  "RPMh has a vote"), plus 17 each of reasons 134 to 136. Linux enters SS3 16 to 17 times a
-  second in the bursts and 79 to 80 in the idle after them (test 3), so the system state Linux
-  uses at runtime is one Windows keeps for standby.
+  them 3,500 to 4,000 times a minute (about 60 a second) and SS1 falls to 33 to 160. These are
+  selected minutes; over the whole trace a cluster enters 3,550 to 10,450 a minute, and half or
+  more of the intervals are shorter than the wake latency, so they count attempts. DRIPS
+  (`0x0200c354`, the state the device tree calls SS3) is entered 0 times in the trace; the
+  kernel's events 83 and 84 for it (`StateIndex=8`, `VetoReason=5`) alternate 17,038 times
+  each, a set and a clear whose meaning is not decoded, plus 17 each of reasons 134 to 136.
+  Linux requests SS3 16 to 17 times a second in the bursts (test 3), so the system state Linux
+  uses at runtime is one Windows did not enter in this trace.
 - **Lead 7, memory map** (UEFI map from an `efi=debug` boot, `/proc/iomem`, the device tree's
   carve-outs): no region the firmware marks reserved, runtime or MMIO is in Linux's usable RAM
   (the only overlap is ACPI reclaim memory, kept reserved inside System RAM as usual); 19 of the
@@ -483,9 +503,10 @@ with test 3's `repeat`:
 The device bisection of lead 7 follows them. The Linux side of lead 6 (the ftrace of RPMh
 messages around SS3) is recorded in the next result.
 - **Lead 6, Linux trace** (`7.4.0-rc5-a14-cluster-fix-37`, target device tree with SS3, 6
-  minutes, ftrace of `psci_domain_idle_enter` and the RPMh messages; a first attempt was lost
-  when the laptop reset 30 s into its bursts): the last CPU of the system asked PSCI for SS3
-  (`0x0200c354`) 840 to 890 times a second at idle and 480 in the bursts, more often than the
+  minutes from uptime 22 s, on a boot with `efi=debug`, ftrace of `psci_domain_idle_enter` and
+  the RPMh messages; a first attempt was lost when the laptop reset 30 s into its bursts): early
+  in the boot the last CPU of the system asked PSCI for SS3 (`0x0200c354`) 840 to 890 times a
+  second at idle and 480 in the bursts, more often than the
   genpd counters show as entries, since most of those requests are refused (rejected).
   RPMh carried 20,506 messages in the 6 minutes: 10,960 active votes and 4,773 each of sleep
   and wake set rewrites, which Linux makes before a system power-down when the votes have
@@ -509,21 +530,26 @@ baseline, and its 3 of 3 resets stand as the baseline result.
   deeper states and less in CL4, because its governor picks CL5 whenever the next timer allows.
   Counted as Acceptance counts them (CL4 with CL5), every share is above Windows'.
 - **Lead 9, coherency as the IORT** (`7.4.0-rc5-a14-cluster-fix-39`, the noncoherent device
-  tree with SS1; 11 `dma-coherent` properties left of 33): 3 of 3 runs reset, 52, 652 and 68 s
+  tree with SS1; the installed blob has 11 `dma-coherent` properties left of 33, but no run
+  recorded which tree it booted): 3 of 3 runs reset, 52, 652 and 68 s
   into the bursts (uptime 174, 774 and 189 s), and once more at uptime 57 s in run 3's idle,
   all PS_HOLD hard resets with no PMIC fault. In the bursts the system spent 42 to 44 % of the
   time in SS1 and each cluster 46 to 48 % in CL5. Coherency as Windows has it does not stop the
   resets.
 
 - **Lead 7 bisection, GPU group** (`nogpu` device tree, GPU and GMU disabled, SS1 target,
-  `7.4.0-rc5-a14-cluster-fix-39`): 3 of 3 runs reset, at uptime 317, 314 and 337 s.
+  `7.4.0-rc5-a14-cluster-fix-39`): run 1 started on the boot of the previous tree (the
+  noncoherent one), because the run did not reboot after the blob was installed; on `nogpu`,
+  2 of 2 runs reset, at uptime 314 and 337 s.
 
 - **Lead 7 bisection, the other groups** (same build and target): cameras 3 of 3 runs reset
   (uptime 445, 140 and 138 s); audio 2 of 3 (uptime 142 and 168 s; run 2 ran 30 minutes
-  without one; run 3 reset once more at uptime 9 s in its idle); fastrpc 3 of 3 (uptime 546,
-  161 and 593 s); Wi-Fi 3 of 3 (uptime 169, 450 and 133 s). No group's variant runs 3 runs
-  without a reset, so none is split further: with any one of GPU, cameras, audio, fastrpc or
-  Wi-Fi disabled the resets remain. The video codec was already disabled.
+  without one; run 3 reset once more at uptime 9 s in its idle); fastrpc: run 1 ran on the
+  boot of the audio tree (a fourth audio run, which reset at uptime 546 s), then 2 of 2 on
+  `nofastrpc` (uptime 161 and 593 s); Wi-Fi 3 of 3 (uptime 169, 450 and 133 s). Corrected:
+  GPU 2 of 2, cameras 3 of 3, audio 3 of 4, fastrpc 2 of 2, Wi-Fi 3 of 3. No group's variant
+  ran without a reset, so none is split further: with any one of GPU, cameras, audio, fastrpc
+  or Wi-Fi disabled the resets remain. The video codec was already disabled.
 
 Lead 7 found no difference in the memory map, and neither the coherency nor the device groups
 stop the resets. The one setting that ever stopped them with a cluster state on is the cdsp
@@ -536,19 +562,22 @@ soccp, then the cdsp and adsp. The next lead narrows that down on the target con
     remoteproc is not a fix (it is a workaround setting); a variant without resets says which
     subsystem the next lead acts on, for example its start-up order, its votes or its memory.
 - **Lead 10, remote processor bisection** (`7.4.0-rc5-a14-cluster-fix-39`, device trees built
-  from patch 0027, SS1 target): without the cdsp 3 of 3 runs reset (uptime 265, 314 and 857
-  s); without the adsp 3 of 3 (uptime 238, 341 and 306 s); without soccp attached 3 of 3
-  (uptime 164, 164 and 305 s). On the target configuration no single subsystem's absence
-  stops the resets; LOAD test 15's 0 of 3 without the cdsp (CL4 alone) does not hold with CL4
-  and CL5.
+  from patch 0027, SS1 target): without the cdsp, run 1 started on the boot of the previous
+  tree and reset at uptime 265 s with the cdsp running; on `nocdsp` 2 of 2 reset (uptime 314
+  and 857 s); without the adsp 3 of 3 (uptime 238, 341 and 306 s); `nosoccp` 3 of 3 (uptime
+  164, 164 and 305 s), but that tree only keeps Linux from attaching to soccp, which the boot
+  firmware starts and which keeps running. The resets remain without the cdsp or without the
+  adsp; soccp was never stopped. LOAD test 15 (no cdsp, CL4 alone, released kernel, 0 of 3)
+  differs from `nocdsp` in CL5, the system state and the build at once and was not repeated.
 
 Device groups, subsystems, coherency, the memory map, the system state and the governor have
 all been changed without stopping the resets, while turning the cluster states off stops
-them. What is left is the CPU's own path through a cluster power-down. Every run so far had the
-kernel itself at EL2 (VHE): the firmware starts Linux at EL2, so the kernel runs there, owns
-EL2's state across each power-down and resume, and runs KVM's EL2 setup on every CPU-resume
-path. Windows runs its kernel at EL1 under Hyper-V at EL2, and Qualcomm's own kernels run at
-EL1 under their hypervisor.
+them. Every run so far had the kernel itself at EL2 (VHE): the firmware starts Linux at EL2.
+Windows runs its kernel at EL1 under Hyper-V at EL2, and Qualcomm's own kernels run at EL1
+under their hypervisor. Lead 11 compares the two splits. (Every idle state the A14 uses is a
+retention state, with the power-down type bit clear in its PSCI value, so the kernel calls the
+firmware directly and runs no resume path of its own after a cluster power-down; the exception
+level is the only difference lead 11 tests.)
 
 11. **Kernel at EL1** (`kvm-arm.mode=nvhe`): the kernel drops to EL1 at boot and KVM keeps only
     its nVHE hypervisor at EL2, the split Windows has. If it resets too, `kvm-arm.mode=none`
@@ -559,8 +588,8 @@ EL1 under their hypervisor.
 - **Lead 11, kernel at EL1** (`7.4.0-rc5-a14-cluster-fix-39`, SS1 target; the kernel log
   read `kvm [1]: Hyp nVHE mode initialized successfully`): 3 of 3 runs reset (uptime 313, 138
   and 213 s). With `kvm-arm.mode=none` (`KVM disabled from command line`, kernel at EL2): 3 of
-  3 (uptime 187, 236 and 145 s). Neither the exception level of the kernel nor KVM's EL2 setup
-  changes the resets.
+  3 (uptime 187, 236 and 145 s), and once more at uptime 17 s in run 2's uptime wait. Neither
+  the exception level of the kernel nor KVM changes the resets.
 
 Leads 6 and 7, and the leads they produced (8, 9, 10, the device bisection) and lead 11, have
 all failed. The next step needs the owner.
