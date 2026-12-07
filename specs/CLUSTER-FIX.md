@@ -700,5 +700,19 @@ Next: lead 12.
   without the cdsp), lead 11 and lead 12; lead 5's three and lead 8's three are all in the 20 s
   class. The class does not follow the variant. The table is in the work directory.
 
-Next: lead 13, the deliberate `qcom_wdt` bite (see Review enquiries).
+- **Lead 13, a deliberate `qcom_wdt` bite** (`7.4.0-rc5-a14-main-24`, idle; systemd's petting
+  turned off, the watchdog opened, set to 30 s, petted once and closed without the magic
+  character at 08:50:53): the kernel logged `watchdog0: pretimeout event` 28.3 s later, then 1 s
+  after that soccp reported `fatal error received: sys_m_smsm.c:512:TZ force stop` and the cdsp
+  and adsp `err fatal notification received from TZ`; the last sample came at the same second,
+  the kernel went on logging (battmgr timeouts, remoteproc recovery) for 6 s, and the USB drop
+  came 6.8 s after the last sample. The PMIC read PS_HOLD, `HARD_RESET`, no fault, and the
+  watchdog boot status read 0 after this bite too. An APSS watchdog bite therefore takes TZ's
+  forced-stop path and gives the 6 s class, and the boot status does not record it. In the real
+  resets of the 6 s class no `pretimeout event` line came first (none in any run's netconsole
+  log), and soccp's stop arrived as `watchdog received: ... TZ force stop` in 7 of 10: TZ took
+  the same path from another trigger than the APSS watchdog.
+
+Next: lead 14, lead 1 at `veto_bias_us=100000`, 10 runs; lead 15 when the build of patches 0029
+and 0030 is in.
 
