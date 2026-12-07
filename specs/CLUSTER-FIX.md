@@ -713,6 +713,15 @@ Next: lead 12.
   log), and soccp's stop arrived as `watchdog received: ... TZ force stop` in 7 of 10: TZ took
   the same path from another trigger than the APSS watchdog.
 
-Next: lead 14, lead 1 at `veto_bias_us=100000`, 10 runs; lead 15 when the build of patches 0029
-and 0030 is in.
+- **Lead 14, lead 1 at `veto_bias_us=100000`** (`7.4.0-rc5-a14-cluster-fix-41`, SS1 target,
+  10 runs): 5 of 10 runs reset, 1635, 68, 36, 291 and 267 s into the bursts; 5 resets in
+  11,297 s of bursts, one per 2,259 s. In the bursts each cluster completed CL5 1.7 to 3.0 times
+  a second and the system SS1 0.4 times (test 3: CL5 7.8 to 33, SS3 16; lead 1 at 10 ms: CL5
+  2.7 to 7.5, SS3 1.5). All five resets were in the 6 s class (USB drop 6.1 to 6.9 s after the
+  last sample). The reset rate keeps falling with the number of power-downs: about one per 335 s
+  without vetoes, one per 1,336 s at 10 ms, one per 2,259 s at 100 ms. The firmware's `apss`
+  sleep counter did not move during the bursts (it counts the system's deeper sleep), and
+  soccp slept 5.6 times a second.
+
+Next: lead 15, SS1, SS3 and no system state on one build (patch 0029).
 
