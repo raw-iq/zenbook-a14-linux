@@ -274,7 +274,8 @@ save, a wake-up DMA).
 An independent review of this work listed lines of enquiry; the owner wants them exhausted, in
 the review's order, before any other lead. Each is a lead from 13 on, compared by the reset
 rate per second of bursts as well as by runs with a reset. Device tree variants and parameters
-come from patches 0029 to 0031, built once; runs on a variant use `--dtb`.
+come from patches 0029 (device tree variants) and 0030 (`pwr_state_names`), built once; runs
+on a variant use `--dtb`.
 
 13. **A deliberate `qcom_wdt` bite.** systemd pets the APSS watchdog (30 s). On an idle laptop
     during `run --phase idle --minutes 5`, systemd's petting is turned off (`RuntimeWatchdogUSec`
@@ -297,10 +298,12 @@ come from patches 0029 to 0031, built once; runs on a variant use `--dtb`.
 18. **Firmware counters:** the domain readings add `/sys/kernel/debug/qcom_stats` (the
     subsystem and system sleep counters the firmware keeps), compared with genpd in one idle
     and one burst run.
-19. **System state only above CL5** (`cpuidle_psci_domain.system_needs_cl5=1`): the system
-    domain's governor refuses a power-down unless every cluster below it chose its deepest
-    state (CL5), as the firmware's `_LPI` allows a system state only above CL5; 3 runs, with
-    the system domain's refusals expected near 0.
+19. **System state only above CL5:** genpd already refuses to power a parent domain off
+    unless every child chose its deepest state (`genpd_power_off`, "The children must be in
+    their deepest (powered-off) states"), so the system domain powers off only when every
+    cluster chose CL5, as the firmware's `_LPI` asks. No change to test; the system domain's
+    refusals come from the firmware refusing the request (OS-initiated mode, another CPU
+    waking), which lead 18's counters can show.
 20. **`pwr_state` for one subsystem at a time** (`qcom_q6v5_pas.pwr_state_names=<name>`): the
     cdsp, then the adsp, each first booted once to see whether the boot stays up, then 3 runs
     if it does.
