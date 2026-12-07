@@ -87,6 +87,34 @@ From LOAD tests 6 to 19 and the idle-state research:
   next to the entries per second, and states whether CL4, CL5 and SS3 were each entered. It
   counts the AOSS `pwr_state` messages each boot sent (lead 3) and shows every error in full,
   and gives each late start (lead 4) with its uptime and reason.
+- `--dtb PATH`: a device tree blob on the laptop. Before the first run the load test installs
+  it as `/boot/dtb-<release>` of the running kernel (the original kept as `.orig` once), and
+  then reboots whether or not the uptime asks for it, so no run starts on the boot of the
+  previous tree. At the end it puts the original back. The summary names the blob and its
+  sha256.
+- **The tree and parameters of every boot.** At the start and after every reset or reboot the
+  run records the sha256 of the device tree the kernel booted and the `/sys/module` values of
+  every `--cmdline` parameter and of `cpuidle.governor`, `cpuidle_psci_domain.veto` and the
+  `qcom_q6v5_pas` lead parameters. The tree's hash is taken over
+  `/sys/firmware/devicetree/base` with `/chosen` left out, because the boot loader writes
+  per-boot values (initrd address, random seed) there and `/sys/firmware/fdt` changes with
+  them. A run (one of a `repeat`) during which any boot's tree hash or parameters differ from
+  the first boot after the `--dtb` or `--cmdline` reboot is not counted, and the summary says
+  which boot differed and how.
+- **USB drop.** The load test follows the Pi's kernel log for the laptop's USB host: the first
+  `dwc2` enumeration line after 40 s without one marks the start of a laptop boot cycle, and
+  its time is the USB drop. Every reset shows the time of the last sample and of the USB drop,
+  and the delay between them.
+- **Resets from boot cycles.** Every boot cycle in the Pi's USB log during a run that is not a
+  reboot the run asked for is a reset, including ones the SSH check missed because the laptop
+  reset again before it answered; the summary lists those.
+- **Requests and completions.** Each domain line gives, per state, the requests (genpd's
+  `usage` plus `rejected`), the completions (`usage`, which already leaves the refused ones
+  out) and the refusals, each per second.
+- **Reset rate.** The summary gives the resets in the bursts against the seconds of bursts run
+  (each run's bursts up to the last sample before its reset, or the whole phase), as "one reset
+  per N s of bursts", per run and for the whole `repeat`. Leads are compared by this rate as
+  well as by runs with a reset.
 
 ## Leads
 
