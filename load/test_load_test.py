@@ -473,7 +473,8 @@ class FakeRun(lt.Run):
         kernel would read --cmdline back, unless set otherwise)."""
         self.params_calls.append(names)
         return {"boot": self.idle_boot, "cmdline": self.cmdline_now,
-                "params": {name: self.param_values.get(name) for name in names}}
+                "params": {name: self.param_values.get(name) for name in names},
+                "no_entry": [n for n in names if n.startswith("kvm_arm.")]}
 
     def late_script(self):
         self.late_calls += 1
@@ -2312,6 +2313,24 @@ class CommandLine(Folder):
         self.assertTrue(events[2]["ok"])
         self.assertEqual(events[2]["params"]["cpuidle_psci_domain.veto"],
                          {"asked": "1", "reads": "Y"})
+
+    def test_early_parameter_is_checked_on_the_command_line(self):
+        run = self.run_with_args()
+        run.cmdline = "kvm-arm.mode=nvhe"
+        run.cmdline_now = "ro quiet kvm-arm.mode=nvhe"
+        run.check_cmdline("cmdline")
+        event = lt.read_events(self.dir)[-1]
+        self.assertTrue(event["ok"])
+        self.assertTrue(event["params"]["kvm_arm.mode"]["cmdline_only"])
+        write_events(self.dir, [("2026-12-07T10:00:00Z", "start", {"phases": [], "cmdline":
+                                                                   "kvm-arm.mode=nvhe"}),
+                                ("2026-12-07T10:00:01Z", "cmdline", dict(event, time=None))])
+        events = lt.read_events(self.dir)
+        self.assertIn("kvm_arm.mode: no /sys/module entry, checked on /proc/cmdline",
+                      lt.cmdline_lines(events, events[0])[0])
+        run.cmdline_now = "ro quiet"
+        with self.assertRaises(lt.Failure):
+            run.check_cmdline("cmdline")
 
     def test_args_not_taken_is_an_error_at_the_start_only(self):
         run = self.run_with_args()

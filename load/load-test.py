@@ -410,12 +410,15 @@ def laptop_latency(us, beat=1.0):
 def laptop_params(names):
     """`_params MODULE.PARAMETER...`: print the boot's command line and what each module
     parameter reads in /sys/module (null where there is no such file)."""
-    params = {}
+    params, no_entry = {}, []
     for name in names:
         module, _, param = name.partition(".")
         params[name] = read(MODULES / module / "parameters" / param)
+        if params[name] is None and not (MODULES / module).is_dir():
+            no_entry.append(name)
     print(json.dumps({"boot": read("/proc/sys/kernel/random/boot_id"),
-                      "cmdline": read("/proc/cmdline"), "params": params}), flush=True)
+                      "cmdline": read("/proc/cmdline"), "params": params,
+                      "no_entry": no_entry}), flush=True)
     return 0
 
 
@@ -1678,10 +1681,13 @@ class Run:
             return
         data = {"boot": reading["boot"], "cmdline": reading["cmdline"]}
         if self.cmdline:
-            params = {name: {"asked": value, "reads": reading["params"].get(name)}
+            no_entry = set(reading.get("no_entry", []))
+            params = {name: {"asked": value, "reads": reading["params"].get(name),
+                             **({"cmdline_only": True} if name in no_entry else {})}
                       for name, value in asked}
             ok = cmdline_has(reading["cmdline"], self.cmdline) and all(
-                param_reads(p["asked"], p["reads"]) for p in params.values())
+                p.get("cmdline_only") or param_reads(p["asked"], p["reads"])
+                for p in params.values())
             data.update(args=self.cmdline, params=params, ok=ok)
         self.event("cmdline", phase=self.phase, why=why, **data)
         if self.cmdline and not data["ok"] and why == "cmdline":
@@ -2606,8 +2612,9 @@ def cmdline_lines(events, start):
         if first is None or "error" in first:
             out.append(f"{head}: not checked: {(first or {}).get('error', 'no reading')}")
         else:
-            params = ", ".join(f"{name} reads {p['reads']}" for name, p in
-                               first.get("params", {}).items())
+            params = ", ".join(
+                f"{name}: no /sys/module entry, checked on /proc/cmdline" if p.get("cmdline_only")
+                else f"{name} reads {p['reads']}" for name, p in first.get("params", {}).items())
             out.append(f"{head}: " + ("taken" if first["ok"] else "NOT TAKEN")
                        + (f"; {params}" if params else ""))
         bad = [e for e in reads if not e.get("ok", True)]
