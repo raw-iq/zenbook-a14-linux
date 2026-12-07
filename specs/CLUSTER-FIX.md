@@ -269,6 +269,55 @@ save, a wake-up DMA).
 - A region or device found here becomes a new lead: the device tree or driver change that
   matches Windows, screened with test 3's `repeat`.
 
+## Review enquiries
+
+An independent review of this work listed lines of enquiry; the owner wants them exhausted, in
+the review's order, before any other lead. Each is a lead from 13 on, compared by the reset
+rate per second of bursts as well as by runs with a reset. Device tree variants and parameters
+come from patches 0029 to 0031, built once; runs on a variant use `--dtb`.
+
+13. **A deliberate `qcom_wdt` bite.** systemd pets the APSS watchdog (30 s). On an idle laptop
+    during `run --phase idle --minutes 5`, systemd's petting is turned off (`RuntimeWatchdogUSec`
+    set to 0 over D-Bus, which closes the device and stops the watchdog), and a script opens
+    `/dev/watchdog0`, sets 30 s, pets once and closes it without the magic character, so the
+    watchdog keeps counting with nobody petting. The run records the last sample, the USB drop
+    and the PMIC reading after the bite, the signature to compare the two reset classes with.
+    The run without `qcom_wdt` loaded waits for the owner (a hang would then need the power
+    button).
+14. **Lead 1 at stronger settings** (`cpuidle_psci_domain.veto=1
+    cpuidle_psci_domain.veto_bias_us=100000`), 10 runs of 30-minute bursts: does the reset
+    rate keep falling with the entry count?
+15. **System state against reset rate** on one build: the SS1 target, the same tree with SS3
+    (`-ss3`) and with no system state (`-nosystem`), 5 runs each.
+16. **No SCMI performance requests:** `cpufreq.off=1`, 3 runs; then `--freq max`, 3 runs, both
+    on the SS1 target.
+17. **Subsystems off:** LOAD test 15 again (CL4 alone, no cdsp: `-cl4-nocdsp`); then no cdsp
+    with CL5 alone (`-cl5-nocdsp`) and with CL4 and CL5 but no system state
+    (`-nosystem-nocdsp`); then cdsp and adsp both off (`-nocdsp-noadsp`), 3 runs each.
+18. **Firmware counters:** the domain readings add `/sys/kernel/debug/qcom_stats` (the
+    subsystem and system sleep counters the firmware keeps), compared with genpd in one idle
+    and one burst run.
+19. **System state only above CL5** (`cpuidle_psci_domain.system_needs_cl5=1`): the system
+    domain's governor refuses a power-down unless every cluster below it chose its deepest
+    state (CL5), as the firmware's `_LPI` allows a system state only above CL5; 3 runs, with
+    the system domain's refusals expected near 0.
+20. **`pwr_state` for one subsystem at a time** (`qcom_q6v5_pas.pwr_state_names=<name>`): the
+    cdsp, then the adsp, each first booted once to see whether the boot stays up, then 3 runs
+    if it does.
+21. **Resets early in a boot:** from the older run directories, whether any reset in the first
+    minute of a boot came with cluster states blocked; if none, a boot with cluster states
+    blocked for its first 2 minutes.
+22. **Boot settings:** one screening run without `clk_ignore_unused pd_ignore_unused
+    regulator_ignore_unused`, if the laptop boots without them.
+23. **The firmware's own numbers** (`-fwlpi`): C4 residency 600 us and wake latency 500 us, CL5
+    residency 7000 us and wake latency 600 us on cluster 0 and 4000 us on clusters 1 and 2, as
+    `_LPI` gives them; 3 runs.
+24. **Negative control on a cluster-fix build:** `--latency 1500` (CPU idle only) on the SS1
+    target, 3 runs; no reset expected.
+25. **Windows reruns:** three 30-minute runs of a native all-core load with a real sleep in the
+    off half, starting 2 minutes after boot, with AC, power mode and display state logged and
+    Kernel-Processor-Power events 83 and 84 decoded from the manifest.
+
 ## Revising
 
 After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
@@ -648,7 +697,5 @@ Next: lead 12.
   without the cdsp), lead 11 and lead 12; lead 5's three and lead 8's three are all in the 20 s
   class. The class does not follow the variant. The table is in the work directory.
 
-Next: the review's lines of enquiry in its order, each specced before it runs: a deliberate
-`qcom_wdt` bite to record its delay and PMIC reading, then one screening run with the watchdog
-not loaded.
+Next: lead 13, the deliberate `qcom_wdt` bite (see Review enquiries).
 
