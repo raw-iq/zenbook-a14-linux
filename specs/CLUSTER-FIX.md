@@ -100,10 +100,11 @@ From LOAD tests 6 to 19 and the idle-state research:
   counts the AOSS `pwr_state` messages each boot sent (lead 3) and shows every error in full,
   and gives each late start (lead 4) with its uptime and reason.
 - `--dtb PATH`: a device tree blob on the laptop. Before the first run the load test installs
-  it as `/boot/dtb-<release>` of the running kernel (the original kept as `.orig` once), and
+  it as `/boot/dtb-<release>` of the running kernel (the original kept as `.orig` once; the
+  laptop must already run the kernel the test boots, since GRUB boots its default), and
   then reboots whether or not the uptime asks for it, so no run starts on the boot of the
-  previous tree. At the end it puts the original back. The summary names the blob and its
-  sha256.
+  previous tree. At the end it puts the original back for the release it installed for. The
+  summary names the blob and its sha256.
 - **The tree and parameters of every boot.** At the start and after every reset or reboot the
   run records the sha256 of the device tree the kernel booted and the `/sys/module` values of
   every `--cmdline` parameter and of `cpuidle.governor`, `cpuidle_psci_domain.veto` and the
