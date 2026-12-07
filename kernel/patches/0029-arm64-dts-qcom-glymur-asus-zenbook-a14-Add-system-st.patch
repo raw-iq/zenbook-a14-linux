@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Mon, 7 Dec 2026 09:49:06 +0100
+Subject: [PATCH 29/30] arm64: dts: qcom: glymur-asus-zenbook-a14: Add system
+ state, subsystem and _LPI test variants
+
+Seven more device tree variants of the A14 for testing, each built as
+its own blob beside the normal one:
+
+- ss3: the system domain enters SS3 (DRIPS) instead of SS1;
+- nosystem: no system state, the clusters keep CL4 and CL5;
+- cl4-nocdsp: CL4 alone on every cluster, the cdsp not started;
+- cl5-nocdsp: CL5 alone on every cluster, the cdsp not started;
+- nosystem-nocdsp: CL4 and CL5, no system state, the cdsp not started;
+- nocdsp-noadsp: the cdsp and the adsp not started;
+- fwlpi: the idle state values of the firmware's _LPI (C4 residency
+  600 us; CL5 residency 7000 us and wake latency 600 us on cluster 0 and
+  4000 us on clusters 1 and 2; CL4 and SS1 wake latencies 500 and 100 us),
+  each wake latency split between entry and exit.
+---
+ arch/arm64/boot/dts/qcom/Makefile             |  7 +++
+ ...r-asus-zenbook-a14-ux3407na-cl4-nocdsp.dts | 23 ++++++++
+ ...r-asus-zenbook-a14-ux3407na-cl5-nocdsp.dts | 23 ++++++++
+ ...glymur-asus-zenbook-a14-ux3407na-fwlpi.dts | 59 +++++++++++++++++++
+ ...sus-zenbook-a14-ux3407na-nocdsp-noadsp.dts | 15 +++++
+ ...s-zenbook-a14-ux3407na-nosystem-nocdsp.dts | 15 +++++
+ ...mur-asus-zenbook-a14-ux3407na-nosystem.dts | 11 ++++
+ .../glymur-asus-zenbook-a14-ux3407na-ss3.dts  | 11 ++++
+ 8 files changed, 164 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl4-nocdsp.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl5-nocdsp.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-fwlpi.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp-noadsp.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem-nocdsp.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-ss3.dts
+
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index b7bc1958546b..ce0a743299d3 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -29,6 +29,13 @@ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nowifi.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nocdsp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-noadsp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nosoccp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-ss3.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nosystem.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-cl4-nocdsp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-cl5-nocdsp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nosystem-nocdsp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nocdsp-noadsp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-fwlpi.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a16-ux3607oa.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-crd.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-hp-elitebook-x-g2q.dtb
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl4-nocdsp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl4-nocdsp.dts
+new file mode 100644
+index 000000000000..6ff8eafced3b
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl4-nocdsp.dts
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: CL4 alone on every cluster and the cdsp kept from starting, as LOAD test 15.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&cluster0_pd {
++	domain-idle-states = <&cluster_cl4>;
++};
++
++&cluster1_pd {
++	domain-idle-states = <&cluster_cl4>;
++};
++
++&cluster2_pd {
++	domain-idle-states = <&cluster_cl4>;
++};
++
++&remoteproc_cdsp {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl5-nocdsp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl5-nocdsp.dts
+new file mode 100644
+index 000000000000..289431da6669
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-cl5-nocdsp.dts
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: CL5 alone on every cluster and the cdsp kept from starting.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&cluster0_pd {
++	domain-idle-states = <&cluster_cl5>;
++};
++
++&cluster1_pd {
++	domain-idle-states = <&cluster_cl5>;
++};
++
++&cluster2_pd {
++	domain-idle-states = <&cluster_cl5>;
++};
++
++&remoteproc_cdsp {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-fwlpi.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-fwlpi.dts
+new file mode 100644
+index 000000000000..38d99290a85a
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-fwlpi.dts
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: idle state values as the firmware's _LPI gives them to Windows: C4 residency 600 us
++ * and wake latency 500 us; CL4 residency 2500 us and wake latency 500 us; CL5 residency
++ * 7000 us and wake latency 600 us on cluster 0 and 4000 us on clusters 1 and 2; SS1 residency
++ * 7500 us and wake latency 100 us. _LPI gives one wake latency per state; it is split here
++ * between entry and exit.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&cpu_c4 {
++	min-residency-us = <600>;
++};
++
++&cluster_cl4 {
++	entry-latency-us = <100>;
++	exit-latency-us = <400>;
++};
++
++&domain_ss1 {
++	entry-latency-us = <50>;
++	exit-latency-us = <50>;
++};
++
++&cpus {
++	domain-idle-states {
++		cluster_cl5_c0: cluster-sleep-2 {
++			compatible = "domain-idle-state";
++			idle-state-name = "cluster-cl5";
++			arm,psci-suspend-param = <0x01000054>;
++			entry-latency-us = <100>;
++			exit-latency-us = <500>;
++			min-residency-us = <7000>;
++		};
++
++		cluster_cl5_c12: cluster-sleep-3 {
++			compatible = "domain-idle-state";
++			idle-state-name = "cluster-cl5";
++			arm,psci-suspend-param = <0x01000054>;
++			entry-latency-us = <2000>;
++			exit-latency-us = <2000>;
++			min-residency-us = <7000>;
++		};
++	};
++};
++
++&cluster0_pd {
++	domain-idle-states = <&cluster_cl4 &cluster_cl5_c0>;
++};
++
++&cluster1_pd {
++	domain-idle-states = <&cluster_cl4 &cluster_cl5_c12>;
++};
++
++&cluster2_pd {
++	domain-idle-states = <&cluster_cl4 &cluster_cl5_c12>;
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp-noadsp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp-noadsp.dts
+new file mode 100644
+index 000000000000..f7f4e6fbc413
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp-noadsp.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: the cdsp and the adsp both kept from starting.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&remoteproc_cdsp {
++	status = "disabled";
++};
++
++&remoteproc_adsp {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem-nocdsp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem-nocdsp.dts
+new file mode 100644
+index 000000000000..8bd062367f09
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem-nocdsp.dts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: CL4 and CL5, no system state, and the cdsp kept from starting.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&system_pd {
++	/delete-property/ domain-idle-states;
++};
++
++&remoteproc_cdsp {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem.dts
+new file mode 100644
+index 000000000000..d924a1874660
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosystem.dts
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: no system state; the clusters keep CL4 and CL5.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&system_pd {
++	/delete-property/ domain-idle-states;
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-ss3.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-ss3.dts
+new file mode 100644
+index 000000000000..7bf581067534
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-ss3.dts
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant: the system domain enters SS3 (DRIPS) instead of SS1.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&system_pd {
++	domain-idle-states = <&domain_ss3>;
++};
+-- 
+2.53.0
+
