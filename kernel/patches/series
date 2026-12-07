@@ -25,3 +25,4 @@
 0025-arm64-dts-qcom-glymur-asus-zenbook-a14-Idle-the-syst.patch
 0026-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-device-gr.patch
 0027-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-remote-pr.patch
+0028-cpuidle-governors-Add-Qualcomm-s-LPM-governor-with-i.patch
