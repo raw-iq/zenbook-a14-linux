@@ -631,3 +631,24 @@ The owner chose lead 12: Qualcomm's governors in full.
     summary's domain lines give the residency shares Acceptance asks for.
 
 Next: lead 12.
+- **Lead 12, Qualcomm's governors** (`7.4.0-rc5-a14-cluster-fix-41`, SS1 target,
+  `cpuidle.governor=qcom-cpu-lpm`; the kernel log shows the four cluster governor devices and
+  `cpuidle: using governor qcom-cpu-lpm`, and the governor read back on every boot): 3 of 3
+  runs reset, 756, 567 and 20 s into the bursts (uptime 877, 689 and 140 s), one reset per
+  448 s of bursts. The USB drop came 6.6, 6.8 and 22.2 s after the last sample; before the
+  first, soccp, the cdsp and the adsp reported watchdog crashes. In the bursts each cluster
+  completed CL5 7 to 18 times a second and the system SS1 16 times (17 requested), about as in
+  test 3, and the governor refused most of cluster 0's CL4 requests. Qualcomm's governors do not
+  stop the resets and do not lower the entry rate much on this load.
+- **Reset delay classes** (review enquiry 1, from existing logs; the Pi's USB log covers
+  2026-12-04 on): of 61 counted resets with a USB drop, 36 came 6 to 11 s after the last sample
+  and 25 at 15 to 25 s. A remoteproc crash was logged before 9 of the 36 and before none of
+  the 25. Both classes appear on nearly every variant with more than two resets: tests 3, 5 and
+  7, the combination, lead 9, the device bisection, the remote processor bisection (including
+  without the cdsp), lead 11 and lead 12; lead 5's three and lead 8's three are all in the 20 s
+  class. The class does not follow the variant. The table is in the work directory.
+
+Next: the review's lines of enquiry in its order, each specced before it runs: a deliberate
+`qcom_wdt` bite to record its delay and PMIC reading, then one screening run with the watchdog
+not loaded.
+
