@@ -845,7 +845,9 @@ Next: lead 12.
   acknowledged, and the laptop reset on the read of the first word of the area, at
   `0x146a3000`; SSH answered 26 s later, and the PMIC read PS_HOLD, `HARD_RESET`, no fault.
   One 32-bit read of the diag area from Linux resets the laptop; the pointer word beside it in
-  IMEM does not. The area did not read, so the screening `repeat` with `--tzlog` is not run.
+  IMEM does not. The Pi saw the USB drop within 2 s of the read's start (the PMIC reading
+  before it at 17:14:14, the drop at 17:14:16), against 6 to 7 s and 20 to 22 s after the last
+  sample in the load resets: a forbidden read resets faster than either class. The area did not read, so the screening `repeat` with `--tzlog` is not run.
 
 The firmware files put the protected IMEM range at `0x14693000` to `0x146a3000`, directly below
 the diag area, and took the area itself for readable; the read says the area is protected too.
