@@ -894,11 +894,47 @@ Next: lead 12.
 
 The firmware files put the protected IMEM range at `0x14693000` to `0x146a3000`, directly below
 the diag area, and took the area itself for readable; the read says the area is protected too.
-Linux cannot read the TZ log in place. The firmware offers one other way to it that Linux has
-not tried: the copy QTEE makes at start-up into a buffer the OS names in IMEM, which would
-hand over the log of the boot that reset, if IMEM keeps its content through the reset. It
-writes two IMEM words, and the range check on the buffer address is not decoded.
+Linux cannot read the TZ log in place.
 
-Next: lead 28 (tests 15 to 17), which specifies that candidate. Still to run after it, in
-order: lead 15 (SS1, SS3 and no system state, 5 runs each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
+- **Lead 28, firmware files** (test 15; QTEE and the other images of the BIOS 316 capsule,
+  addresses in the work directory's report): no buffer address can receive the copy, so the
+  lead stops here.
+  - The copy runs once per cold start of QTEE, in its diag set-up, with no debug or
+    reset-reason condition. It reads a 64-bit address at `0x146807b0`, wants `HLOS` at
+    `0x146807b8`, and asks QTEE's access control whether the `0x4000` bytes are RAM below 4 GiB
+    that the non-secure OS owns with read and write.
+  - That lookup needs QTEE's list of RAM regions, which the image fills in a later start-up
+    step than the diag set-up (one writer, called after it). With the list empty the check
+    fails for every address and the caller ignores the failure. The same later step creates
+    QTEE's mapping of RAM, so a copy that did pass the check would write to unmapped memory.
+  - QTEE never clears the two words: a pair that did get past the check would be acted on at
+    every start until IMEM lost power.
+  - QTEE has a call that sets the two words after the same check (`0x0200030e`, in Qualcomm's
+    public header `TZ_DUMP_SET_ADDRESS_TO_DUMP_TZ_DIAG_FOR_HLOS`). No other image of the
+    capsule (XBL, the RAM dump image, SDI, UEFI) uses the words or the call.
+  - Why the area resets on a read: at start-up QTEE assigns `0x146a3000` to `0x146a7000` to
+    itself, and adds read access for the non-secure OS only when a state check is true, the
+    same check that comes first in the gate on ring buffer text. On this laptop it is false.
+    The firmware's own device tree gives TZ the IMEM from `0x14693000` to `0x146a6fff`.
+  - QTEE keeps the area instead of clearing it at start-up when the full-dump bit of the
+    download mode register is set (`0x1fd9000` bit 4, the register and bit `qcom_scm` writes
+    for `download_mode=full`), so lead 26's cookie did reach the firmware. UEFI's device tree
+    describes the area (`TzDiagOffset 0x720`, `TzDiagSize 0x4000`) and the UEFI volume has the
+    pointer word's address and the name `TZDIAG_DESCRIPTOR`: UEFI reads the log in place.
+- **Lead 28, `--tzlog copy`** (test 16): built, with 149 unit tests passing, then taken out of
+  the load test again when test 15 showed it has nothing to run against; the load test has
+  140 unit tests and lead 27's staged reader.
+- **Lead 28 on the laptop** (test 17): not run, as the lead says for a check no address
+  passes. A run to confirm it was left out: its expected result, the pattern unchanged, would
+  not tell a failed check from words lost in the reset, and if the analysis is wrong the two
+  words make QTEE write to unmapped memory at every start.
+
+Linux has no access to the TZ log on this firmware: not in place, not through a call, not
+through the start-up copy. One reader is left, UEFI. With the download mode cookie set the log
+of the boot that reset is still in the area when UEFI starts, and UEFI has code that reads it;
+what UEFI does with it (a UEFI variable, a configuration table, a file) is not decoded. That is
+a candidate lead from the firmware files alone, not yet specified.
+
+Still to run, in order: lead 15 (SS1, SS3 and no system state, 5 runs each, on
+`7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
 to 25.

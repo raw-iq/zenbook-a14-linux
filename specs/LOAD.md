@@ -322,33 +322,6 @@ counters are readable. It is unknown whether the area survives a PS_HOLD reset.
   counters that changed against the reading at the run start, and the last 20 ring buffer lines
   that differ from the start reading. A log that reads as encrypted or as zeros, or a pointer
   of 0, is reported as such.
-- `--tzlog copy ADDRESS` gets the log through QTEE's start-up copy instead: at start-up QTEE
-  copies the old area (`0x4000` bytes) to the buffer whose address the OS left at IMEM
-  `0x146807b0`, if `0x146807b8` holds `HLOS` (`0x534f4c48`). In this mode the diag area and
-  its pointer word are never read. ADDRESS is a buffer of `0x4000` bytes outside Linux's
-  memory (a `no-map` reserved region). The same staged reader does the work, with every stage
-  acknowledged, appended to the file on the laptop and attributed as above:
-  1. `check`: no memory access. ADDRESS is classified as in the `classify` stage; an ADDRESS
-     that is not page aligned, or whose `0x4000` bytes touch a `System RAM` range of
-     `/proc/iomem`, is refused here and the run ends before anything is written.
-  2. After a reset or reboot only: `first word`, `header`, `page 1`, ...: the buffer is read.
-  3. `fill`: the buffer is filled with the pattern word `0x5aa5c33c` and read back.
-  4. `address bits 0 to 31` and `address bits 32 to 63`: ADDRESS is written to `0x146807b0`
-     as a 64-bit value, low word first, each word read back.
-  5. `arm`: `HLOS` is written to `0x146807b8` last, since it is what arms the copy, and read
-     back.
-- The copy is armed at the start of the run (stages 1, 3, 4 and 5) and after every reset or
-  reboot (all stages). A buffer read after a reset or reboot is one of: a copy (its first
-  word is the `tzdbg_t` magic `0x747a6461`), which the Pi saves as `tzlog-<boot id>.bin`
-  under the ID of the boot before and decodes as any TZ log; the pattern (every word still
-  the pattern: no copy arrived); or neither, reported with its first eight words. The summary
-  says which under each reset and each reboot the run asked for. For a copy it gives the reset
-  type and count per CPU, and the last 20 ring buffer lines; from the second copy of the run
-  on, the counters and ring buffer lines are those that differ from the run's first copy. A
-  written word that reads back differently is reported with both values.
-- A clean reboot with the copy armed is a run with `--uptime S` on a laptop that has been up
-  longer than S seconds: the run arms the copy at the start, reboots the laptop for the
-  uptime, and reads the buffer after the reboot.
 - The kernel may refuse the mapping (`CONFIG_STRICT_DEVMEM` refuses System RAM, and
   `CONFIG_IO_STRICT_DEVMEM` the IMEM the `mmio-sram` driver claims), and an access to memory the
   hypervisor or TZ owns can fault or reset the laptop. The first read on a kernel is therefore a step of its own on an
