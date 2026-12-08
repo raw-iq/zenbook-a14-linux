@@ -382,6 +382,39 @@ can be read at all, and in what form.
   encrypted, and one screening `repeat` on the SS1 target with `--tzlog` reads it after each
   `TZ force stop` line on netconsole, while the kernel still runs, and after each reset.
 
+## Lead 28
+
+Linux cannot read the TZ log in place (lead 27), but QTEE copies it out at start-up: before it
+clears the diag area, it copies the old `0x4000` bytes to a buffer whose address the OS left at
+IMEM `0x146807b0`, if `0x146807b8` holds `HLOS` (`0x534f4c48`) and the address passes a range
+check. Lead 28 uses that copy to get the log of the boot that reset. Even if the ring buffer
+holds no text on this laptop, the header has per-CPU reset type and count and the PSCI and
+power-collapse entry and exit counters.
+
+- **Firmware files (no laptop):** from the QTEE image, the range check on the buffer address
+  (which addresses pass), where in start-up the copy runs and whether it is behind any other
+  condition, whether QTEE clears the two words afterwards, and what decides that the area is
+  kept instead of cleared. If no address that Linux can keep passes the check, the lead stops
+  there and is reported.
+- **Buffer:** `0x4000` bytes of RAM that pass the check, kept out of Linux's use by a
+  `reserved-memory` node with `no-map` in a device tree variant (built beside the normal one,
+  booted with `--dtb`), at an address the UEFI memory map of lead 7 shows as conventional
+  memory that the boot leaves alone. Before the first use the buffer is filled with a pattern
+  and read back after a clean reboot, which shows whether the boot firmware and loader leave
+  it alone.
+- **Load test:** `--tzlog copy ADDRESS` arms the copy at the start of the run and after every
+  boot: it writes ADDRESS and `HLOS` to the two IMEM words through `/dev/mem`, in stages
+  acknowledged by the Pi as lead 27's reads are, so a reset is attributed to the write it came
+  in. After every reset or reboot it reads the buffer (the `tzdbg_t` magic `0x747a6461` says a
+  copy arrived), saves it on the Pi as the TZ log of the boot before, decodes it as before, and
+  fills the buffer with the pattern again. The bytes stay on the Pi.
+- **Steps, each only if the one before gave a copy:** a clean reboot with the copy armed; lead
+  13's deliberate `qcom_wdt` bite with the copy armed; then test 3's `repeat` on the SS1 target
+  with the copy armed, until two resets of each delay class have a log or 3 runs have ended.
+  The result gives, per reset, the header's reset type and count per CPU, the counters that
+  differ from the clean reboot's log, and the last ring buffer lines if there are any, and
+  says what differs between a load reset, the watchdog bite and a clean reboot.
+
 ## Revising
 
 After each test result, a `Spec:` commit adds the result to the Results section and, if no lead
@@ -474,6 +507,16 @@ runs are repeated on that build, and the pull request for this branch carries it
 14. **Unattended.** Lead 27, staged read on the idle laptop: the summary names the last stage
     that read and, after a reset, the stage and address that reset. If the whole area read, the
     screening `repeat` with `--tzlog` follows.
+
+15. **Unattended.** Lead 28, firmware files: the result gives the range check, the copy's
+    conditions and place in start-up, and the buffer address chosen with its reason, or says
+    why no address can work.
+16. **Unattended.** Unit tests for `--tzlog copy` (made-up data, a sparse file for `/dev/mem`,
+    no SSH): the two writes in order and acknowledged, a reset attributed to a write, a buffer
+    with the magic, with the pattern and with neither, and the pattern written again after a
+    read.
+17. **Unattended.** Lead 28 on the laptop: the pattern through a clean reboot, then the steps
+    in order. The summary says for each step whether a copy arrived and shows the decoded log.
 
 Tests stop at the first lead that passes test 8; the leads after it are not run.
 
@@ -853,10 +896,9 @@ The firmware files put the protected IMEM range at `0x14693000` to `0x146a3000`,
 the diag area, and took the area itself for readable; the read says the area is protected too.
 Linux cannot read the TZ log in place. The firmware offers one other way to it that Linux has
 not tried: the copy QTEE makes at start-up into a buffer the OS names in IMEM, which would
-hand over the log of the boot that reset, if IMEM keeps its content through the reset. That
-is a candidate lead, not yet specified: it writes two IMEM words, and the range check on the
-buffer address is not decoded.
+hand over the log of the boot that reset, if IMEM keeps its content through the reset. It
+writes two IMEM words, and the range check on the buffer address is not decoded.
 
-Still to run, in order: lead 15 (SS1, SS3 and no system state, 5 runs each, on
-`7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
+Next: lead 28 (tests 15 to 17), which specifies that candidate. Still to run after it, in
+order: lead 15 (SS1, SS3 and no system state, 5 runs each, on `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
 to 25.
