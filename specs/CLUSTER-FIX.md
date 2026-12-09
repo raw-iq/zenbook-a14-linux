@@ -934,7 +934,35 @@ address word alone is written by hand, read back, and read again after a clean r
 whether IMEM keeps it through a reboot. When the tests end both words are written back to zero
 and read back.
 
-Next: test 17.
+- **Lead 28 on the laptop** (test 17; `7.4.0-rc5-a14-main-24`, the owner at the laptop): no
+  copy arrived, and neither IMEM nor the buffer keeps its content through a reboot.
+  - Before arming: the two words read 0. The address word alone (`0x84800000` at
+    `0x146807b0`) was written and read back, with no reset; after a clean reboot it read 0.
+  - Armed: on the device tree variant with the buffer reserved (`/proc/iomem` showed
+    `0x84800000` to `0x84803fff` reserved), the load test filled the buffer with the pattern
+    and wrote the address and `HLOS`; every write read back, with no reset. Its run did not
+    reboot with the copy armed: the `--dtb` reboot left the uptime under the `--uptime` limit,
+    so no second reboot came. The armed reboot was then made by hand (the variant put back as
+    the kernel's tree, `systemctl reboot`), with the words and all 4,096 pattern words read
+    just before it.
+  - After the armed reboot (SSH back in 68 s, no failed start): both words read 0, and the
+    buffer read all zeros, neither the pattern nor the `tzdbg_t` magic.
+  - No copy came from the clean reboot, so the bite and the load resets with the copy armed
+    are not run. The original device tree is back and the words read 0.
+
+Linux has no access to the TZ log on this firmware: not in place, not through a call, and not
+through the start-up copy, whose two words are gone before QTEE starts again. The PMIC records
+every reset and reboot of this laptop as `HARD_RESET`, and a reboot clears both IMEM and RAM,
+so nothing Linux leaves behind reaches the next boot: not these words, not the download mode
+cookie of lead 26, not a log in RAM. Two candidate leads follow, neither specified yet:
+
+- **A warm reset.** The PMIC's PS_HOLD reset type is a register setting (hard or warm).
+  Qualcomm's own kernels set it to warm when download mode is on, so memory, IMEM and the
+  cookie survive. With a warm reset the cookie, the start-up copy and a kernel log kept in RAM
+  could each work.
+- **UEFI as the reader.** UEFI's device tree describes the diag area and the UEFI volume has
+  the pointer word's address and `TZDIAG_DESCRIPTOR`; what UEFI does with the log is not
+  decoded.
 
 Still to run, in order: lead 15 (SS1, SS3 and no system state, 5 runs each, on
 `7.4.0-rc5-a14-cluster-fix-42`), then leads 16, 17, 18 (the counters are in the load test), 20
