@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests of load-test.py with made-up data; no SSH and no laptop."""
 
+import contextlib
 import csv
 import hashlib
 import importlib.util
@@ -481,7 +482,8 @@ class FakeRun(lt.Run):
         self.genpd, self.watchdog, self.holders = genpd(), "0", []
         self.latency_now = None         # what the laptop reads back; None: as asked
         self.netconsole_calls, self.printk = [], 4
-        self.tz = []        # (status, stage lines, other output) answered in turn; then pointer 0
+        self.tz = []        # (status, stage lines, other output) answered in turn; then
+        self.tz_modes = []  # pointer 0, or for copy every stage done; the modes asked for
         self.params_calls, self.param_values, self.late_calls = [], {}, 0
         self.cmdline_now = "BOOT_IMAGE=/boot/vmlinuz ro quiet"
 
@@ -503,9 +505,18 @@ class FakeRun(lt.Run):
     def start_usb_watch(self):
         pass
 
-    def tzlog_script(self):
+    def tzlog_script(self, *mode):
+        self.tz_modes.append(mode)
         if self.tz:
             return self.tz.pop(0)
+        if mode[:1] == ("copy",):
+            buffer = int(mode[1], 16)
+            stages = [("check", buffer)] + [stage[:2] for stage in lt.tz_copy_stages(
+                buffer, 0x1000, False)]
+            return 0, [dict({"boot": self.idle_boot, "stage": stage, "address": address,
+                             "kept": True}, **({"next": list(stages[n + 1])}
+                                               if n + 1 < len(stages) else {}))
+                       for n, (stage, address) in enumerate(stages)], ""
         return 0, [{"boot": self.idle_boot, "stage": "pointer",
                     "address": lt.TZ_LOG_POINTER, "pointer": 0}], ""
 
@@ -914,6 +925,24 @@ class UptimeWait(Folder):
         self.assertFalse(run.rebooting)
         self.assertLessEqual(max(run.windows[2:]), 10.5)
 
+    def test_reboot_for_the_uptime_reads_the_tz_log_copy(self):
+        run = self.run_of(UptimeRun(self.dir, 5000.0))
+        run.event("start", phases=["idle"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.tz_copy, run.tz_on = TZ_BUFFER, True        # armed at the start of the run
+        self.assertEqual(run.wait_uptime(3600, "idle"), "done")
+        self.assertEqual(self.kinds(), ["start", "reboot-asked", "streams-stopped", "reboot",
+                                        "kernel", "pmic", "watchdog", "tzcopy", "cmdline",
+                                        "domain-usage", "uptime-reached"])
+        copy = lt.read_events(self.dir)[7]
+        self.assertEqual((copy["why"], copy["boot"], copy["boot_before"], copy["result"]),
+                         ("reboot", BOOT_B, BOOT_A, "armed"))
+        self.assertEqual(run.tz_modes, [("copy", "0xd8100000", "read")])
+        run.close()
+        self.assertIn("  TZ log copy of the boot before: buffer not read\n"
+                      "    armed again: buffer filled with the pattern and the copy armed "
+                      "(buffer at 0xd8100000, last stage done: arm at 0x146807b8)\n",
+                      lt.summary(self.dir))
+
     def test_up_too_short_waits_without_reboot(self):
         run = self.run_of(UptimeRun(self.dir, 40.0))
         self.assertEqual(run.wait_uptime(120, "bursts"), "done")
@@ -1026,6 +1055,25 @@ class Commands(Folder):
         self.assertTrue(self.run.tz_classify)
         starts = [e for e in lt.read_events(self.run.dir) if e["kind"] == "start"]
         self.assertEqual(starts[-1]["tzlog"], "classify")
+
+    def test_tzlog_copy_arms_the_copy_at_the_start(self):
+        self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1", "--tzlog",
+                                  "copy", "0xd8100000", "--note", "armed"]), 0)
+        self.assertEqual((self.run.tz_copy, self.run.tz_classify), (TZ_BUFFER, False))
+        self.assertEqual(self.run.tz_modes, [("copy", "0xd8100000", "fill")])
+        events = lt.read_events(self.run.dir)
+        self.assertEqual((events[0]["tzlog"], events[0]["tzlog_copy"], events[0]["note"]),
+                         ("copy", "0xd8100000", "armed"))
+        self.assertEqual((events[3]["kind"], events[3]["result"], events[3]["address"]),
+                         ("tzcopy", "armed", "0xd8100000"))
+        self.assertNotIn("boot_before", events[3])
+        self.assertIn("TZ log copy (start): buffer filled with the pattern and the copy armed "
+                      "(buffer at 0xd8100000, last stage done: arm at 0x146807b8)\n",
+                      lt.summary(self.run.dir))
+        for bad in (["copy"], ["copy", "there"], ["copy", "1", "2"], ["read"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+                lt.main(["run", "--phase", "bursts", "--tzlog", *bad])
+            self.assertIn("--tzlog takes nothing, classify, or copy ADDRESS", err.getvalue())
 
     def test_run_leaves_the_tz_log_alone_by_default(self):
         self.assertEqual(lt.main(["run", "--phase", "bursts", "--minutes", "1"]), 0)
@@ -1990,7 +2038,7 @@ class Dumps(Folder):
 
 
 def tz_area(cpus=4, counter=100, resets=1, text="", position=32, ring_len=512, irq=7,
-            ring=None):
+            ring=None, magic=0x4C474244):
     """A made-up TZ log area: a tzdbg_t header, a 64-bit boot table, the reset table, an
     interrupt table of 32 slots with 32-bit counts for 8 CPUs, and a ring buffer that text
     was written into as TZ writes it (wrapping at ring_len), or the bytes ring."""
@@ -2002,7 +2050,7 @@ def tz_area(cpus=4, counter=100, resets=1, text="", position=32, ring_len=512, i
     stride = 24 + 4 * 8
     wake = intr + 32 * stride
     start = wake + 8 * 8 + 8
-    struct.pack_into("<10I", data, 0, 0x4C474244, 0x00090003, cpus, vmid, boot, reset, intr,
+    struct.pack_into("<10I", data, 0, magic, 0x00090003, cpus, vmid, boot, reset, intr,
                      start, ring_len, wake)
     for n in range(cpus):
         struct.pack_into("<6IQI", data, boot + 40 * n, *([counter + n] * 6), 0x80000000, 0)
@@ -2029,6 +2077,8 @@ def tz_area(cpus=4, counter=100, resets=1, text="", position=32, ring_len=512, i
 
 TZ_BOOT = "".join(f"TZ boot line {n}\n" for n in range(5))
 TZ_AREA = 0x14690000    # where the made-up pointer word says the area is
+TZ_BUFFER = 0xd8100000  # the buffer of --tzlog copy, inside the made-up node tz-mem@d8000000
+TZ_PATTERN = struct.pack("<I", 0x5aa5c33c) * 0x1000
 # /proc/iomem as root reads it; the reserved-memory nodes of TzLog.machine go with it
 TZ_IOMEM = """14680000-1468ffff : 14680000.sram sram@14680000
 80000000-80bfffff : System RAM
@@ -2054,10 +2104,11 @@ class TzLog(Folder):
         with self.assertRaises(ValueError):
             lt.read_phys(path, 0x1722, 4)
 
-    def machine(self, area=None, pointer=TZ_AREA, carve=None):
-        """A made-up laptop for the reader: a sparse file for /dev/mem with the pointer word
-        and the area it names, /proc/iomem, a reserved-memory directory (with the node carve
-        over the area if given) and the file of stage lines."""
+    def machine(self, area=None, pointer=TZ_AREA, carve=None, buffer=None):
+        """A made-up laptop for the reader: a sparse file for /dev/mem with the pointer word,
+        the area it names and the bytes buffer at TZ_BUFFER, /proc/iomem, a reserved-memory
+        directory (with the node carve over the area if given) and the file of stage
+        lines."""
         for name in ("DEVMEM", "IOMEM", "RESERVED", "TZ_STAGES"):
             self.addCleanup(setattr, lt, name, getattr(lt, name))
         lt.DEVMEM, lt.IOMEM = self.dir / "mem", self.dir / "iomem"
@@ -2068,7 +2119,8 @@ class TzLog(Folder):
             if pointer:
                 file.seek(pointer)
                 file.write(tz_area(text=TZ_BOOT) if area is None else area)
-            file.truncate(max(file.tell(), lt.TZ_LOG_POINTER + 0x10000))
+            file.seek(TZ_BUFFER)
+            file.write(buffer or bytes(lt.TZ_LOG_SIZE))
         lt.IOMEM.write_text(TZ_IOMEM)
         shutil.rmtree(lt.RESERVED, ignore_errors=True)
         lt.RESERVED.mkdir()
@@ -2085,12 +2137,12 @@ class TzLog(Folder):
                 (lt.RESERVED / name / "reg").write_bytes(
                     b"".join(struct.pack(">2Q", *span) for span in reg))
 
-    def laptop(self, classify_only=False, acks=None):
-        """The stage lines the reader prints; every line acknowledged unless acks is given."""
+    def laptop(self, *mode, acks=None):
+        """The stage lines the reader prints in mode; every line acknowledged unless acks is
+        given."""
         real, sys.stdout = sys.stdout, io.StringIO()
         try:
-            self.assertEqual(lt.laptop_tzlog(classify_only, acks or io.StringIO("ack\n" * 99)),
-                             0)
+            self.assertEqual(lt.laptop_tzlog(list(mode), acks or io.StringIO("ack\n" * 99)), 0)
             text = sys.stdout.getvalue()
         finally:
             sys.stdout = real
@@ -2123,7 +2175,7 @@ class TzLog(Folder):
         self.assertEqual([json.loads(line) for line in lt.TZ_STAGES.read_text().splitlines()],
                          lines)
         self.assertEqual(lt.TZ_STAGES.stat().st_mode & 0o777, 0o600)
-        self.laptop(classify_only=True)         # the file keeps the lines of every read
+        self.laptop("classify")         # the file keeps the lines of every read
         self.assertEqual(len(lt.TZ_STAGES.read_text().splitlines()), len(lines) + 2)
 
     def test_laptop_reads_no_stage_before_the_line_before_it_is_acknowledged(self):
@@ -2179,7 +2231,7 @@ class TzLog(Folder):
         self.addCleanup(setattr, lt, "read_phys", real)
         lt.read_phys = lambda path, address, size: reads.append(address) or real(path, address,
                                                                                  size)
-        lines = self.laptop(classify_only=True)
+        lines = self.laptop("classify")
         self.assertEqual(lines[1:], [{"boot": lines[0]["boot"], "stage": "classify",
                                       "address": TZ_AREA, "where": "carve-out",
                                       "name": "tz-diag@14690000"}])
@@ -2187,7 +2239,9 @@ class TzLog(Folder):
         self.assertEqual(reads, [lt.TZ_LOG_POINTER])
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
         run.tz = [(0, lines, "")]
+        run.tz_classify = True
         self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        self.assertEqual(run.tz_modes, [("classify",)])
         self.assertTrue(run.tz_on)
         event = lt.read_events(self.dir)[-1]
         self.assertEqual((event["result"], event["last_stage"]),
@@ -2228,8 +2282,8 @@ class TzLog(Folder):
         self.assertEqual(run.tzlog_argv(10)[-2], "tester@10.42.0.2")
         self.assertEqual(shlex.split(run.tzlog_argv(10)[-1]),
                          ["sudo", "python3", "-I", "-c", lt.stdin_script(10), "_tzlog"])
-        run.tz_classify = True
-        self.assertEqual(shlex.split(run.tzlog_argv(10)[-1])[-2:], ["_tzlog", "classify"])
+        self.assertEqual(shlex.split(run.tzlog_argv(10, "copy", "0xd8100000", "read")[-1])[-4:],
+                         ["_tzlog", "copy", "0xd8100000", "read"])
 
     def reader_run(self, body):
         """A run whose TZ log reader is a made-up one on this machine: it takes the source
@@ -2240,7 +2294,7 @@ class TzLog(Folder):
                           ".hexdigest()\n" + body)
 
         class ReaderRun(lt.Run):
-            def tzlog_argv(self, length):
+            def tzlog_argv(self, length, *mode):
                 return [sys.executable, "-I", str(reader), str(length)]
         return self.run_of(ReaderRun(self.dir, "tester"))
 
@@ -2468,6 +2522,260 @@ class TzLog(Folder):
         self.assertIn("      reset_cnt: cpu0 1 -> 2", reset)
         self.assertIn("    last 20 ring buffer lines not in the start reading:\n"
                       "      TZ force stop soccp\n", reset)
+
+    def writes(self):
+        """The addresses write_phys writes to from here on, in order."""
+        writes, real = [], lt.write_phys
+        self.addCleanup(setattr, lt, "write_phys", real)
+        lt.write_phys = lambda path, address, data: writes.append(address) or real(path,
+                                                                                   address, data)
+        return writes
+
+    def memory(self, address, size):
+        with open(lt.DEVMEM, "rb") as file:
+            file.seek(address)
+            return file.read(size)
+
+    def test_copy_stages(self):
+        fill, low, high, arm = lt.tz_copy_stages(0x8d8100000, 0x1000, False)
+        self.assertEqual(fill, ("fill", 0x8d8100000, 0x4000, TZ_PATTERN))
+        self.assertEqual(low, ("address bits 0 to 31", 0x146807b0, 4, bytes.fromhex("000010d8")))
+        self.assertEqual(high, ("address bits 32 to 63", 0x146807b4, 4,
+                                bytes.fromhex("08000000")))
+        self.assertEqual(arm, ("arm", 0x146807b8, 4, b"HLOS"))
+        self.assertEqual(list(lt.tz_copy_stages(TZ_BUFFER, 0x1000, True))[:-4],
+                         list(lt.tz_stages(TZ_BUFFER, 0x1000)))
+
+    def test_copy_writes_in_order_each_after_the_line_before_is_acknowledged(self):
+        self.machine()
+        writes, test = self.writes(), self
+
+        class Acks:
+            """Acknowledges until left acknowledgements are used up; at each wait, the write
+            stages printed and saved so far are the writes done so far."""
+            def __init__(self, left):
+                self.left = left
+
+            def readline(self):
+                printed = [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
+                saved = [json.loads(line) for line in lt.TZ_STAGES.read_text().splitlines()]
+                test.assertEqual(saved[-len(printed):], printed)
+                test.assertEqual(writes, [line["address"] for line in printed
+                                          if line["stage"] != "check"])
+                self.left -= 1
+                return "ack\n" if self.left >= 0 else ""
+        lines = self.laptop("copy", "0xd8100000", "fill", acks=Acks(99))
+        order = [("check", TZ_BUFFER), ("fill", TZ_BUFFER), ("address bits 0 to 31", 0x146807b0),
+                 ("address bits 32 to 63", 0x146807b4), ("arm", 0x146807b8)]
+        self.assertEqual([(line["stage"], line["address"]) for line in lines], order)
+        self.assertEqual([line.get("next") for line in lines],
+                         [list(stage) for stage in order[1:]] + [None])
+        self.assertEqual(writes, [address for _, address in order[1:]])
+        self.assertEqual(lines[0]["name"], "tz-mem@d8000000")
+        self.assertEqual([line.get("kept") for line in lines], [None, True, True, True, True])
+        self.assertEqual([(line.get("wrote"), line.get("reads")) for line in lines[1:]],
+                         [(None, None), (TZ_BUFFER, TZ_BUFFER), (0, 0),
+                          (0x534f4c48, 0x534f4c48)])
+        self.assertEqual(self.memory(TZ_BUFFER, 0x4000), TZ_PATTERN)
+        self.assertEqual(self.memory(0x146807b0, 12),
+                         struct.pack("<Q", TZ_BUFFER) + b"HLOS")
+        self.assertEqual(self.memory(lt.TZ_LOG_POINTER, 4), struct.pack("<I", TZ_AREA))
+        self.machine()
+        del writes[:]
+        lines = self.laptop("copy", "0xd8100000", "fill", acks=Acks(3))
+        self.assertEqual(lines[-1]["stage"], "address bits 32 to 63")   # not acknowledged
+        self.assertEqual(lines[-1]["next"], ["arm", 0x146807b8])
+        self.assertEqual(writes, [TZ_BUFFER, 0x146807b0, 0x146807b4])
+        self.assertEqual(self.memory(0x146807b8, 4), bytes(4))          # not armed
+
+    def test_copy_refuses_a_buffer_in_system_ram_or_not_page_aligned(self):
+        self.machine()
+        writes = self.writes()
+        for address, where, error in (
+                (0x80100000, "System RAM", f"{lt.IOMEM} has the buffer inside System RAM"),
+                (0x7fffe000, "neither", f"{lt.IOMEM} has the buffer inside System RAM"),
+                (0xa0000000, "carve-out", f"{lt.IOMEM} has the buffer inside System RAM"),
+                (TZ_BUFFER + 4, "carve-out", "the buffer address is not page aligned")):
+            for mode in ("fill", "read"):
+                lines = self.laptop("copy", hex(address), mode)
+                self.assertEqual(lines, [dict(lines[0], stage="check", address=address,
+                                              where=where, error=error)])
+                self.assertNotIn("next", lines[0])
+        self.assertEqual(writes, [])
+        self.assertTrue(lt.system_ram(0x7fffe000, 0x80001fff, TZ_IOMEM))
+        self.assertFalse(lt.system_ram(0x7fffc000, 0x7fffffff, TZ_IOMEM))
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.tz_copy = 0x80100000
+        run.tz = [(0, self.laptop("copy", "0x80100000", "fill"), "")]
+        with self.assertRaises(lt.Failure) as refused:
+            run.read_tzlog("start", BOOT_A)
+        self.assertEqual(str(refused.exception), "--tzlog copy: check at 0x80100000: "
+                         f"{lt.IOMEM} has the buffer inside System RAM")
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["kind"], event["result"], event["area_in"]),
+                         ("tzcopy", "refused", {"where": "System RAM"}))
+        self.assertFalse(run.tz_on)
+        self.assertEqual(lt.tz_copy_first_lines(self.dir, [event]), [
+            "TZ log copy (start): refused (buffer at 0x80100000, an address in System RAM): "
+            f"check at 0x80100000: {lt.IOMEM} has the buffer inside System RAM",
+            "  TZ log copy stopped for the rest of the run"])
+
+    def copy_read(self, buffer, boot=BOOT_B, before=BOOT_A, got=None):
+        """A run that reads the made-up buffer after a reset from boot before to boot; of the
+        reader's lines the Pi gets the first got. (the run, its tzcopy event)."""
+        self.machine(buffer=buffer)
+        lines = [dict(line, boot=boot) for line in self.laptop("copy", "0xd8100000", "read")]
+        (self.dir / "events.log").unlink(missing_ok=True)
+        run = self.run_of(FakeRun(self.dir, [boot if got is None else BOOT_C]))
+        run.tz_copy, run.tz_on = TZ_BUFFER, True
+        run.tz = [(0 if got is None else 255, lines[:got], "")]
+        run.read_tzlog("reset", boot, before)
+        self.assertEqual(run.tz_modes, [("copy", "0xd8100000", "read")])
+        return run, next(e for e in lt.read_events(self.dir) if e["kind"] == "tzcopy")
+
+    def test_copy_buffer_with_the_magic_the_pattern_and_neither(self):
+        log = tz_area(text=TZ_BOOT, magic=0x747a6461)
+        run, event = self.copy_read(log)
+        self.assertEqual((event["result"], event["buffer"], event["file"], event["boot_before"]),
+                         ("armed", "copy", f"tzlog-{BOOT_A}.bin", BOOT_A))
+        self.assertEqual((self.dir / f"tzlog-{BOOT_A}.bin").read_bytes(), log)
+        self.assertTrue(run.tz_on)
+        self.assertEqual(self.memory(TZ_BUFFER, 0x4000), TZ_PATTERN)    # written again
+        self.assertEqual(self.memory(0x146807b0, 12), struct.pack("<Q", TZ_BUFFER) + b"HLOS")
+        reset = {"kind": "reset"}
+        at = "(buffer at 0xd8100000, an address in the carve-out tz-mem@d8000000, last stage " \
+             "done: arm at 0x146807b8)"
+        self.assertEqual(lt.tz_copy_lines(self.dir, [reset, event], reset), [
+            f"  TZ log copy of the boot before: copy arrived, tzlog-{BOOT_A}.bin",
+            "    " + lt.tz_state_text(lt.decode_tzlog(log)),
+            "    reset type/count per CPU: cpu0 0x1/1, cpu1 0x1/1, cpu2 0x1/1, cpu3 0x1/1",
+            "    last 20 ring buffer lines:"] + [f"      TZ boot line {n}" for n in range(5)] + [
+            f"    armed again: buffer filled with the pattern and the copy armed {at}"])
+        self.assertIn("plain: tzdbg_t magic 0x747a6461", lt.tz_state_text(lt.decode_tzlog(log)))
+        (self.dir / f"tzlog-{BOOT_A}.bin").unlink()
+        run, event = self.copy_read(TZ_PATTERN)
+        self.assertEqual((event["result"], event["buffer"]), ("armed", "pattern"))
+        self.assertNotIn("file", event)
+        self.assertEqual(list(self.dir.glob("tzlog-*")), [])
+        self.assertEqual(lt.tz_copy_lines(self.dir, [reset, event], reset)[0],
+                         "  TZ log copy of the boot before: pattern still there, no copy arrived")
+        run, event = self.copy_read(TZ_PATTERN[:-4] + bytes(4))
+        self.assertEqual((event["buffer"], event["first_words"]),
+                         ("neither", ["0x5aa5c33c"] * 8))
+        run, event = self.copy_read(bytes(lt.TZ_LOG_SIZE))
+        self.assertEqual((event["result"], event["buffer"]), ("armed", "neither"))
+        self.assertEqual(list(self.dir.glob("tzlog-*")), [])
+        self.assertEqual(self.memory(TZ_BUFFER, 0x4000), TZ_PATTERN)
+        self.assertEqual(lt.tz_copy_lines(self.dir, [reset, event], reset)[:2], [
+            "  TZ log copy of the boot before: neither a copy nor the pattern, first words "
+            + " ".join(["0x00000000"] * 8),
+            f"    armed again: buffer filled with the pattern and the copy armed {at}"])
+        self.assertEqual(lt.tz_copy_lines(self.dir, [reset], reset), [])
+        self.assertEqual(lt.tz_copy_lines(self.dir, [reset, reset, event], reset),
+                         ["  TZ log copy: buffer not read after this"])
+
+    def test_copy_reset_is_put_down_to_a_write(self):
+        log = tz_area(text=TZ_BOOT, magic=0x747a6461)
+        count = len(list(lt.tz_copy_stages(TZ_BUFFER, lt.mmap.PAGESIZE, True))) + 1
+        for got, missing, last in (
+                (0, ["check", "0xd8100000"], None),
+                (1, ["first word", "0xd8100000"], ["check", "0xd8100000"]),
+                (count - 4, ["fill", "0xd8100000"], None),
+                (count - 3, ["address bits 0 to 31", "0x146807b0"], ["fill", "0xd8100000"]),
+                (count - 2, ["address bits 32 to 63", "0x146807b4"],
+                 ["address bits 0 to 31", "0x146807b0"]),
+                (count - 1, ["arm", "0x146807b8"], ["address bits 32 to 63", "0x146807b4"])):
+            run, event = self.copy_read(log, got=got)
+            self.assertEqual((event["result"], event["boot_after"]), ("reset", BOOT_C))
+            self.assertEqual(event["missing_stage"], missing)
+            if last:
+                self.assertEqual(event.get("last_stage"), last)
+            self.assertFalse(run.tz_on)
+            self.assertEqual("buffer" in event, got >= count - 4)   # the whole buffer was read
+            events = lt.read_events(self.dir)
+            self.assertEqual([e["kind"] for e in events], ["tzcopy", "kernel", "pmic", "watchdog"])
+            self.assertEqual([kind for kind, *_ in lt.usb_windows(events)], ["reboot"])
+        reset = {"kind": "reset"}
+        lines = lt.tz_copy_lines(self.dir, [reset] + events, reset)
+        self.assertEqual(lines[0], "  TZ log copy of the boot before: copy arrived, "
+                                   f"tzlog-{BOOT_A}-4.bin")
+        self.assertTrue(lines[-3].startswith(
+            "    armed again: the laptop reset in the stage arm at 0x146807b8, whose line did "
+            "not arrive (buffer at 0xd8100000, an address in the carve-out tz-mem@d8000000, "
+            f"last stage done: address bits 32 to 63 at 0x146807b4), boot ID {BOOT_B} -> "
+            f"{BOOT_C}, SSH back after "), lines[-3])
+        self.assertEqual(lines[-2], "    TZ log copy stopped for the rest of the run")
+        self.assertTrue(lines[-1].startswith("    PMIC after it: reset trigger PS_HOLD"))
+        run.read_tzlog("reset", BOOT_C, BOOT_B)         # the copy stopped: no new event
+        self.assertEqual(len(lt.read_events(self.dir)), 4)
+
+    def test_copy_word_that_reads_back_differently(self):
+        self.machine()
+        lines = self.laptop("copy", "0xd8100000", "fill")
+        lines[1]["kept"] = False
+        lines[4].update(kept=False, reads=0)
+        run = self.run_of(FakeRun(self.dir, [BOOT_A]))
+        run.tz_copy, run.tz = TZ_BUFFER, [(0, lines, "")]
+        self.assertEqual(run.read_tzlog("start", BOOT_A), BOOT_A)
+        event = lt.read_events(self.dir)[-1]
+        self.assertEqual((event["result"], run.tz_on), ("not kept", False))
+        self.assertEqual(lt.tz_result_text(self.dir, event), "written, but reading back "
+                         "differently: fill at 0xd8100000; arm at 0x146807b8 (wrote 0x534f4c48, "
+                         "reads 0x00000000) (buffer at 0xd8100000, an address in the carve-out "
+                         "tz-mem@d8000000, last stage done: arm at 0x146807b8)")
+
+    def test_copies_after_a_reboot_and_a_reset_in_the_summary(self):
+        quick_watch(self)
+        run = self.run_of(FakeRun(self.dir, [BOOT_A, BOOT_A, None, BOOT_B, BOOT_B, BOOT_B, None,
+                                             BOOT_C]))
+        run.event("start", phases=["idle"], minutes=1, kernel="k", boot_id=BOOT_A)
+        run.tz_copy = TZ_BUFFER
+        self.machine()
+        armed = self.laptop("copy", "0xd8100000", "fill")
+        clean = tz_area(text=TZ_BOOT, magic=0x747a6461)
+        self.machine(buffer=clean)
+        first = self.laptop("copy", "0xd8100000", "read")
+        self.machine(buffer=tz_area(counter=500, resets=2, magic=0x747a6461,
+                                    text=TZ_BOOT + "TZ force stop soccp\n"))
+        second = self.laptop("copy", "0xd8100000", "read")
+        run.tz = [(0, armed, ""), (0, first, ""), (0, second, "")]
+        run.read_tzlog("start", run.boot_id())
+        run.phase = "idle"
+        run.take_sample(sample())
+        run.rebooting = True
+        run.reboot()
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        run.take_sample(sample(boot=BOOT_B))
+        run.reboot(BOOT_C)
+        self.assertEqual(run.watch(time.monotonic() + 5, tick=0.05), "reset")
+        run.close()
+        events = lt.read_events(self.dir)
+        self.assertEqual([(e["why"], e.get("boot_before"), e.get("file")) for e in events
+                          if e["kind"] == "tzcopy"],
+                         [("start", None, None), ("reboot", BOOT_A, f"tzlog-{BOOT_A}.bin"),
+                          ("reset", BOOT_B, f"tzlog-{BOOT_B}.bin")])
+        self.assertEqual(run.tz_modes, [("copy", "0xd8100000", mode)
+                                        for mode in ("fill", "read", "read")])
+        text = lt.summary(self.dir)
+        self.assertIn("TZ log copy (start): buffer filled with the pattern and the copy armed",
+                      text)
+        self.assertNotIn("TZ log, first read", text)
+        reboot = text.split("  rebooted for --uptime at ")[1].split("RESET in idle")[0]
+        self.assertIn(f"  TZ log copy of the boot before: copy arrived, tzlog-{BOOT_A}.bin\n"
+                      "    plain: tzdbg_t magic 0x747a6461", reboot)
+        self.assertIn("    last 20 ring buffer lines:\n      TZ boot line 0\n", reboot)
+        self.assertNotIn("the first copy of the run", reboot)
+        reset = text.split("RESET in idle")[1]
+        self.assertIn(f"  TZ log copy of the boot before: copy arrived, tzlog-{BOOT_B}.bin\n",
+                      reset)
+        self.assertIn("    reset type/count per CPU: cpu0 0x1/2, cpu1 0x1/2", reset)
+        self.assertIn("    counters changed against the first copy of the run:\n"
+                      "      wb_entry_cnt: cpu0 100 -> 500", reset)
+        self.assertIn("    last 20 ring buffer lines not in the first copy of the run:\n"
+                      "      TZ force stop soccp\n", reset)
+        self.assertIn("    armed again: buffer filled with the pattern and the copy armed",
+                      reset)
+        self.assertNotIn("TZ log after the reset", reset)
 
     def test_no_tz_reads_no_lines(self):
         run = self.run_of(FakeRun(self.dir, [BOOT_A]))
