@@ -898,8 +898,8 @@ the diag area, and took the area itself for readable; the read says the area is 
 Linux cannot read the TZ log in place.
 
 - **Lead 28, firmware files** (test 15; QTEE and the other images of the BIOS 316 capsule,
-  addresses in the work directory's report): no buffer address can receive the copy, so the
-  lead stops here.
+  addresses in the work directory's report): by the image, no buffer address can receive the
+  copy.
   - The copy runs once per cold start of QTEE, in its diag set-up, with no debug or
     reset-reason condition. It reads a 64-bit address at `0x146807b0`, wants `HLOS` at
     `0x146807b8`, and asks QTEE's access control whether the `0x4000` bytes are RAM below 4 GiB
