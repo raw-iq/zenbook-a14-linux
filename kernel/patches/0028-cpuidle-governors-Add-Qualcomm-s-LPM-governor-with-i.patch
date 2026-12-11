@@ -1,0 +1,1355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Mon, 7 Dec 2026 07:30:40 +0100
+Subject: [PATCH 28/28] cpuidle: governors: Add Qualcomm's LPM governor with
+ its cluster governor
+
+Qualcomm's own kernel for SM8850 and Glymur idles its CPUs with the
+qcom-cpu-lpm governor and gates cluster and system power-downs with a
+cluster governor. Port both:
+
+- The CPU governor predicts each CPU's idle period from its last five
+  residencies (a pattern by standard deviation, or premature exits per
+  state) and from IPI arrival intervals, picks the deepest state the
+  latency limit, the next timer and the prediction allow, and arms a
+  timer that wakes the CPU from a shallow state when the prediction was
+  short. It tracks pending IPIs through the ipi_raise and ipi_entry
+  tracepoints and idles in WFI while one is pending.
+- The cluster governor attaches to each CPU PM domain through a
+  qcom,lpm-cluster-dev device and refuses a power-down
+  (GENPD_NOTIFY_PRE_OFF) when a CPU of the domain has an IPI pending,
+  when the CPUs' latency limit is below the state's wake latency, or
+  when the last five residencies of the domain (none older than 40 ms)
+  predict a stay shorter than the state's minimum residency, in which
+  case it also arms a timer so the domain is not held off past one
+  residency. It passes the CPUs' predicted wake-ups to genpd
+  (GENPD_FLAG_MIN_RESIDENCY) as the domain's next wake-up.
+
+Differences from the original: no WALT scheduler bias; no Android
+vendor hooks (select() covers the IPI bail-out and timer cancel they
+did); no sysfs; rating 1, so the governor runs only when chosen with
+cpuidle.governor=qcom-cpu-lpm, and the cluster notifiers act only while
+it runs; sleep is allowed from boot.
+
+The A14 device tree gets the four cluster governor devices (clusters 0
+to 2 and the system domain, premature count 2), as Qualcomm's Glymur
+device tree has them.
+---
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts |   31 +
+ drivers/cpuidle/Kconfig                       |   10 +
+ drivers/cpuidle/governors/Makefile            |    1 +
+ drivers/cpuidle/governors/qcom-lpm.c          | 1230 +++++++++++++++++
+ 4 files changed, 1272 insertions(+)
+ create mode 100644 drivers/cpuidle/governors/qcom-lpm.c
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index e7899b42add3..09ac9aaed825 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -417,6 +417,37 @@ vreg_l8b0: ldo8 {
+ 	};
+ };
+ 
++/*
++ * Cluster governor devices, as Qualcomm's own Glymur device tree has them.
++ * The qcom-cpu-lpm governor's cluster governor attaches to them; they do
++ * nothing unless that governor is chosen with cpuidle.governor=qcom-cpu-lpm.
++ */
++/ {
++	cluster0-lpm {
++		compatible = "qcom,lpm-cluster-dev";
++		power-domains = <&cluster0_pd>;
++		qcom,pred-prem-cnt = <2>;
++	};
++
++	cluster1-lpm {
++		compatible = "qcom,lpm-cluster-dev";
++		power-domains = <&cluster1_pd>;
++		qcom,pred-prem-cnt = <2>;
++	};
++
++	cluster2-lpm {
++		compatible = "qcom,lpm-cluster-dev";
++		power-domains = <&cluster2_pd>;
++		qcom,pred-prem-cnt = <2>;
++	};
++
++	system-lpm {
++		compatible = "qcom,lpm-cluster-dev";
++		power-domains = <&system_pd>;
++		qcom,pred-prem-cnt = <2>;
++	};
++};
++
+ &camss {
+ 	status = "okay";
+ };
+diff --git a/drivers/cpuidle/Kconfig b/drivers/cpuidle/Kconfig
+index 00e2562041fd..dc06f0b3b2dd 100644
+--- a/drivers/cpuidle/Kconfig
++++ b/drivers/cpuidle/Kconfig
+@@ -33,6 +33,16 @@ config CPU_IDLE_GOV_TEO
+ 	  Some workloads benefit from using it and it generally should be safe
+ 	  to use.  Say Y here if you are not happy with the alternatives.
+ 
++config CPU_IDLE_GOV_QCOM_LPM
++	bool "Qualcomm LPM governor with cluster governor"
++	depends on ARM64 && PM_GENERIC_DOMAINS_OF
++	default ARCH_QCOM
++	help
++	  Qualcomm's cpuidle governor for its laptop and mobile SoCs, with the
++	  cluster governor that refuses a CPU cluster power-down on a pending
++	  IPI, a CPU latency limit or a predicted short stay. It runs only when
++	  chosen with cpuidle.governor=qcom-cpu-lpm.
++
+ config CPU_IDLE_GOV_HALTPOLL
+ 	bool "Haltpoll governor (for virtualized systems)"
+ 	depends on KVM_GUEST
+diff --git a/drivers/cpuidle/governors/Makefile b/drivers/cpuidle/governors/Makefile
+index 63abb5393a4d..da7488473b7c 100644
+--- a/drivers/cpuidle/governors/Makefile
++++ b/drivers/cpuidle/governors/Makefile
+@@ -7,3 +7,4 @@ obj-$(CONFIG_CPU_IDLE_GOV_LADDER) += ladder.o
+ obj-$(CONFIG_CPU_IDLE_GOV_MENU) += menu.o
+ obj-$(CONFIG_CPU_IDLE_GOV_TEO) += teo.o
+ obj-$(CONFIG_CPU_IDLE_GOV_HALTPOLL) += haltpoll.o
++obj-$(CONFIG_CPU_IDLE_GOV_QCOM_LPM) += qcom-lpm.o
+diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qcom-lpm.c
+new file mode 100644
+index 000000000000..d289e0872319
+--- /dev/null
++++ b/drivers/cpuidle/governors/qcom-lpm.c
+@@ -0,0 +1,1230 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm LPM cpuidle governor with its cluster governor.
++ *
++ * Ported from Qualcomm's own kernel for the SM8850 and Glymur platforms
++ * (drivers/cpuidle/governors/qcom-lpm.c, qcom-cluster-lpm.c and
++ * qcom-lpm.h). The CPU governor predicts each CPU's idle period from its
++ * recent residencies and IPI arrivals and arms a timer that wakes the CPU
++ * from a shallow state if the prediction was too short. The cluster
++ * governor, a GENPD_NOTIFY_PRE_OFF notifier on each CPU PM domain, refuses
++ * a power-down when a CPU of the domain has an IPI pending, when the CPU
++ * latency limit is below the chosen state's wake latency, or when the
++ * domain's recent residencies predict a stay shorter than the state's
++ * minimum residency. It also passes the CPUs' predicted wake-ups to genpd
++ * as the domain's next wake-up.
++ *
++ * Differences from the original:
++ * - The scheduler bias (WALT) does not exist upstream and is left out.
++ * - Android vendor hooks do not exist upstream. The idle-entry hook only
++ *   bailed out on a pending IPI, which select() checks as well; the
++ *   idle-exit hook only cancelled the prediction timers, which select()
++ *   does at the next entry. The hook that let sysfs disable a domain state
++ *   is left out with the sysfs nodes.
++ * - The governor's rating is 1, so it runs only when chosen with
++ *   cpuidle.governor=qcom-cpu-lpm, and the cluster notifiers act only
++ *   while it runs. Sleep is allowed from boot (the original waits for user
++ *   space to clear sleep_disabled).
++ *
++ * Copyright (c) 2021, The Linux Foundation. All rights reserved.
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#include <linux/cpu.h>
++#include <linux/cpuidle.h>
++#include <linux/cpumask.h>
++#include <linux/hrtimer.h>
++#include <linux/math.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_qos.h>
++#include <linux/pm_runtime.h>
++#include <linux/sched/idle.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/suspend.h>
++#include <linux/tick.h>
++#include <linux/time64.h>
++#include <trace/events/ipi.h>
++
++#define MAXSAMPLES		5
++#define PRED_RESI_FACT		1
++#define MIN_RESI_TIMES		3
++#define PRED_TIMER_ADD		100
++#define PRED_PREMATURE_CNT	3
++#define PRED_REF_STDDEV		500
++#define IPI_PRED_REF_STDDEV	500
++#define CLUST_SMPL_INVLD_TIME	40000
++#define CLUST_BIAS_TIME_MSEC	10
++
++#define LPM_PRED_RESET				0
++#define LPM_PRED_RESIDENCY_PATTERN		1
++#define LPM_PRED_PREMATURE_EXITS		2
++#define LPM_PRED_PREMATURE_EXITS_EXTENDED	3
++#define LPM_PRED_IPI_PATTERN			4
++
++static u32 premature_resi_div_cpu = U32_MAX;
++static u32 resi_fact = PRED_RESI_FACT;
++static u32 pred_timer_add = PRED_TIMER_ADD;
++static u32 pred_premature_cnt = PRED_PREMATURE_CNT;
++static u32 ipi_pred_ref_stddev = IPI_PRED_REF_STDDEV;
++static u32 pred_ref_stddev = PRED_REF_STDDEV;
++static bool premature_ext_disabled;
++static bool cluster_bias_disabled;
++static bool prediction_disabled;
++
++struct history_lpm {
++	u32 mode[MAXSAMPLES];
++	s64 resi[MAXSAMPLES];
++	int nsamp;
++	u32 samples_idx;
++};
++
++struct history_ipi {
++	s64 interval[MAXSAMPLES];
++	u32 current_ptr;
++	ktime_t cpu_idle_resched_ts;
++};
++
++struct lpm_cpu {
++	int cpu;
++	int enable;
++	int last_idx;
++	int timer_factor;
++	struct notifier_block nb;
++	struct cpuidle_driver *drv;
++	struct cpuidle_device *dev;
++	ktime_t next_wakeup;
++	s64 predicted;
++	bool history_invalid;
++	bool predict_started;
++	bool htmr_wkup;
++	struct hrtimer histtimer;
++	struct history_lpm lpm_history;
++	struct history_ipi ipi_history;
++	ktime_t now;
++	int64_t next_pred_time;
++	u32 pred_type;
++	bool ipi_pending;
++	spinlock_t lock;
++	bool cpu_off_invoked;
++};
++
++struct cluster_history {
++	ktime_t residency;
++	ktime_t entry_time;
++	int mode;
++};
++
++struct lpm_cluster {
++	struct device *dev;
++	u32 samples_idx;
++	bool history_invalid;
++	bool htmr_wkup;
++	int entry_idx;
++	int restrict_idx;
++	int nsamp;
++	int timer_cpu;
++	u64 samples_invalid_time;
++	u32 pred_premature_cnt;
++	struct cluster_history history[MAXSAMPLES];
++	struct generic_pm_domain *genpd;
++	struct notifier_block genpd_nb;
++	struct hrtimer histtimer;
++	ktime_t entry_time;
++	ktime_t next_wakeup;
++	ktime_t __percpu *cpu_next_wakeup;
++	ktime_t pred_wakeup;
++	ktime_t now;
++	u64 pred_residency;
++	struct list_head list;
++	spinlock_t lock;
++	bool predicted;
++	bool initialized;
++	bool is_timer_expired;
++	bool is_timer_queued;
++	bool need_timer_requeue;
++	bool use_bias_timer;
++	bool pre_timer;
++};
++
++static DEFINE_PER_CPU(struct lpm_cpu, lpm_cpu_data);
++static LIST_HEAD(cluster_dev_list);
++static bool suspend_in_progress;
++static bool traces_registered;
++static bool lpm_active;		/* the governor is the one in use */
++
++/* The CPU governor */
++
++static bool lpm_disallowed(int cpu)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++	unsigned long flags;
++	bool pending;
++
++	if (suspend_in_progress)
++		return true;
++
++	spin_lock_irqsave(&cpu_gov->lock, flags);
++	pending = cpu_gov->ipi_pending;
++	spin_unlock_irqrestore(&cpu_gov->lock, flags);
++
++	return pending;
++}
++
++static enum hrtimer_restart histtimer_fn(struct hrtimer *h)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++
++	cpu_gov->history_invalid = true;
++	return HRTIMER_NORESTART;
++}
++
++static void histtimer_start(s64 time_ns)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++
++	hrtimer_start(&cpu_gov->histtimer, time_ns, HRTIMER_MODE_REL_PINNED);
++}
++
++static void histtimer_cancel(void)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++	struct hrtimer *cpu_histtimer = &cpu_gov->histtimer;
++
++	if (!hrtimer_active(cpu_histtimer))
++		return;
++	if (hrtimer_get_remaining(cpu_histtimer) <= 0)
++		return;
++	hrtimer_try_to_cancel(cpu_histtimer);
++}
++
++/*
++ * Detect a repeating pattern in the samples: if their standard deviation is
++ * below a threshold, predict their average; otherwise drop the outlier and
++ * retry.
++ */
++static u64 find_deviation(struct lpm_cpu *cpu_gov, s64 *samples_history,
++			  s64 duration_ns, bool is_ipi)
++{
++	s64 value, stddev_sqrt;
++	u64 stddev, max, min;
++	u64 max_thresh = U64_MAX;
++	u64 min_thresh = 0;
++	u64 avg, avg_sq;
++	struct cpuidle_driver *drv = cpu_gov->drv;
++	int divisor, i;
++	struct cpuidle_state *max_state = &drv->states[drv->state_count - 1];
++	u32 ref_stddev = is_ipi ? ipi_pred_ref_stddev : pred_ref_stddev;
++
++	do {
++		max = avg = divisor = stddev = 0;
++		min = S64_MAX;
++		for (i = 0; i < MAXSAMPLES; i++) {
++			value = ktime_to_us(samples_history[i]);
++			if (value <= min_thresh || value >= max_thresh)
++				continue;
++
++			divisor++;
++			avg += value;
++			stddev += value * value;
++			if (value > max)
++				max = value;
++			if (value < min)
++				min = value;
++		}
++		if (!divisor || !max)
++			return 0;
++
++		do_div(avg, divisor);
++		do_div(stddev, divisor);
++		avg_sq = avg * avg;
++		stddev -= avg_sq;
++		stddev_sqrt = int_sqrt(stddev);
++
++		if (((avg > stddev_sqrt * 6) && (divisor >= (MAXSAMPLES - 1))) ||
++		    stddev_sqrt <= ref_stddev) {
++			if (avg * NSEC_PER_USEC >= duration_ns ||
++			    avg > max_state->target_residency)
++				return 0;
++
++			cpu_gov->next_pred_time = cpu_gov->now + (avg * NSEC_PER_USEC);
++			return avg * NSEC_PER_USEC;
++		}
++
++		if (avg - min > max - avg)
++			min_thresh = min;
++		else
++			max_thresh = max;
++	} while (divisor > MAXSAMPLES - 1);
++
++	return 0;
++}
++
++static void cpu_predict(struct lpm_cpu *cpu_gov, u64 duration_ns)
++{
++	int i, j;
++	struct cpuidle_driver *drv = cpu_gov->drv;
++	struct history_lpm *lpm_history = &cpu_gov->lpm_history;
++	struct history_ipi *ipi_history = &cpu_gov->ipi_history;
++	unsigned long flags;
++	u32 min_residency_fact = 1;
++
++	if (prediction_disabled)
++		return;
++
++	/* Samples are marked invalid when woken up by the timer; do not predict. */
++	if (cpu_gov->history_invalid) {
++		cpu_gov->history_invalid = false;
++		cpu_gov->htmr_wkup = true;
++
++		if (cpu_gov->pred_type == LPM_PRED_PREMATURE_EXITS ||
++		    cpu_gov->pred_type == LPM_PRED_PREMATURE_EXITS_EXTENDED) {
++			cpu_gov->timer_factor++;
++			goto skip_invalidate;
++		}
++
++		if (cpu_gov->pred_type == LPM_PRED_RESIDENCY_PATTERN) {
++			cpu_gov->timer_factor++;
++			goto skip_resi_pattern;
++		}
++
++		if (cpu_gov->pred_type == LPM_PRED_IPI_PATTERN)
++			return;
++
++		cpu_gov->next_pred_time = 0;
++		cpu_gov->timer_factor = 1;
++		cpu_gov->pred_type = LPM_PRED_RESET;
++		lpm_history->samples_idx = 0;
++		lpm_history->nsamp = 0;
++		for (i = 0; i < MAXSAMPLES; i++) {
++			lpm_history->resi[i] = 0;
++			lpm_history->mode[i] = -1;
++		}
++
++		cpu_gov->predicted = find_deviation(cpu_gov, ipi_history->interval,
++						    duration_ns, true);
++		if (cpu_gov->predicted) {
++			cpu_gov->pred_type = LPM_PRED_IPI_PATTERN;
++			return;
++		}
++	}
++
++	cpu_gov->timer_factor = 1;
++skip_invalidate:
++	if (lpm_history->nsamp < MAXSAMPLES)
++		return;
++
++	cpu_gov->predicted = find_deviation(cpu_gov, lpm_history->resi, duration_ns, false);
++	if (cpu_gov->predicted) {
++		cpu_gov->pred_type = LPM_PRED_RESIDENCY_PATTERN;
++		return;
++	}
++
++skip_resi_pattern:
++	if (cpu_gov->cpu == 0)
++		min_residency_fact = resi_fact;
++
++	/*
++	 * Count the premature exits of each state but the first; if they are
++	 * more than the threshold, restrict that state and the deeper ones.
++	 */
++	for (j = 1; j < drv->state_count; j++) {
++		struct cpuidle_state *s = &drv->states[j];
++		s64 min_residency = s->target_residency_ns;
++		s64 avg_residency = 0;
++		s64 pred_avg_residency = 0;
++		u32 count = 0;
++		u32 pred_count = 0;
++		u32 premature_cnt = pred_premature_cnt;
++
++		min_residency *= min_residency_fact;
++
++		for (i = 0; i < MAXSAMPLES; i++) {
++			if (lpm_history->mode[i] == j &&
++			    lpm_history->resi[i] < min_residency) {
++				count++;
++				avg_residency += lpm_history->resi[i];
++			}
++		}
++
++		if (count >= premature_cnt) {
++			avg_residency = div_s64(avg_residency, count);
++			cpu_gov->predicted = avg_residency;
++			cpu_gov->next_pred_time = cpu_gov->now + cpu_gov->predicted;
++			cpu_gov->pred_type = LPM_PRED_PREMATURE_EXITS;
++			break;
++		}
++
++		if (premature_ext_disabled) {
++			if (cpu_gov->cpu != 0)
++				continue;
++			premature_cnt = MAXSAMPLES;
++		}
++
++		if (premature_resi_div_cpu == U32_MAX)
++			break;
++
++		if (cpu_gov->cpu > premature_resi_div_cpu)
++			min_residency = div_s64(min_residency, 2);
++
++		for (i = 0; i < MAXSAMPLES; i++) {
++			if (lpm_history->resi[i] < min_residency) {
++				pred_count++;
++				pred_avg_residency += lpm_history->resi[i];
++			}
++		}
++
++		if (pred_count >= premature_cnt) {
++			pred_avg_residency = div_s64(pred_avg_residency, pred_count);
++			cpu_gov->predicted = pred_avg_residency * cpu_gov->timer_factor;
++			if (cpu_gov->predicted > MIN_RESI_TIMES * min_residency_fact &&
++			    cpu_gov->timer_factor > 1) {
++				cpu_gov->timer_factor--;
++				cpu_gov->predicted = pred_avg_residency * cpu_gov->timer_factor;
++			}
++			cpu_gov->next_pred_time = cpu_gov->now + cpu_gov->predicted;
++			cpu_gov->pred_type = LPM_PRED_PREMATURE_EXITS_EXTENDED;
++			break;
++		}
++	}
++
++	if (cpu_gov->predicted)
++		return;
++
++	spin_lock_irqsave(&cpu_gov->lock, flags);
++	cpu_gov->predicted = find_deviation(cpu_gov, ipi_history->interval,
++					    duration_ns, true);
++	if (cpu_gov->predicted)
++		cpu_gov->pred_type = LPM_PRED_IPI_PATTERN;
++	spin_unlock_irqrestore(&cpu_gov->lock, flags);
++}
++
++static void clear_cpu_predict_history(void)
++{
++	struct lpm_cpu *cpu_gov;
++	struct history_lpm *lpm_history;
++	int i, cpu;
++
++	if (prediction_disabled)
++		return;
++
++	for_each_possible_cpu(cpu) {
++		cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
++		lpm_history = &cpu_gov->lpm_history;
++
++		cpu_gov->predicted = 0;
++		cpu_gov->next_pred_time = 0;
++		cpu_gov->pred_type = LPM_PRED_RESET;
++		lpm_history->samples_idx = 0;
++		lpm_history->nsamp = 0;
++		for (i = 0; i < MAXSAMPLES; i++) {
++			lpm_history->resi[i] = 0;
++			lpm_history->mode[i] = -1;
++		}
++	}
++}
++
++static void update_cpu_history(struct lpm_cpu *cpu_gov)
++{
++	int idx = cpu_gov->last_idx;
++	struct history_lpm *lpm_history = &cpu_gov->lpm_history;
++	s64 measured_ns = cpu_gov->dev->last_residency_ns;
++	struct cpuidle_state *target;
++
++	if (prediction_disabled || idx < 0 || idx > cpu_gov->drv->state_count - 1) {
++		cpu_gov->htmr_wkup = false;
++		return;
++	}
++
++	histtimer_cancel();
++
++	if (cpu_gov->dev->last_residency_ns == 0) {
++		cpu_gov->htmr_wkup = false;
++		return;
++	}
++
++	target = &cpu_gov->drv->states[idx];
++	if (measured_ns > target->exit_latency_ns)
++		measured_ns -= target->exit_latency_ns;
++
++	cpu_gov->htmr_wkup = false;
++
++	lpm_history->resi[lpm_history->samples_idx] = measured_ns;
++	lpm_history->mode[lpm_history->samples_idx] = idx;
++	if (lpm_history->nsamp < MAXSAMPLES)
++		lpm_history->nsamp++;
++	lpm_history->samples_idx++;
++	if (lpm_history->samples_idx >= MAXSAMPLES)
++		lpm_history->samples_idx = 0;
++}
++
++static void update_ipi_history(int cpu, ktime_t now)
++{
++	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
++	struct history_ipi *history = &cpu_gov->ipi_history;
++
++	history->interval[history->current_ptr] = ktime_sub(now, history->cpu_idle_resched_ts);
++	history->current_ptr++;
++	if (history->current_ptr >= MAXSAMPLES)
++		history->current_ptr = 0;
++	history->cpu_idle_resched_ts = now;
++}
++
++static int lpm_cpu_qos_notify(struct notifier_block *nfb, unsigned long val, void *ptr)
++{
++	struct lpm_cpu *cpu_gov = container_of(nfb, struct lpm_cpu, nb);
++	int cpu = cpu_gov->cpu;
++
++	if (!cpu_gov->enable)
++		return NOTIFY_OK;
++
++	preempt_disable();
++	if (cpu != smp_processor_id() && cpu_online(cpu) && cpu_active(cpu))
++		wake_up_if_idle(cpu);
++	preempt_enable();
++
++	return NOTIFY_OK;
++}
++
++static s64 get_cpus_qos(const struct cpumask *mask)
++{
++	int cpu;
++	s64 n, latency = PM_QOS_CPU_LATENCY_DEFAULT_VALUE * NSEC_PER_USEC;
++
++	for_each_cpu(cpu, mask) {
++		if (!cpu_active(cpu))
++			continue;
++		n = cpuidle_governor_latency_req(cpu);
++		if (n < latency)
++			latency = n;
++	}
++
++	return latency;
++}
++
++static void ipi_raise(void *ignore, const struct cpumask *mask, const char *unused)
++{
++	struct lpm_cpu *cpu_gov;
++	unsigned long flags;
++	ktime_t now;
++	int cpu;
++
++	if (suspend_in_progress)
++		return;
++
++	now = ktime_get();
++	for_each_cpu(cpu, mask) {
++		cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
++		if (!cpu_gov->enable)
++			return;
++
++		if (spin_trylock_irqsave(&cpu_gov->lock, flags)) {
++			cpu_gov->ipi_pending = true;
++			update_ipi_history(cpu, now);
++			spin_unlock_irqrestore(&cpu_gov->lock, flags);
++		}
++	}
++}
++
++static void ipi_entry(void *ignore, const char *unused)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++	unsigned long flags;
++
++	if (suspend_in_progress || !cpu_gov->enable)
++		return;
++
++	spin_lock_irqsave(&cpu_gov->lock, flags);
++	cpu_gov->ipi_pending = false;
++	spin_unlock_irqrestore(&cpu_gov->lock, flags);
++}
++
++static int start_prediction_timer(struct lpm_cpu *cpu_gov, s64 duration_ns)
++{
++	struct cpuidle_state *s;
++	s64 htime, max_residency;
++	u32 last_level = cpu_gov->drv->state_count - 1;
++
++	if (!cpu_gov->predicted || cpu_gov->last_idx >= last_level)
++		return 0;
++
++	if (cpu_gov->next_wakeup > cpu_gov->next_pred_time)
++		cpu_gov->next_wakeup = cpu_gov->next_pred_time;
++
++	s = &cpu_gov->drv->states[0];
++	max_residency = s[cpu_gov->last_idx + 1].target_residency_ns - 1;
++	htime = cpu_gov->predicted + pred_timer_add * NSEC_PER_USEC;
++
++	if (htime > max_residency && cpu_gov->pred_type != LPM_PRED_PREMATURE_EXITS_EXTENDED) {
++		htime = max_residency;
++		cpu_gov->next_wakeup = ktime_add_ns(cpu_gov->now, htime);
++	}
++
++	if (duration_ns > htime && (duration_ns - htime) > max_residency)
++		histtimer_start(htime);
++
++	return htime;
++}
++
++static void update_cluster_select(struct lpm_cpu *cpu_gov);
++static void cluster_gov_reflect(struct lpm_cpu *cpu_gov);
++
++static int lpm_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
++		      bool *stop_tick)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++	s64 latency_req = PM_QOS_CPU_LATENCY_DEFAULT_VALUE;
++	struct cpuidle_state *s;
++	ktime_t delta_tick;
++	s64 duration_ns = 0;
++	unsigned long flags;
++	int i = 0;
++
++	if (cpu_gov->cpu_off_invoked)
++		return 0;
++
++	update_cpu_history(cpu_gov);
++
++	if (lpm_disallowed(dev->cpu))
++		goto done;
++
++	latency_req = get_cpus_qos(cpumask_of(dev->cpu));
++	cpu_gov->predicted = 0;
++	cpu_gov->predict_started = false;
++	cpu_gov->now = ktime_get();
++
++	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
++
++	for (i = drv->state_count - 1; i > 0; i--) {
++		s = &drv->states[i];
++
++		if (dev->states_usage[i].disable)
++			continue;
++
++		if (latency_req < s->exit_latency_ns)
++			continue;
++
++		if (cpu_active(dev->cpu) && !cpu_gov->predict_started) {
++			if (duration_ns <= 0 || resi_fact * s->target_residency_ns > duration_ns)
++				continue;
++			cpu_predict(cpu_gov, duration_ns);
++			cpu_gov->predict_started = true;
++		}
++
++		if (cpu_gov->predicted &&
++		    (cpu_gov->pred_type == LPM_PRED_PREMATURE_EXITS_EXTENDED ||
++		     s->target_residency_ns > cpu_gov->predicted))
++			continue;
++		break;
++	}
++
++	if (!cpu_gov->predicted)
++		cpu_gov->pred_type = LPM_PRED_RESET;
++
++	cpu_gov->last_idx = i;
++	cpu_gov->next_wakeup = ktime_add_ns(cpu_gov->now, duration_ns);
++	start_prediction_timer(cpu_gov, duration_ns);
++
++	/* Tell the cluster governor this CPU's next wake-up. */
++	if (cpu_gov->last_idx == drv->state_count - 1)
++		update_cluster_select(cpu_gov);
++
++done:
++	spin_lock_irqsave(&cpu_gov->lock, flags);
++	if (cpu_gov->ipi_pending) {
++		i = 0;
++		*stop_tick = false;
++	}
++	spin_unlock_irqrestore(&cpu_gov->lock, flags);
++
++	return i;
++}
++
++static void lpm_reflect(struct cpuidle_device *dev, int state)
++{
++	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
++
++	if (state)
++		cluster_gov_reflect(cpu_gov);
++}
++
++static int suspend_lpm_notify(struct notifier_block *nb, unsigned long mode, void *unused)
++{
++	int cpu;
++
++	switch (mode) {
++	case PM_SUSPEND_PREPARE:
++		suspend_in_progress = true;
++		break;
++	case PM_POST_SUSPEND:
++		suspend_in_progress = false;
++		break;
++	default:
++		break;
++	}
++
++	for_each_online_cpu(cpu)
++		wake_up_if_idle(cpu);
++
++	return 0;
++}
++
++static int lpm_enable_device(struct cpuidle_driver *drv, struct cpuidle_device *dev)
++{
++	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
++	int ret;
++
++	spin_lock_init(&cpu_gov->lock);
++	hrtimer_setup(&cpu_gov->histtimer, histtimer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	if (!traces_registered) {
++		ret = register_trace_ipi_raise(ipi_raise, NULL);
++		if (ret)
++			return ret;
++
++		ret = register_trace_ipi_entry(ipi_entry, NULL);
++		if (ret) {
++			unregister_trace_ipi_raise(ipi_raise, NULL);
++			return ret;
++		}
++		traces_registered = true;
++		WRITE_ONCE(lpm_active, true);
++		pr_info("qcom-cpu-lpm: governor and cluster governor active\n");
++	}
++
++	cpu_gov->cpu = dev->cpu;
++	cpu_gov->enable = true;
++	cpu_gov->drv = drv;
++	cpu_gov->dev = dev;
++	cpu_gov->last_idx = -1;
++	cpu_gov->timer_factor = 1;
++
++	return 0;
++}
++
++static void lpm_disable_device(struct cpuidle_driver *drv, struct cpuidle_device *dev)
++{
++	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
++	int cpu;
++
++	cpu_gov->enable = false;
++	cpu_gov->last_idx = -1;
++	for_each_possible_cpu(cpu)
++		if (per_cpu_ptr(&lpm_cpu_data, cpu)->enable)
++			return;
++
++	if (traces_registered) {
++		WRITE_ONCE(lpm_active, false);
++		unregister_trace_ipi_raise(ipi_raise, NULL);
++		unregister_trace_ipi_entry(ipi_entry, NULL);
++		traces_registered = false;
++	}
++}
++
++static int lpm_offline_cpu(unsigned int cpu)
++{
++	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
++	struct device *dev = get_cpu_device(cpu);
++
++	if (!dev)
++		return 0;
++
++	cpu_gov->next_wakeup = KTIME_MAX - 1;
++	cpu_gov->cpu_off_invoked = true;
++	update_cluster_select(cpu_gov);
++	dev_pm_qos_remove_notifier(dev, &cpu_gov->nb, DEV_PM_QOS_RESUME_LATENCY);
++
++	return 0;
++}
++
++static int lpm_online_cpu(unsigned int cpu)
++{
++	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
++	struct device *dev = get_cpu_device(cpu);
++
++	if (!dev)
++		return 0;
++
++	cpu_gov->cpu_off_invoked = false;
++	cpu_gov->nb.notifier_call = lpm_cpu_qos_notify;
++	dev_pm_qos_add_notifier(dev, &cpu_gov->nb, DEV_PM_QOS_RESUME_LATENCY);
++
++	return 0;
++}
++
++static struct cpuidle_governor lpm_governor = {
++	.name =		"qcom-cpu-lpm",
++	.rating =	1,
++	.enable =	lpm_enable_device,
++	.disable =	lpm_disable_device,
++	.select =	lpm_select,
++	.reflect =	lpm_reflect,
++};
++
++static struct notifier_block suspend_lpm_nb = {
++	.notifier_call = suspend_lpm_notify,
++};
++
++/* The cluster governor */
++
++static enum hrtimer_restart clusttimer_fn(struct hrtimer *h)
++{
++	struct lpm_cluster *cluster_gov = container_of(h, struct lpm_cluster, histtimer);
++
++	if (cluster_gov->need_timer_requeue)
++		goto exit;
++
++	cluster_gov->history_invalid = true;
++	cluster_gov->htmr_wkup = true;
++	cluster_gov->predicted = false;
++	cluster_gov->restrict_idx = -1;
++	cluster_gov->pred_residency = 0;
++exit:
++	cluster_gov->is_timer_expired = true;
++	cluster_gov->is_timer_queued = false;
++
++	return HRTIMER_NORESTART;
++}
++
++static void clusttimer_start(struct lpm_cluster *cluster_gov, s64 time_ns)
++{
++	hrtimer_start(&cluster_gov->histtimer, time_ns, HRTIMER_MODE_REL_PINNED);
++}
++
++static void clusttimer_cancel(struct lpm_cluster *cluster_gov)
++{
++	if (hrtimer_get_remaining(&cluster_gov->histtimer) > 0)
++		hrtimer_try_to_cancel(&cluster_gov->histtimer);
++}
++
++static void cluster_predict(struct lpm_cluster *cluster_gov)
++{
++	struct generic_pm_domain *genpd = cluster_gov->genpd;
++	int i, j, idx = genpd->state_idx;
++	u64 avg_residency = 0;
++
++	if (prediction_disabled || cluster_gov->use_bias_timer)
++		return;
++
++	cluster_gov->pred_wakeup = KTIME_MAX;
++	cluster_gov->predicted = false;
++	cluster_gov->pred_residency = 0;
++
++	/* Samples are marked invalid when woken up by the timer; do not predict. */
++	if (cluster_gov->history_invalid) {
++		cluster_gov->history_invalid = false;
++		return;
++	}
++
++	/* Consider only the recent history of the cluster. */
++	if (cluster_gov->nsamp == MAXSAMPLES) {
++		for (i = 0; i < MAXSAMPLES; i++) {
++			if ((cluster_gov->now - cluster_gov->history[i].entry_time) >
++			    cluster_gov->samples_invalid_time)
++				cluster_gov->nsamp--;
++		}
++	}
++
++	/* Predict only when all the samples are collected. */
++	if (cluster_gov->nsamp < MAXSAMPLES)
++		return;
++
++	/* After a shallower state, predict the average of the samples. */
++	if (idx < genpd->state_count - 1) {
++		for (i = 0; i < MAXSAMPLES; i++)
++			avg_residency += cluster_gov->history[i].residency;
++		do_div(avg_residency, MAXSAMPLES);
++		cluster_gov->pred_residency = avg_residency;
++		cluster_gov->predicted = true;
++
++		if (avg_residency <= genpd->states[genpd->state_count - 1].residency_ns)
++			cluster_gov->restrict_idx = genpd->state_count - 1;
++		else
++			cluster_gov->restrict_idx = -1;
++		return;
++	}
++
++	/* Restrict a state with too many premature exits, and the deeper ones. */
++	for (j = 0; j < genpd->state_count; j++) {
++		u32 count = 0;
++
++		for (i = 0; i < MAXSAMPLES; i++) {
++			if (cluster_gov->history[i].mode == j &&
++			    cluster_gov->history[i].residency < genpd->states[j].residency_ns) {
++				count++;
++				avg_residency += cluster_gov->history[i].residency;
++			}
++		}
++
++		if (count >= cluster_gov->pred_premature_cnt) {
++			do_div(avg_residency, count);
++			cluster_gov->pred_residency = avg_residency;
++			cluster_gov->predicted = true;
++			cluster_gov->restrict_idx = j;
++			return;
++		}
++	}
++}
++
++static void clear_cluster_history(struct lpm_cluster *cluster_gov)
++{
++	int i;
++
++	for (i = 0; i < MAXSAMPLES; i++) {
++		cluster_gov->history[i].residency = 0;
++		cluster_gov->history[i].mode = -1;
++		cluster_gov->history[i].entry_time = 0;
++	}
++
++	cluster_gov->samples_idx = 0;
++	cluster_gov->pre_timer = false;
++	cluster_gov->nsamp = 0;
++	cluster_gov->history_invalid = false;
++	cluster_gov->htmr_wkup = false;
++	cluster_gov->predicted = false;
++	cluster_gov->restrict_idx = -1;
++}
++
++static void update_cluster_history(struct lpm_cluster *cluster_gov)
++{
++	struct generic_pm_domain *genpd = cluster_gov->genpd;
++	int idx = genpd->state_idx, samples_idx = cluster_gov->samples_idx;
++	s64 residency;
++
++	if (prediction_disabled || cluster_gov->entry_idx != idx || cluster_gov->use_bias_timer)
++		return;
++
++	residency = ktime_sub(cluster_gov->now, cluster_gov->entry_time);
++	cluster_gov->history[samples_idx].entry_time = cluster_gov->entry_time;
++	cluster_gov->history[samples_idx].residency = residency;
++	if (cluster_gov->htmr_wkup) {
++		cluster_gov->htmr_wkup = false;
++		cluster_gov->pre_timer = false;
++	}
++
++	cluster_gov->history[samples_idx].mode = idx;
++	cluster_gov->entry_idx = INT_MIN;
++	cluster_gov->entry_time = 0;
++	if (cluster_gov->nsamp < MAXSAMPLES)
++		cluster_gov->nsamp++;
++	samples_idx++;
++	if (samples_idx >= MAXSAMPLES)
++		samples_idx = 0;
++	cluster_gov->samples_idx = samples_idx;
++}
++
++static ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
++{
++	struct generic_pm_domain *genpd = cluster_gov->genpd;
++	ktime_t next_wakeup = KTIME_MAX, next_cpu_wakeup;
++	int cpu;
++
++	for_each_cpu_and(cpu, genpd->cpus, cpu_online_mask) {
++		next_cpu_wakeup = *per_cpu_ptr(cluster_gov->cpu_next_wakeup, cpu);
++		if (ktime_before(next_cpu_wakeup, next_wakeup))
++			next_wakeup = next_cpu_wakeup;
++	}
++
++	return next_wakeup;
++}
++
++static int cluster_power_down(struct lpm_cluster *cluster_gov)
++{
++	struct generic_pm_domain *genpd = cluster_gov->genpd;
++	int idx = genpd->state_idx;
++	ktime_t cpu_wakeup;
++	s64 residency, cpus_qos;
++
++	if (idx < 0)
++		return 0;
++
++	cluster_gov->entry_time = cluster_gov->now;
++	cluster_gov->entry_idx = idx;
++
++	cpus_qos = get_cpus_qos(genpd->cpus);
++	if (cpus_qos < genpd->states[idx].power_on_latency_ns)
++		return -1;
++
++	if (!cluster_bias_disabled && cluster_gov->use_bias_timer &&
++	    num_possible_cpus() != cpumask_weight(genpd->cpus)) {
++		if (!cluster_gov->is_timer_expired && !cluster_gov->is_timer_queued) {
++			cluster_gov->need_timer_requeue = false;
++			clusttimer_cancel(cluster_gov);
++			clusttimer_start(cluster_gov, NSEC_PER_MSEC * CLUST_BIAS_TIME_MSEC);
++			cluster_gov->is_timer_queued = true;
++			cluster_gov->timer_cpu = smp_processor_id();
++			return -1;
++		}
++		if (cluster_gov->is_timer_queued) {
++			cluster_gov->need_timer_requeue = true;
++			return -1;
++		}
++
++		cluster_gov->htmr_wkup = false;
++		cluster_gov->is_timer_expired = false;
++
++		if (cluster_gov->need_timer_requeue) {
++			cluster_gov->need_timer_requeue = false;
++			clusttimer_cancel(cluster_gov);
++			clusttimer_start(cluster_gov, NSEC_PER_MSEC * CLUST_BIAS_TIME_MSEC);
++			cluster_gov->is_timer_queued = true;
++			cluster_gov->timer_cpu = smp_processor_id();
++			return -1;
++		}
++
++		cluster_gov->timer_cpu = -1;
++		return 0;
++	}
++
++	if (cluster_gov->need_timer_requeue)
++		goto exit;
++
++	cluster_gov->timer_cpu = -1;
++	if ((idx == genpd->state_count - 1 && cluster_gov->restrict_idx == -1) ||
++	    !cluster_gov->predicted) {
++		if (num_possible_cpus() == cpumask_weight(genpd->cpus))
++			return 0;
++
++		cpu_wakeup = *this_cpu_ptr(cluster_gov->cpu_next_wakeup);
++		if (cpu_wakeup == get_cluster_sleep_time(cluster_gov)) {
++			residency = cpu_wakeup - genpd->states[idx].power_on_latency_ns -
++				    cluster_gov->now;
++			if (!cluster_gov->is_timer_expired)
++				clusttimer_cancel(cluster_gov);
++
++			clusttimer_start(cluster_gov, residency);
++			cluster_gov->is_timer_expired = false;
++			cluster_gov->need_timer_requeue = false;
++			cluster_gov->timer_cpu = smp_processor_id();
++			cluster_gov->pre_timer = true;
++		}
++		return 0;
++	}
++
++	if (cluster_gov->pred_wakeup != KTIME_MAX &&
++	    ktime_before(cluster_gov->next_wakeup, cluster_gov->pred_wakeup))
++		return 0;
++
++exit:
++	if (!cluster_gov->is_timer_expired)
++		clusttimer_cancel(cluster_gov);
++
++	if (idx != genpd->state_count - 1)
++		residency = genpd->states[idx + 1].residency_ns;
++	else
++		residency = genpd->states[idx].residency_ns;
++
++	clusttimer_start(cluster_gov, residency + PRED_TIMER_ADD * NSEC_PER_USEC);
++	cluster_gov->is_timer_queued = true;
++	cluster_gov->is_timer_expired = false;
++	cluster_gov->need_timer_requeue = false;
++	cluster_gov->timer_cpu = smp_processor_id();
++
++	return -1;
++}
++
++static int cluster_power_cb(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct lpm_cluster *cluster_gov = container_of(nb, struct lpm_cluster, genpd_nb);
++	struct generic_pm_domain *pd = cluster_gov->genpd;
++	struct lpm_cpu *cpu_gov;
++	unsigned long flags;
++	int cpu;
++
++	if (!READ_ONCE(lpm_active))
++		return NOTIFY_OK;
++
++	switch (action) {
++	case GENPD_NOTIFY_ON:
++		if (pd->suspended_count != 0)
++			break;
++
++		cluster_gov->now = ktime_get();
++		clusttimer_cancel(cluster_gov);
++		update_cluster_history(cluster_gov);
++		cluster_predict(cluster_gov);
++		break;
++	case GENPD_NOTIFY_PRE_OFF:
++		if (!pd->gd)
++			return NOTIFY_BAD;
++
++		if (!cpumask_intersects(pd->cpus, cpu_online_mask))
++			return NOTIFY_OK;
++
++		if (pd->suspended_count != 0) {
++			clear_cpu_predict_history();
++			clear_cluster_history(cluster_gov);
++			break;
++		}
++
++		for_each_cpu(cpu, pd->cpus) {
++			if (!cpu_online(cpu))
++				continue;
++			cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
++			if (!cpu_gov->enable)
++				continue;
++			if (spin_trylock_irqsave(&cpu_gov->lock, flags)) {
++				if (cpu_gov->ipi_pending) {
++					spin_unlock_irqrestore(&cpu_gov->lock, flags);
++					return NOTIFY_BAD;
++				}
++				spin_unlock_irqrestore(&cpu_gov->lock, flags);
++			}
++		}
++
++		cluster_gov->now = ktime_get();
++		if (cluster_power_down(cluster_gov))
++			return NOTIFY_BAD;
++
++		if (cluster_gov->restrict_idx != -1 && pd->state_idx >= cluster_gov->restrict_idx)
++			return NOTIFY_BAD;
++		break;
++	default:
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
++static void update_cluster_next_wakeup(struct lpm_cluster *cluster_gov)
++{
++	cluster_gov->next_wakeup = get_cluster_sleep_time(cluster_gov);
++
++	if (ktime_before(cluster_gov->next_wakeup, ktime_get()))
++		cluster_gov->next_wakeup = KTIME_MAX;
++
++	dev_pm_genpd_set_next_wakeup(cluster_gov->dev, cluster_gov->next_wakeup);
++}
++
++static void cluster_gov_reflect(struct lpm_cpu *cpu_gov)
++{
++	struct lpm_cluster *cluster_gov;
++	int cpu = cpu_gov->cpu;
++
++	list_for_each_entry(cluster_gov, &cluster_dev_list, list) {
++		if (!cluster_gov->initialized)
++			continue;
++
++		if (cpumask_test_cpu(cpu, cluster_gov->genpd->cpus)) {
++			spin_lock(&cluster_gov->lock);
++			if (cluster_gov->is_timer_queued &&
++			    (cluster_gov->use_bias_timer || cluster_gov->timer_cpu != cpu))
++				cluster_gov->need_timer_requeue = true;
++			spin_unlock(&cluster_gov->lock);
++		}
++	}
++}
++
++static void update_cluster_select(struct lpm_cpu *cpu_gov)
++{
++	struct lpm_cluster *cluster_gov;
++	int cpu = cpu_gov->cpu;
++
++	list_for_each_entry(cluster_gov, &cluster_dev_list, list) {
++		if (!cluster_gov->initialized)
++			continue;
++
++		if (cpumask_test_cpu(cpu, cluster_gov->genpd->cpus)) {
++			spin_lock(&cluster_gov->lock);
++			cluster_gov->now = cpu_gov->now;
++			*per_cpu_ptr(cluster_gov->cpu_next_wakeup, cpu) = cpu_gov->next_wakeup;
++			update_cluster_next_wakeup(cluster_gov);
++			spin_unlock(&cluster_gov->lock);
++		}
++	}
++}
++
++static int lpm_cluster_gov_probe(struct platform_device *pdev)
++{
++	struct device_node *dn = pdev->dev.of_node;
++	struct lpm_cluster *cluster_gov;
++	int ret;
++
++	if (!pdev->dev.pm_domain)
++		return -EPROBE_DEFER;
++
++	cluster_gov = devm_kzalloc(&pdev->dev, sizeof(*cluster_gov), GFP_KERNEL);
++	if (!cluster_gov)
++		return -ENOMEM;
++
++	if (of_property_read_u32(dn, "qcom,pred-prem-cnt", &cluster_gov->pred_premature_cnt))
++		cluster_gov->pred_premature_cnt = PRED_PREMATURE_CNT;
++
++	if (of_property_read_u64(dn, "qcom,sample-invalid-time",
++				 &cluster_gov->samples_invalid_time))
++		cluster_gov->samples_invalid_time = CLUST_SMPL_INVLD_TIME;
++	cluster_gov->samples_invalid_time *= NSEC_PER_USEC;
++	cluster_gov->use_bias_timer = of_property_read_bool(dn, "qcom,use-cluster-bias-timer");
++
++	cluster_gov->cpu_next_wakeup = devm_alloc_percpu(&pdev->dev, ktime_t);
++	if (!cluster_gov->cpu_next_wakeup)
++		return -ENOMEM;
++
++	spin_lock_init(&cluster_gov->lock);
++	cluster_gov->dev = &pdev->dev;
++	cluster_gov->pred_wakeup = KTIME_MAX;
++	cluster_gov->restrict_idx = -1;
++	cluster_gov->timer_cpu = -1;
++	cluster_gov->entry_idx = INT_MIN;
++	pm_runtime_enable(&pdev->dev);
++	hrtimer_setup(&cluster_gov->histtimer, clusttimer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	cluster_gov->genpd = pd_to_genpd(cluster_gov->dev->pm_domain);
++	cluster_gov->genpd_nb.notifier_call = cluster_power_cb;
++	cluster_gov->genpd_nb.priority = INT_MAX;
++	cluster_gov->genpd->flags |= GENPD_FLAG_MIN_RESIDENCY;
++	ret = dev_pm_genpd_add_notifier(cluster_gov->dev, &cluster_gov->genpd_nb);
++	if (ret) {
++		pm_runtime_disable(&pdev->dev);
++		return ret;
++	}
++
++	list_add_tail(&cluster_gov->list, &cluster_dev_list);
++	cluster_gov->initialized = true;
++	dev_info(&pdev->dev, "cluster governor for %s\n", cluster_gov->genpd->name);
++
++	return 0;
++}
++
++static const struct of_device_id qcom_cluster_lpm[] = {
++	{ .compatible = "qcom,lpm-cluster-dev" },
++	{ }
++};
++
++static struct platform_driver qcom_cluster_lpm_driver = {
++	.probe = lpm_cluster_gov_probe,
++	.driver = {
++		.name = "qcom-cluster-lpm-gov",
++		.of_match_table = qcom_cluster_lpm,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init qcom_lpm_governor_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&qcom_cluster_lpm_driver);
++	if (ret)
++		return ret;
++
++	ret = cpuidle_register_governor(&lpm_governor);
++	if (ret)
++		goto unregister_driver;
++
++	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "qcom-cpu-lpm",
++				lpm_online_cpu, lpm_offline_cpu);
++	if (ret < 0)
++		goto unregister_driver;
++
++	register_pm_notifier(&suspend_lpm_nb);
++	return 0;
++
++unregister_driver:
++	platform_driver_unregister(&qcom_cluster_lpm_driver);
++	return ret;
++}
++device_initcall(qcom_lpm_governor_init);
+-- 
+2.53.0
+

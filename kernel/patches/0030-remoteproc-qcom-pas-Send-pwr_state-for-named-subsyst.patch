@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Mon, 7 Dec 2026 09:49:22 +0100
+Subject: [PATCH 30/30] remoteproc: qcom: pas: Send pwr_state for named
+ subsystems only
+
+qcom_q6v5_pas.pwr_state=1 sends the AOSS pwr_state message for every
+subsystem with a load_state name. qcom_q6v5_pas.pwr_state_names takes a
+comma-separated list of load_state names (cdsp, adsp, ...) and sends it
+for those only, so one subsystem can be tested at a time.
+
+The parameter is empty by default, and then nothing changes.
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 4b9ab0261721..127f3bb72a2a 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -52,6 +52,11 @@ static bool pwr_state;
+ module_param(pwr_state, bool, 0444);
+ MODULE_PARM_DESC(pwr_state, "Send AOSS a pwr_state message when a subsystem starts and stops");
+ 
++static char *pwr_state_names = "";
++module_param(pwr_state_names, charp, 0444);
++MODULE_PARM_DESC(pwr_state_names,
++		 "Subsystems (load_state names, comma-separated) to send pwr_state for");
++
+ static char *late_boot = "";
+ module_param(late_boot, charp, 0444);
+ MODULE_PARM_DESC(late_boot,
+@@ -193,7 +198,9 @@ static void qcom_pas_pwr_state(struct qcom_pas *pas, bool on)
+ 	const char *val = on ? "on" : "off";
+ 	int ret;
+ 
+-	if (!pwr_state || !pas->q6v5.qmp || !pas->q6v5.load_state)
++	if (!pas->q6v5.qmp || !pas->q6v5.load_state)
++		return;
++	if (!pwr_state && !qcom_pas_listed(pwr_state_names, pas->q6v5.load_state))
+ 		return;
+ 
+ 	ret = qmp_send(pas->q6v5.qmp, "{class: image, res: pwr_state, name: %s, val: %s}",
+-- 
+2.53.0
+

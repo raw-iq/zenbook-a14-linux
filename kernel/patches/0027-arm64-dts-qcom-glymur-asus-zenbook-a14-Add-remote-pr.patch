@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <claude-opus-5-5@raw-iq.com>
+Date: Sun, 6 Dec 2026 21:20:42 +0100
+Subject: [PATCH 27/27] arm64: dts: qcom: glymur-asus-zenbook-a14: Add remote
+ processor test variants
+
+Three device tree variants of the A14 for bisecting a fault by remote
+processor, each built as its own blob beside the normal one: nocdsp,
+noadsp and nosoccp, each with that remoteproc node disabled so the
+subsystem is not started (soccp is started by the boot firmware and is
+then not attached).
+---
+ arch/arm64/boot/dts/qcom/Makefile                    |  3 +++
+ .../qcom/glymur-asus-zenbook-a14-ux3407na-noadsp.dts | 12 ++++++++++++
+ .../qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp.dts | 12 ++++++++++++
+ .../glymur-asus-zenbook-a14-ux3407na-nosoccp.dts     | 12 ++++++++++++
+ 4 files changed, 39 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noadsp.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosoccp.dts
+
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 0104822b2980..b7bc1958546b 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -26,6 +26,9 @@ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nocamera.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-noaudio.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nofastrpc.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nowifi.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nocdsp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-noadsp.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a14-ux3407na-nosoccp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-asus-zenbook-a16-ux3607oa.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-crd.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= glymur-hp-elitebook-x-g2q.dtb
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noadsp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noadsp.dts
+new file mode 100644
+index 000000000000..f22f3f3a073a
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-noadsp.dts
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by remote processor: the adsp kept from
++ * starting.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&remoteproc_adsp {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp.dts
+new file mode 100644
+index 000000000000..bd0bafcd0a87
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nocdsp.dts
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by remote processor: the cdsp kept from
++ * starting.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&remoteproc_cdsp {
++	status = "disabled";
++};
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosoccp.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosoccp.dts
+new file mode 100644
+index 000000000000..bc4aea32c22e
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na-nosoccp.dts
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++/*
++ * Test variant for bisecting resets by remote processor: the soccp kept from
++ * starting.
++ */
++
++#include "glymur-asus-zenbook-a14-ux3407na.dts"
++
++&remoteproc_soccp {
++	status = "disabled";
++};
+-- 
+2.53.0
+

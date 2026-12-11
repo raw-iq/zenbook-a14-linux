@@ -289,18 +289,66 @@ warm-boot, power-collapse and PSCI entry and exit counters, per-CPU reset type a
 interrupt counts and a ring buffer of text. If the firmware encrypts the log, only the header
 counters are readable. It is unknown whether the area survives a PS_HOLD reset.
 
-- The run reads the TZ log at the start of the run and after every reset: it reads the pointer
-  word and then the area it names (`0x4000` bytes) through a read-only `mmap` of `/dev/mem` on
-  the laptop, as root, in aligned 32-bit words, and saves the raw bytes on the Pi as
-  `tzlog-<boot id>.bin` in the run directory. The bytes stay on the Pi; they are never committed
-  or posted. A `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns
-  EFAULT for any address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is
-  not in it.
+- The TZ log is read only when asked, with `--tzlog` on `run` and `repeat` (off by default):
+  every read so far, in LOAD tests 17 and 19 and CLUSTER-FIX tests 3 and 4, reset the laptop
+  before the pointer word was returned, so a run without the option leaves TZ alone.
+- With `--tzlog`, the run reads the TZ log at the start of the run and after every reset,
+  through a read-only `mmap` of `/dev/mem` on the laptop, as root, in aligned 32-bit words. A
+  `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns EFAULT for any
+  address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is not in it.
+- The read is in stages. The reader on the laptop prints one JSON line per stage, appends the
+  line to `/var/log/a14-tzlog.jsonl` (mode 0600) with `fsync`, and reads the next stage only
+  after the Pi has acknowledged the line on the reader's standard input. The Pi sends the
+  reader's source first on that same standard input, and then one line per acknowledgement.
+  The stages:
+  1. `pointer`: the pointer word at `0x14680720` alone. A pointer of 0 ends the read.
+  2. `classify`: the address the pointer holds, classified with no memory read as inside a
+     `reg` range of a node under the live device tree's `reserved-memory`
+     (`/sys/firmware/devicetree/base/reserved-memory`; a carve-out, with the node's name),
+     else inside a `System RAM` range of `/proc/iomem`, else neither.
+  3. `first word`: the first 32-bit word of the area.
+  4. `header`: the other nine words of the `tzdbg_t` header.
+  5. `page 1`, `page 2`, ...: the rest of the area (`0x4000` bytes from the pointer, which
+     hold the tables and the ring buffer), one stage per page of memory.
+- `--tzlog classify` stops after the `classify` stage, so nothing but the pointer word is
+  read.
+- A reset, a fault or a lost connection during the read is attributed to the stage whose line
+  the Pi did not receive (`pointer` if none arrived): the summary names that stage with its
+  address, and for every read the last stage that read.
+- If every stage reads, the Pi saves the area's raw bytes as `tzlog-<boot id>.bin` in the run
+  directory. The bytes stay on the Pi; they are never committed or posted.
 - The Pi decodes the header with the `tzdbg_t` layout of Qualcomm's `tz_log.c` and the ring
   buffer as text. The summary shows, under each reset, the reset type and count per CPU, the
   counters that changed against the reading at the run start, and the last 20 ring buffer lines
   that differ from the start reading. A log that reads as encrypted or as zeros, or a pointer
   of 0, is reported as such.
+- `--tzlog copy ADDRESS` gets the log through QTEE's start-up copy instead: at start-up QTEE
+  copies the old area (`0x4000` bytes) to the buffer whose address the OS left at IMEM
+  `0x146807b0`, if `0x146807b8` holds `HLOS` (`0x534f4c48`). In this mode the diag area and
+  its pointer word are never read. ADDRESS is a buffer of `0x4000` bytes outside Linux's
+  memory (a `no-map` reserved region). The same staged reader does the work, with every stage
+  acknowledged, appended to the file on the laptop and attributed as above:
+  1. `check`: no memory access. ADDRESS is classified as in the `classify` stage; an ADDRESS
+     that is not page aligned, or whose `0x4000` bytes touch a `System RAM` range of
+     `/proc/iomem`, is refused here and the run ends before anything is written.
+  2. After a reset or reboot only: `first word`, `header`, `page 1`, ...: the buffer is read.
+  3. `fill`: the buffer is filled with the pattern word `0x5aa5c33c` and read back.
+  4. `address bits 0 to 31` and `address bits 32 to 63`: ADDRESS is written to `0x146807b0`
+     as a 64-bit value, low word first, each word read back.
+  5. `arm`: `HLOS` is written to `0x146807b8` last, since it is what arms the copy, and read
+     back.
+- The copy is armed at the start of the run (stages 1, 3, 4 and 5) and after every reset or
+  reboot (all stages). A buffer read after a reset or reboot is one of: a copy (its first
+  word is the `tzdbg_t` magic `0x747a6461`), which the Pi saves as `tzlog-<boot id>.bin`
+  under the ID of the boot before and decodes as any TZ log; the pattern (every word still
+  the pattern: no copy arrived); or neither, reported with its first eight words. The summary
+  says which under each reset and each reboot the run asked for. For a copy it gives the reset
+  type and count per CPU, and the last 20 ring buffer lines; from the second copy of the run
+  on, the counters and ring buffer lines are those that differ from the run's first copy. A
+  written word that reads back differently is reported with both values.
+- A clean reboot with the copy armed is a run with `--uptime S` on a laptop that has been up
+  longer than S seconds: the run arms the copy at the start, reboots the laptop for the
+  uptime, and reads the buffer after the reboot.
 - The kernel may refuse the mapping (`CONFIG_STRICT_DEVMEM` refuses System RAM, and
   `CONFIG_IO_STRICT_DEVMEM` the IMEM the `mmio-sram` driver claims), and an access to memory the
   hypervisor or TZ owns can fault or reset the laptop. The first read on a kernel is therefore a step of its own on an
