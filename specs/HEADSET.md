@@ -6,7 +6,7 @@ Headphones and headsets plugged into the ASUS Zenbook A14 (UX3407NA) jack work l
 laptop: plugging them in moves playback from the speakers to the headphones, a headset's
 microphone becomes an input, and unplugging moves sound back to the speakers (#9).
 
-The device tree and the machine driver already carry the headset: patch 0008 adds the
+The device tree and the machine driver already carry the headset: patch `rawiq/0004` adds the
 `WCD Playback` (RX_CODEC_DMA_RX_0 to the WCD9378 on SoundWire) and `WCD Capture`
 (TX_CODEC_DMA_TX_3) links, and jack detection works (`Headphone Jack` reads on with a plug in).
 What is missing is the DSP graph and the UCM devices: the A14 topology in
@@ -50,7 +50,7 @@ The WCD9378 driver's static controls in `sound/soc/codecs/wcd9378-sdca.c` (the P
 `REQUESTED_PS` controls, and any other without it) give no `nbits`; `sdca_asoc.c` then builds
 its mask with `GENMASK(-1, 0)`, which is the UBSAN shift-out-of-bounds at every boot, and the
 same width sizes the regmap access and the control's maximum. Patch
-`kernel/patches/0015-...patch` gives every static control its register width (8 bits for the
+`kernel/patches/rawiq/0011-...patch` gives every static control its register width (8 bits for the
 `REQUESTED_PS` controls) and is written in this project.
 
 ## Tests
@@ -63,7 +63,7 @@ Tests run in their numbered order. Nothing plays sound on the laptop except in t
    files and fails on a name that is neither in a list taken from the A14's `amixer controls`
    (stored in the test) nor one of the mixer controls the routes of `setup/topology/` add. The
    list predates the headset graphs, so their two mixer controls come from the routes.
-2. **Unattended.** The kernel workflow builds the branch with patch 0015.
+2. **Unattended.** The kernel workflow builds the branch with patch `rawiq/0011`.
 3. **Unattended.** On the laptop, the branch's `a14-setup.py install` (with the released
    kernel it already has) installs the new topology and UCM; booted once into the branch kernel
    with `grub-reboot`, and with no plug in the jack:
