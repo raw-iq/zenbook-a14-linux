@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Legend 5.2 <legend-5-2@raw-iq.com>
+Date: Sun, 20 Dec 2026 13:02:43 +0100
+Subject: [PATCH] wifi: ath12k: Configure disconnect and magic packet wakeups
+ by default
+
+Wake on WLAN is off until user space configures it. With it off,
+mac80211 stops the hardware at a system suspend and
+ath12k_core_suspend_late() powers the card down, for the hardware that
+has supports_suspend set, and the early resume powers it up again
+through MHI. With it on, mac80211 calls ath12k_wow_op_suspend() and
+the card stays powered.
+
+On the ASUS Zenbook A14 (QCC2072 behind a Qualcomm PCIe port) that
+power cycle hangs the suspend. A suspend that does return logs
+"Timeout waiting for L2 entry" from the port and leaves the card dead
+("failed to resume core: -110").
+
+For hardware with supports_suspend, set a wake on WLAN configuration
+of disconnect and magic packet in ath12k_wow_init(), before the wiphy
+is registered, and enable wakeup on the device as
+ath12k_wow_op_set_wakeup() does when user space sets a configuration.
+Only triggers the wiphy advertises are set.
+
+The configuration is allocated with kzalloc and handed to cfg80211
+through wiphy->wowlan_config, which cfg80211 owns:
+NL80211_CMD_SET_WOWLAN frees and replaces it, or frees and clears it
+and then calls set_wakeup(false), and wiphy_unregister() calls
+set_wakeup(false) and frees it. If ieee80211_register_hw() fails, the
+driver frees it in the new ath12k_wow_deinit().
+
+On the A14 with this change 12 of 12 suspends at pm_test=platform
+return, and a full s2idle wakes on the first magic packet with the
+link still up. "iw phy0 wowlan disable" restores the old behaviour.
+
+Limitation: with no interface up mac80211 does not call the suspend
+operation, the hardware state is off and the card is powered down as
+before.
+---
+ drivers/net/wireless/ath/ath12k/mac.c |  1 +
+ drivers/net/wireless/ath/ath12k/wow.c | 46 ++++++++++++++++++++++++++-
+ drivers/net/wireless/ath/ath12k/wow.h |  5 +++
+ 3 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 7872e7cb3..327154b64 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -15110,6 +15110,7 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
+ 	ret = ieee80211_register_hw(hw);
+ 	if (ret) {
+ 		ath12k_err(ab, "ieee80211 registration failed: %d\n", ret);
++		ath12k_wow_deinit(ath12k_ah_to_ar(ah, 0));
+ 		goto err_cleanup_if_combs;
+ 	}
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/wow.c b/drivers/net/wireless/ath/ath12k/wow.c
+index d8789104d..2a157ef29 100644
+--- a/drivers/net/wireless/ath/ath12k/wow.c
++++ b/drivers/net/wireless/ath/ath12k/wow.c
+@@ -1021,6 +1021,50 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
+ }
+ EXPORT_SYMBOL(ath12k_wow_op_resume);
+ 
++/* Hardware with supports_suspend is powered down and up again across a system
++ * suspend unless mac80211 suspends it through the WoW path. Start with
++ * disconnect and magic packet wakeups configured, so that the WoW path is
++ * used without a step in user space. The configuration belongs to cfg80211
++ * from here on: NL80211_CMD_SET_WOWLAN replaces or clears it, and
++ * wiphy_unregister() frees it.
++ */
++static int ath12k_wow_set_default_config(struct ath12k *ar)
++{
++	struct wiphy *wiphy = ar->ah->hw->wiphy;
++	struct cfg80211_wowlan *wowlan;
++
++	if (!ar->ab->hw_params->supports_suspend)
++		return 0;
++
++	wowlan = kzalloc_obj(*wowlan);
++	if (!wowlan)
++		return -ENOMEM;
++
++	wowlan->disconnect = wiphy->wowlan->flags & WIPHY_WOWLAN_DISCONNECT;
++	wowlan->magic_pkt = wiphy->wowlan->flags & WIPHY_WOWLAN_MAGIC_PKT;
++	wiphy->wowlan_config = wowlan;
++
++	/* cfg80211 calls set_wakeup() only when the configuration changes
++	 * between unset and set.
++	 */
++	device_set_wakeup_enable(ar->ab->dev, true);
++
++	return 0;
++}
++
++/* Undo ath12k_wow_init() for a wiphy that was not registered. */
++void ath12k_wow_deinit(struct ath12k *ar)
++{
++	struct wiphy *wiphy = ar->ah->hw->wiphy;
++
++	if (!wiphy->wowlan_config)
++		return;
++
++	device_set_wakeup_enable(ar->ab->dev, false);
++	kfree(wiphy->wowlan_config);
++	wiphy->wowlan_config = NULL;
++}
++
+ int ath12k_wow_init(struct ath12k *ar)
+ {
+ 	if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))
+@@ -1044,5 +1088,5 @@ int ath12k_wow_init(struct ath12k *ar)
+ 
+ 	device_set_wakeup_capable(ar->ab->dev, true);
+ 
+-	return 0;
++	return ath12k_wow_set_default_config(ar);
+ }
+diff --git a/drivers/net/wireless/ath/ath12k/wow.h b/drivers/net/wireless/ath/ath12k/wow.h
+index 273705956..1342937a8 100644
+--- a/drivers/net/wireless/ath/ath12k/wow.h
++++ b/drivers/net/wireless/ath/ath12k/wow.h
+@@ -35,6 +35,7 @@ struct rfc1042_hdr {
+ #ifdef CONFIG_PM
+ 
+ int ath12k_wow_init(struct ath12k *ar);
++void ath12k_wow_deinit(struct ath12k *ar);
+ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
+ 			  struct cfg80211_wowlan *wowlan);
+ int ath12k_wow_op_resume(struct ieee80211_hw *hw);
+@@ -49,6 +50,10 @@ static inline int ath12k_wow_init(struct ath12k *ar)
+ 	return 0;
+ }
+ 
++static inline void ath12k_wow_deinit(struct ath12k *ar)
++{
++}
++
+ static inline int ath12k_wow_enable(struct ath12k *ar)
+ {
+ 	return 0;

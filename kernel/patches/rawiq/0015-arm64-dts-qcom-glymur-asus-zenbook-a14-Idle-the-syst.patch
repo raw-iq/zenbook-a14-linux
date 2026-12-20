@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Sun, 6 Dec 2026 11:53:23 +0100
+Subject: [PATCH] arm64: dts: qcom: glymur-asus-zenbook-a14: Idle the system
+ domain in SS1
+
+Give the A14's system domain the idle state SS1 (PSCI suspend
+parameter 0x02000154, entry and exit latency 100 us, minimum residency
+7500 us) in place of SS3. The system domain enters SS1 at runtime
+idle and in s2idle, and SS3 is no longer entered. Linux enters any
+state listed for the domain at runtime idle, so SS3 cannot stay in the
+list for suspend alone.
+
+Over 2 minutes of idle on the A14 the system domain spends 75.6 % of
+the time in SS1.
+---
+ .../dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts   | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 38e26bd6c..e7899b42a 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -531,6 +531,15 @@ cluster_cl4: cluster-sleep-1 {
+ 			exit-latency-us = <500>;
+ 			min-residency-us = <2500>;
+ 		};
++
++		domain_ss1: domain-sleep-1 {
++			compatible = "domain-idle-state";
++			idle-state-name = "cluster-ss1";
++			arm,psci-suspend-param = <0x02000154>;
++			entry-latency-us = <100>;
++			exit-latency-us = <100>;
++			min-residency-us = <7500>;
++		};
+ 	};
+ };
+ 
+@@ -1000,6 +1009,10 @@ wcd9378c: codec@3,0 {
+ 	};
+ };
+ 
++&system_pd {
++	domain-idle-states = <&domain_ss1>;
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <4 4>, /* EC Secure */
+ 			       <10 2>, /* OOB UART */

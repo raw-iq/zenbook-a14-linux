@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Legend 5.2 <legend-5-2@raw-iq.com>
+Date: Sun, 20 Dec 2026 14:15:45 +0100
+Subject: [PATCH] firmware: arm_scmi: quirk: Disable perf limits notifications
+ on Glymur PDP0
+
+The ASUS Zenbook A14 (UX3407NA, Qualcomm Glymur) resets when a CPU
+cluster powers down while the SoC power limiter is changing its cap.
+The reset leaves no kernel message and no pstore record. Under a load
+of 3 s all-core bursts with 1 s pauses, which crosses the limiter's
+20 W limit every cycle, the laptop resets about once per 280 s.
+
+The CPU performance domains are served by the SCMI instance whose
+firmware identifies as vendor "Qualcomm", sub-vendor "PDP0",
+implementation version 0x0. It implements PERFORMANCE_NOTIFY_LIMITS
+and sets the limit notification bit on all three domains, so
+scmi-cpufreq enables the notifications for every policy, and the
+firmware sends PERFORMANCE_LIMITS_CHANGED each time the limiter moves
+a cap.
+
+Add a quirk for this firmware on qcom,glymur machines that treats
+PERFORMANCE_NOTIFY_LIMITS as not implemented. No domain is then marked
+as a source of PERFORMANCE_LIMITS_CHANGED, the command is never sent,
+and registering a notifier for the event returns -EOPNOTSUPP. The
+implementation version is not part of the match: this firmware reports
+0x0.
+
+scmi_cpufreq_init() warns when that registration fails, once per
+policy at every boot. -EOPNOTSUPP means the platform does not offer
+the event, so stop warning for it and keep the warning for every other
+error. The policy is set up without the notifier in both cases, as
+before.
+
+With the quirk the same load resets about once per 1700 s (7 of 10
+30-minute runs). The SPEL change that follows removes the remaining
+resets.
+---
+ drivers/cpufreq/scmi-cpufreq.c     |  2 +-
+ drivers/firmware/arm_scmi/perf.c   | 16 ++++++++++++++++
+ drivers/firmware/arm_scmi/quirks.c |  3 +++
+ drivers/firmware/arm_scmi/quirks.h |  1 +
+ 4 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/cpufreq/scmi-cpufreq.c b/drivers/cpufreq/scmi-cpufreq.c
+index 4edb4f7a8..a8ebf5683 100644
+--- a/drivers/cpufreq/scmi-cpufreq.c
++++ b/drivers/cpufreq/scmi-cpufreq.c
+@@ -317,7 +317,7 @@ static int scmi_cpufreq_init(struct cpufreq_policy *policy)
+ 							SCMI_EVENT_PERFORMANCE_LIMITS_CHANGED,
+ 							&priv->domain_id,
+ 							&priv->limit_notify_nb);
+-	if (ret)
++	if (ret && ret != -EOPNOTSUPP)
+ 		dev_warn(&sdev->dev,
+ 			 "failed to register for limits change notifier for domain %d\n",
+ 			 priv->domain_id);
+diff --git a/drivers/firmware/arm_scmi/perf.c b/drivers/firmware/arm_scmi/perf.c
+index 0116ffb2b..b9c87aaa0 100644
+--- a/drivers/firmware/arm_scmi/perf.c
++++ b/drivers/firmware/arm_scmi/perf.c
+@@ -23,6 +23,7 @@
+ 
+ #include "protocols.h"
+ #include "notify.h"
++#include "quirks.h"
+ 
+ /* Updated only after ALL the mandatory features for that version are merged */
+ #define SCMI_PROTOCOL_SUPPORTED_VERSION		0x40000
+@@ -192,6 +193,19 @@ static enum scmi_performance_protocol_cmd evt_2_cmd[] = {
+ 	PERF_NOTIFY_LEVEL,
+ };
+ 
++/*
++ * The firmware implements PERFORMANCE_NOTIFY_LIMITS and sets the limit
++ * notification bit in every domain's attributes. With the notifications
++ * enabled the platform resets when a CPU cluster powers down while the
++ * power limiter changes a cap. Treat the command as not implemented, so
++ * that no domain is marked as a source of limits notifications and the
++ * command is never sent.
++ */
++#define QUIRK_PERF_NO_LIMITS_NOTIFY					\
++	({								\
++		pi->notify_lim_cmd = false;				\
++	})
++
+ static int scmi_perf_attributes_get(const struct scmi_protocol_handle *ph,
+ 				    struct scmi_perf_info *pi)
+ {
+@@ -231,6 +245,8 @@ static int scmi_perf_attributes_get(const struct scmi_protocol_handle *ph,
+ 
+ 		if (!ph->hops->protocol_msg_check(ph, PERF_NOTIFY_LIMITS, NULL))
+ 			pi->notify_lim_cmd = true;
++
++		SCMI_QUIRK(perf_no_limits_notify, QUIRK_PERF_NO_LIMITS_NOTIFY);
+ 	}
+ 
+ 	return ret;
+diff --git a/drivers/firmware/arm_scmi/quirks.c b/drivers/firmware/arm_scmi/quirks.c
+index 9ed5ce4fe..83a21dc05 100644
+--- a/drivers/firmware/arm_scmi/quirks.c
++++ b/drivers/firmware/arm_scmi/quirks.c
+@@ -172,6 +172,8 @@ struct scmi_quirk {
+ /* Global Quirks Definitions */
+ DEFINE_SCMI_QUIRK(clock_rates_triplet_out_of_spec, NULL, NULL, NULL);
+ DEFINE_SCMI_QUIRK(perf_level_get_fc_force, "Qualcomm", NULL, "0x20000-");
++DEFINE_SCMI_QUIRK(perf_no_limits_notify, "Qualcomm", "PDP0", NULL,
++		  "qcom,glymur");
+ 
+ /*
+  * Quirks Pointers Array
+@@ -182,6 +184,7 @@ DEFINE_SCMI_QUIRK(perf_level_get_fc_force, "Qualcomm", NULL, "0x20000-");
+ static struct scmi_quirk *scmi_quirks_table[] = {
+ 	__DECLARE_SCMI_QUIRK_ENTRY(clock_rates_triplet_out_of_spec),
+ 	__DECLARE_SCMI_QUIRK_ENTRY(perf_level_get_fc_force),
++	__DECLARE_SCMI_QUIRK_ENTRY(perf_no_limits_notify),
+ 	NULL
+ };
+ 
+diff --git a/drivers/firmware/arm_scmi/quirks.h b/drivers/firmware/arm_scmi/quirks.h
+index d8ba60b95..e93e1edc2 100644
+--- a/drivers/firmware/arm_scmi/quirks.h
++++ b/drivers/firmware/arm_scmi/quirks.h
+@@ -48,5 +48,6 @@ static inline void scmi_quirks_enable(struct device *dev, const char *vend,
+ /* Quirk delarations */
+ DECLARE_SCMI_QUIRK(clock_rates_triplet_out_of_spec);
+ DECLARE_SCMI_QUIRK(perf_level_get_fc_force);
++DECLARE_SCMI_QUIRK(perf_no_limits_notify);
+ 
+ #endif /* _SCMI_QUIRKS_H */

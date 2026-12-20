@@ -15,3 +15,8 @@ rawiq/0010-arm64-dts-qcom-glymur-Add-the-TX-SoundWire-wakeup-in.patch
 rawiq/0011-ASoC-codecs-wcd9378-sdca-Give-the-static-controls-th.patch
 rawiq/0012-phy-qualcomm-qmp-combo-Keep-the-PHY-powered-on-an-or.patch
 rawiq/0013-arm64-dts-qcom-glymur-asus-zenbook-a14-Store-the-RTC.patch
+rawiq/0014-arm64-dts-qcom-glymur-asus-zenbook-a14-Add-the-CL4-c.patch
+rawiq/0015-arm64-dts-qcom-glymur-asus-zenbook-a14-Idle-the-syst.patch
+rawiq/0016-firmware-arm_scmi-quirk-Disable-perf-limits-notifica.patch
+rawiq/0017-powercap-qcom-spel-Hold-the-SoC-draw-under-PL1-with-.patch
+rawiq/0018-wifi-ath12k-Configure-disconnect-and-magic-packet-wa.patch
