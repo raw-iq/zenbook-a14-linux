@@ -23,6 +23,9 @@ Commands:
                                                    kernel CPU list such as 0-5,12)
   run ... --latency US                             hold the CPU latency limit at US
                                                    microseconds for the run
+  run ... --cmdline "ARGS"                         boot the laptop with ARGS added to its
+                                                   kernel command line (a GRUB drop-in) for
+                                                   the test, removed at the end
   repeat --times N [run options]                   the same run N times in one run directory
   sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]
                                                    run one phase once per floor, in one run
@@ -31,22 +34,21 @@ Commands:
   pmic                                             print the PMIC's power-on and reset record
 
 Every run also has the laptop's netconsole send each kernel message over UDP to the Pi
-(netconsole.log), copies the devcoredump data to the run directory when a remoteproc crashes
-(dumps/; firmware memory, kept on the Pi), and reads TZ's diagnostic log at the start and after
-every reset (tzlog-<boot id>.bin; kept on the Pi).
+(netconsole.log) and copies the devcoredump data to the run directory when a remoteproc crashes
+(dumps/; firmware memory, kept on the Pi).
 
 The same file runs on the laptop (sent over SSH on standard input) as the sampler, the load and
 the PMIC reader, the cpufreq reader and writer, the cpuidle reader and writer, the power
-domain idle state reader, the CPU latency limit holder, the netconsole setup and the TZ log
-reader.
+domain idle state reader, the CPU latency limit holder, the netconsole setup and the command
+line and module parameter reader.
 """
 
 import argparse
 import collections
 import csv
 import datetime
+import hashlib
 import json
-import mmap
 import os
 import signal
 import socket
@@ -99,7 +101,15 @@ DUMP_TRIES = 10     # devcoredump listings after a crash, DUMP_GAP seconds apart
 DUMP_GAP = 0.5
 REMOTEPROCS = ("soccp", "adsp", "cdsp")    # the remoteprocs the A14 device tree starts
 AVAILABLE = " is available"     # remoteproc_core.c: "%s is available"
-TZ_LINES = 20       # TZ log ring buffer lines shown under a reset
+GRUB_DROPIN = "/etc/default/grub.d/a14-load.cfg"    # the --cmdline drop-in on the laptop
+MODULES = Path("/sys/module")       # <module>/parameters/<parameter>
+QCOM_STATS = Path("/sys/kernel/debug/qcom_stats")     # sleep counters the firmware keeps
+STATS_SHOWN = ("apss", "cxsd", "aosd", "ddr", "cdsp", "adsp", "soccp")  # in the summary
+STATES = ("cluster-cl4", "cluster-cl5", "cluster-ss1", "cluster-ss3")    # reported if listed
+DT_BASE = Path("/sys/firmware/devicetree/base")     # the tree the kernel booted
+WATCH_PARAMS = ("cpuidle.governor",)    # read on every boot
+USB_GAP = 40        # seconds without a dwc2 line before one starts a laptop boot cycle
+USB_LOG = ["journalctl", "-k", "-f", "-n", "0", "-o", "short-iso-precise"]
 TAIL_COLUMNS = ["temp_cpu_c", "temp_gpu_c", "temp_other_c", "bat_voltage_v", "bat_current_a",
                 "bat_power_w", "bat_capacity", "ac_online"]
 
@@ -263,11 +273,42 @@ def laptop_genpd_read():
                      for row in genpd_table(read(folder / "idle_states_desc"))}
             domains[folder.name] = {row["State"]: {"name": names.get(row["State"], "?"),
                                                    "usage": int(row["Usage"]),
-                                                   "rejected": int(row["Rejected"])}
+                                                   "rejected": int(row["Rejected"]),
+                                                   "time_ms": int(row.get("Time(ms)", 0))}
                                     for row in genpd_table(read(folder / "idle_states"))}
     if not domains:
         raise SystemExit(f"no {' or '.join(DOMAINS)} under {GENPD}")
-    return {"boot": read("/proc/sys/kernel/random/boot_id"), "domains": domains}
+    out = {"boot": read("/proc/sys/kernel/random/boot_id"), "domains": domains}
+    stats = qcom_stats(QCOM_STATS)
+    if stats:
+        out["stats"] = stats
+    return out
+
+
+def stats_entry(text):
+    """{"count", "duration"} of one qcom_stats file ("Count: N" ... "Accumulated Duration: N"),
+    or None for a file in another format."""
+    fields = {}
+    for line in (text or "").splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    try:
+        return {"count": int(fields["Count"]), "duration": int(fields["Accumulated Duration"])}
+    except (KeyError, ValueError):
+        return None
+
+
+def qcom_stats(folder):
+    """{name: {"count", "duration"}} of the qcom_stats sleep counters (the firmware's own
+    counts of subsystem and system sleeps); {} without them."""
+    out = {}
+    if not Path(folder).is_dir():
+        return out
+    for path in sorted(Path(folder).iterdir()):
+        entry = stats_entry(read(path))
+        if entry is not None:
+            out[path.name] = entry
+    return out
 
 
 def laptop_genpd(argv):
@@ -373,6 +414,53 @@ def laptop_latency(us, beat=1.0):
             return 0
 
 
+def tree_hash(root):
+    """sha256 over a device tree in sysfs (path and contents of every property, in order),
+    leaving out /chosen, where the boot loader writes per-boot values."""
+    digest = hashlib.sha256()
+    root = Path(root)
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        rel = Path(folder).relative_to(root)
+        if rel.parts[:1] == ("chosen",):
+            dirs[:] = []
+            continue
+        for name in sorted(files):
+            digest.update(f"{rel / name}\0".encode())
+            try:
+                digest.update((Path(folder) / name).read_bytes())
+            except OSError:
+                digest.update(b"?")
+    return digest.hexdigest()
+
+
+def file_hash(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def laptop_params(names):
+    """`_params MODULE.PARAMETER...`: print the boot's command line, the hash of the device
+    tree it booted, the hash of its /boot/dtb file and what each module parameter (and those of
+    WATCH_PARAMS) reads in /sys/module (null where there is no such file)."""
+    names = list(dict.fromkeys([*names, *WATCH_PARAMS]))
+    params, no_entry = {}, []
+    for name in names:
+        module, _, param = name.partition(".")
+        params[name] = read(MODULES / module / "parameters" / param)
+        if params[name] is None and not (MODULES / module).is_dir():
+            no_entry.append(name)
+    release = os.uname().release
+    print(json.dumps({"boot": read("/proc/sys/kernel/random/boot_id"),
+                      "cmdline": read("/proc/cmdline"), "params": params,
+                      "no_entry": no_entry, "release": release,
+                      "tree": tree_hash(DT_BASE) if DT_BASE.is_dir() else None,
+                      "dtb_file": file_hash(f"/boot/dtb-{release}")}), flush=True)
+    return 0
+
+
 def laptop_pmic():
     """Print the PON log SDAMs of the PMIC as JSON, read through its regmap in debugfs (root)."""
     out = {"boot": read("/proc/sys/kernel/random/boot_id")}
@@ -384,46 +472,6 @@ def laptop_pmic():
             out["raw"] = read_regmap(PMIC_REGMAP, PON_LOG_SDAMS, PON_LOG_FIRST, PON_LOG_LAST)
         except (OSError, ValueError) as error:
             out["error"] = f"{PMIC_REGMAP}: {error}"
-    print(json.dumps(out), flush=True)
-    return 0
-
-
-def read_phys(path, address, size):
-    """size bytes at physical address, from a read-only mapping of path (/dev/mem) read in
-    aligned 32-bit words: device memory takes no wider or unaligned loads. A read() of /dev/mem
-    cannot reach IMEM: arm64 refuses it outside the linear map (valid_phys_addr_range)."""
-    if address % 4 or size % 4:
-        raise ValueError(f"0x{address:x} + 0x{size:x} is not 32-bit aligned")
-    page = mmap.PAGESIZE
-    base = address - address % page
-    length = -(-(address + size - base) // page) * page
-    fd = os.open(path, os.O_RDONLY | os.O_SYNC)
-    try:
-        with mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ, offset=base) as mapped:
-            words = memoryview(mapped).cast("I")
-            try:
-                first = (address - base) // 4
-                values = [words[n] for n in range(first, first + size // 4)]
-            finally:
-                words.release()
-    finally:
-        os.close(fd)
-    return struct.pack(f"<{len(values)}I", *values)
-
-
-def laptop_tzlog():
-    """Print the TZ log pointer and then the area it names as JSON lines (root). The pointer
-    line comes first, so a read of the area that kills this process still leaves it."""
-    out = {"boot": read("/proc/sys/kernel/random/boot_id")}
-    where = TZ_LOG_POINTER
-    try:
-        out["pointer"] = struct.unpack("<I", read_phys(DEVMEM, where, 4))[0]
-        print(json.dumps(out), flush=True)
-        if out["pointer"]:
-            where = out["pointer"]
-            out["raw"] = read_phys(DEVMEM, where, TZ_LOG_SIZE).hex()
-    except (OSError, ValueError) as error:
-        out["error"] = f"0x{where:08x}: {error}"
     print(json.dumps(out), flush=True)
     return 0
 
@@ -710,197 +758,70 @@ def pmic_reading(user):
     raise Failure(f"PMIC reading on the laptop failed: {result.stdout.strip()}")
 
 
-# TZ's diagnostic log
-#
-# Qualcomm's downstream tz_log driver (securemsm-kernel tz_log/tz_log.c, GPL-2.0) reads it: an
-# IMEM word holds the 32-bit physical address of a diagnostic area that starts with struct
-# tzdbg_t. The downstream glymur.dtsi has tz-log@0x14680720, reg 0x14680720 0x4000: the word is
-# inside the upstream qcom,glymur-imem node at 0x14680000, and the driver maps 0x4000 bytes of
-# the area. The header is ten 32-bit words; every table is found through its offset. The driver
-# picks the boot table entry, the interrupt table entry and the ring position format from
-# version numbers it gets from TZ through SCM calls, which the laptop cannot make; the decoder
-# picks them from the offsets instead and names the layout it chose.
+# Floor and cap
 
-DEVMEM = Path("/dev/mem")
-TZ_LOG_POINTER = 0x14680720
-TZ_LOG_SIZE = 0x4000
-TZ_HEADER = ("magic_num", "version", "cpu_count", "vmid_info_off", "boot_info_off",
-             "reset_info_off", "int_info_off", "ring_off", "ring_len", "wakeup_info_off")
-# struct tzdbg_boot_info64_t (TZ 3.x and later): six counters, warm_jmp_addr (64-bit, at 24)
-# and warm_jmp_instr (at 32), 40 bytes; struct tzdbg_boot_info_t: four counters,
-# warm_jmp_addr and spare, 24 bytes
-TZ_BOOT64 = ("wb_entry_cnt", "wb_exit_cnt", "pc_entry_cnt", "pc_exit_cnt", "psci_entry_cnt",
-             "psci_exit_cnt")
-TZ_BOOT32 = ("wb_entry_cnt", "wb_exit_cnt", "pc_entry_cnt", "pc_exit_cnt")
-TZ_INT_SLOTS = 32       # TZBSP_DIAG_INT_NUM: the interrupt table has this many entries
-TZ_TEXT = 0.9           # the share of printable bytes from which a ring buffer is text
-
-
-def tz_header(data):
-    """{field: value} of a tzdbg_t header, or None if its offsets do not fit the area."""
-    if len(data) < 4 * len(TZ_HEADER):
+def usb_line_time(line):
+    """The UTC time of a dwc2 line of the Pi's kernel log (journalctl -o short-iso-precise),
+    or None for any other line."""
+    if "dwc2" not in line:
         return None
-    head = dict(zip(TZ_HEADER, struct.unpack_from(f"<{len(TZ_HEADER)}I", data)))
-    cpus = head["cpu_count"]
-    if not (1 <= cpus <= 64 and 4 * len(TZ_HEADER) <= head["vmid_info_off"]
-            <= head["boot_info_off"] and head["boot_info_off"] + 24 * cpus
-            <= head["reset_info_off"] and head["reset_info_off"] + 8 * cpus + 4
-            <= head["int_info_off"] < head["ring_off"] < len(data)
-            and 8 <= head["ring_off"] and head["ring_len"] > 0):
+    try:
+        when = datetime.datetime.fromisoformat(line.split()[0])
+    except (ValueError, IndexError):
         return None
-    return head
+    if when.tzinfo is None:
+        return None
+    return when.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
 
-def tz_boot_table(data, head):
-    """(entry layout, [{counter: value}] per CPU) of the boot table."""
-    cpus, start = head["cpu_count"], head["boot_info_off"]
-    if head["reset_info_off"] - start >= 40 * cpus:
-        names, stride, layout = TZ_BOOT64, 40, "tzdbg_boot_info64_t"
-    else:
-        names, stride, layout = TZ_BOOT32, 24, "tzdbg_boot_info_t"
-    return layout, [dict(zip(names, struct.unpack_from(f"<{len(names)}I", data,
-                                                       start + n * stride)))
-                    for n in range(cpus)]
+def cmdline_args(text):
+    """The words of --cmdline, refusing characters a GRUB drop-in line cannot hold."""
+    for bad in '"$`\\\'\n':
+        if bad in text:
+            raise argparse.ArgumentTypeError(f"--cmdline cannot hold {bad!r}")
+    words = text.split()
+    if not words:
+        raise argparse.ArgumentTypeError("--cmdline is empty")
+    return " ".join(words)
 
 
-def tz_interrupts(data, head):
-    """(entry layout, {"0x<int_num> <desc>": [count per CPU]}) of the interrupt table, or
-    (None, {}) if no entry size fits. An entry is int_info, avail, spare, int_num and a 16-byte
-    description (24 bytes), then one counter per CPU slot: 32-bit from TZ 4.x, 64-bit before."""
-    start, cpus = head["int_info_off"], head["cpu_count"]
-    used = struct.unpack_from("<I", data, start - 4)[0]
-    bound = min(o for o in (head["wakeup_info_off"], head["ring_off"]) if o > start)
-    if not 0 < used <= TZ_INT_SLOTS:
-        return None, {}
-    for slots in (TZ_INT_SLOTS, used):
-        stride = (bound - start) // slots
-        for width, code in ((4, "I"), (8, "Q")):
-            if stride > 24 and (stride - 24) % width == 0 and (stride - 24) // width >= cpus:
-                table = {}
-                for n in range(used):
-                    at = start + n * stride
-                    number = struct.unpack_from("<I", data, at + 4)[0]
-                    desc = data[at + 8:at + 24].split(b"\0", 1)[0].decode("ascii", "replace")
-                    table[f"0x{number:x} {desc}".strip()] = list(
-                        struct.unpack_from(f"<{cpus}{code}", data, at + 24))
-                return f"{stride} bytes, {width * 8}-bit counts", table
-    return None, {}
+def grub_dropin(args):
+    """The text of the GRUB drop-in that adds args to the default entries' command line."""
+    return ("# load-test.py --cmdline: added for one test and removed when it ends\n"
+            f'GRUB_CMDLINE_LINUX_DEFAULT="${{GRUB_CMDLINE_LINUX_DEFAULT}} {args}"\n')
 
 
-def tz_ring(data, head):
-    """({"format", "wrap", "offset", "length", "text"}, [lines oldest first]) of the ring
-    buffer. Its position (wrap count and write offset) is just before it: two 32-bit words
-    (tzdbg_log_pos_v2_t, enlarged buffers) or two 16-bit ones (tzdbg_log_pos_t)."""
-    start = head["ring_off"]
-    buf = data[start:start + head["ring_len"]]
-    wrap, offset = struct.unpack_from("<2I", data, start - 8)
-    position = "32-bit"
-    if offset >= head["ring_len"]:
-        wrap, offset = struct.unpack_from("<2H", data, start - 4)
-        position = "16-bit"
-    ring = {"format": position, "wrap": wrap, "offset": offset, "length": head["ring_len"],
-            "truncated": len(buf) < head["ring_len"]}
-    used = [b for b in buf if b]
-    printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in used)
-    ring["text"] = bool(used) and printable >= TZ_TEXT * len(used)
-    if offset < len(buf):
-        buf = buf[offset:] + buf[:offset] if wrap else buf[:offset]
-    lines = [line.strip() for line in buf.replace(b"\0", b"").decode("utf-8", "replace")
-             .splitlines()]
-    if wrap and lines:
-        lines = lines[1:]       # the oldest line lost its start to the newer ones
-    return ring, [line for line in lines if line]
+def cmdline_has(cmdline, args):
+    """Whether every word of args is a word of the kernel command line."""
+    words = (cmdline or "").split()
+    return all(word in words for word in args.split())
 
 
-def decode_tzlog(data):
-    """A TZ log area as {"state", ...}: state is zeros, unreadable (no tzdbg_t header fits:
-    encrypted or another layout), encrypted (the header counters read, the ring buffer is not
-    text), empty (no ring buffer bytes) or plain."""
-    if not any(data):
-        return {"state": "zeros"}
-    head = tz_header(data)
-    if head is None:
-        return {"state": "unreadable",
-                "first_words": [f"0x{w:08x}" for w in struct.unpack_from("<8I", data)]}
-    boot_layout, boot = tz_boot_table(data, head)
-    resets = [struct.unpack_from("<2I", data, head["reset_info_off"] + 8 * n)
-              for n in range(head["cpu_count"])]
-    int_layout, interrupts = tz_interrupts(data, head)
-    ring, lines = tz_ring(data, head)
-    state = "plain" if ring["text"] else "encrypted" if any(
-        data[head["ring_off"]:head["ring_off"] + head["ring_len"]]) else "empty"
-    return {"state": state, "header": head, "boot_layout": boot_layout, "boot": boot,
-            "resets": [list(r) for r in resets], "int_layout": int_layout,
-            "interrupts": interrupts, "ring": ring, "lines": lines if ring["text"] else []}
-
-
-def tz_state_text(decoded):
-    """A TZ log area's state and layout in words."""
-    state = decoded["state"]
-    if state == "zeros":
-        return "all zeros"
-    if state == "unreadable":
-        return ("unreadable: no tzdbg_t header fits (encrypted or another layout), first words "
-                + " ".join(decoded["first_words"]))
-    head, ring = decoded["header"], decoded["ring"]
-    text = (f"tzdbg_t magic 0x{head['magic_num']:08x}, version 0x{head['version']:08x}, "
-            f"{head['cpu_count']} CPUs, boot table {decoded['boot_layout']}, interrupt table "
-            f"{decoded['int_layout'] or 'not recognised'}, ring buffer {ring['length']} bytes "
-            f"at 0x{head['ring_off']:x} ({ring['format']} position, wrap {ring['wrap']}, "
-            f"offset {ring['offset']}"
-            + (", longer than the area read" if ring["truncated"] else "") + ")")
-    if state == "plain":
-        return f"plain: {text}, {len(decoded['lines'])} lines"
-    if state == "encrypted":
-        return f"ring buffer encrypted (not text), header counters readable: {text}"
-    return f"ring buffer empty: {text}"
-
-
-def tz_reset_text(decoded):
-    """Reset type and count per CPU."""
-    return ", ".join(f"cpu{n} 0x{kind:x}/{count}" for n, (kind, count)
-                     in enumerate(decoded["resets"]))
-
-
-def tz_counters(decoded):
-    """{counter name: [value per CPU]} of the boot table, reset counts and interrupts."""
-    out = {name: [cpu[name] for cpu in decoded["boot"]] for name in decoded["boot"][0]}
-    out["reset_type"] = [kind for kind, _ in decoded["resets"]]
-    out["reset_cnt"] = [count for _, count in decoded["resets"]]
-    out.update({f"interrupt {name}": counts for name, counts in decoded["interrupts"].items()})
+def module_params(args):
+    """[(module.parameter, value)] of the words of args that set a module or core parameter
+    (module.parameter=value, or module.parameter alone for a bool set to Y)."""
+    out = []
+    for word in args.split():
+        name, equals, value = word.partition("=")
+        module, dot, param = name.partition(".")
+        if dot and module and param:
+            out.append((f"{module.replace('-', '_')}.{param.replace('-', '_')}",
+                        value if equals else "Y"))
     return out
 
 
-def tz_changes(start, now):
-    """Lines of the counters that changed from the start reading to now, per CPU."""
-    before, after = tz_counters(start), tz_counters(now)
-    lines = []
-    for name, values in after.items():
-        old = before.get(name, [])
-        changed = [f"cpu{n} {old[n] if n < len(old) else '?'} -> {value}"
-                   for n, value in enumerate(values) if n >= len(old) or old[n] != value]
-        if changed:
-            lines.append(f"{name}: " + ", ".join(changed))
-    return lines
+BOOL_WORDS = {"y": "Y", "yes": "Y", "1": "Y", "on": "Y", "true": "Y",
+              "n": "N", "no": "N", "0": "N", "off": "N", "false": "N"}
 
 
-def tz_progress(decoded):
-    """(the boot table counters summed, the ring buffer's bytes written), which only grow
-    while the area is kept."""
-    ring = decoded["ring"]
-    return (sum(sum(cpu.values()) for cpu in decoded["boot"]),
-            ring["wrap"] * ring["length"] + ring["offset"])
+def param_reads(asked, reads):
+    """Whether a parameter that reads `reads` in /sys/module took the value asked."""
+    if reads is None:
+        return False
+    if reads in ("Y", "N"):
+        return BOOL_WORDS.get(asked.lower()) == reads
+    return reads == asked
 
-
-def tz_survived(before, now):
-    """Whether the area kept the reading before a reset, from its counters and ring position."""
-    (counters, written), (counters2, written2) = tz_progress(before), tz_progress(now)
-    kept = counters2 >= counters and written2 >= written
-    return (("yes" if kept else "no") + f": boot table counters {counters} -> {counters2}, "
-            f"ring buffer bytes written {written} -> {written2}")
-
-
-# Floor and cap
 
 def cpu_list(text):
     """An --idle-cpus argument: the CPU numbers of a kernel CPU list such as 0-5,12, in
@@ -1158,6 +1079,7 @@ class NetconsoleLog:
 
 # On the Pi: the run
 
+
 def ssh_argv(user, command):
     return ["ssh", "-i", str(PI_KEY), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -1199,7 +1121,12 @@ class Run:
         self.crashes = set()        # (boot, kernel log line) of the crashes handled
         self.copied = set()         # (boot, devcdN) copied
         self.dump_lock = threading.Lock()
-        self.tz_on = False          # the TZ log reads work: read again after each reset
+        self.cmdline = None         # --cmdline: the words added to the kernel command line
+        self.dropin = False         # the --cmdline GRUB drop-in is on the laptop
+        self.dtb = None             # --dtb: a blob on the laptop to boot for the run
+        self.dtb_set = False        # the blob is installed and the original kept
+        self.expected = None        # (tree hash, watched parameters) of the run's first boot
+        self.usb = None             # the Pi's kernel log follower
         self.samples = open(self.dir / "samples.csv", "a", newline="")
         self.kernel = open(self.dir / "kernel.log", "a", errors="replace")
         self.netlog = NetconsoleLog(open(self.dir / "netconsole.log", "a", errors="replace"))
@@ -1452,6 +1379,159 @@ class Run:
         if not quiet:
             self.event("latency-released")
 
+    # The laptop's USB host, seen from the Pi
+
+    def start_usb_watch(self):
+        """Follow the Pi's kernel log and record the start of every laptop boot cycle (the
+        first dwc2 line after USB_GAP seconds without one) as a usb-drop event."""
+        try:
+            self.usb = subprocess.Popen(USB_LOG, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, errors="replace")
+        except OSError as error:
+            self.event("usb-watch", error=str(error))
+            return
+        threading.Thread(target=self.follow_usb, args=(self.usb,), daemon=True).start()
+
+    def follow_usb(self, follower):
+        last = None
+        for line in follower.stdout:
+            when = usb_line_time(line)
+            if when is None:
+                continue
+            if last is None or (when - last).total_seconds() > USB_GAP:
+                self.event("usb-drop", at=when.strftime("%Y-%m-%dT%H:%M:%S.%fZ")[:-4] + "Z",
+                           phase=self.phase)
+            last = when
+
+    def stop_usb_watch(self):
+        if self.usb is not None:
+            self.usb.kill()
+            self.usb = None
+
+    # Kernel command line
+
+    def write_laptop(self, path, text):
+        """Write text to path on the laptop, as root."""
+        try:
+            result = subprocess.run(ssh_argv(self.user, f"sudo tee {path} >/dev/null"),
+                                    input=text, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise Failure(f"writing {path} on the laptop: no answer in 30 s")
+        if result.returncode != 0:
+            raise Failure(f"writing {path} on the laptop failed: {result.stdout.strip()}")
+
+    def wait_new_boot(self, before):
+        """The laptop's boot ID once it answers SSH with one other than before."""
+        started = time.monotonic()
+        while (boot := self.boot_id()) in (None, before):
+            if time.monotonic() - started > REBOOT_WAIT:
+                raise Failure(f"the laptop did not come back from a reboot within "
+                              f"{REBOOT_WAIT} s")
+            time.sleep(5)
+        return boot
+
+    def set_dtb(self):
+        """--dtb: install the blob as the running kernel's /boot/dtb (the original kept as
+        .orig once)."""
+        out = self.laptop(
+            f'R=$(uname -r); [ -e /boot/dtb-$R.orig ] || sudo cp /boot/dtb-$R /boot/dtb-$R.orig'
+            f' && sudo cp {self.dtb} /boot/dtb-$R && echo $R && sha256sum /boot/dtb-$R'
+            f' | cut -d" " -f1', timeout=60).split()
+        self.dtb_set = out[0] if out else True
+        self.event("dtb-set", dtb=self.dtb, release=out[0] if out else "",
+                   sha256=out[-1] if out else "")
+
+    def restore_dtb(self):
+        """Put the original /boot/dtb back; the next boot uses it."""
+        if not self.dtb_set:
+            return
+        try:
+            release = self.dtb_set if isinstance(self.dtb_set, str) else "$(uname -r)"
+            self.laptop(f'R={release}; sudo cp /boot/dtb-$R.orig /boot/dtb-$R', timeout=60)
+        except Failure as error:
+            self.event("dtb-restored", error=str(error))
+            return
+        self.dtb_set = False
+        self.event("dtb-restored")
+
+    def prepare_boot(self, boot):
+        """--dtb and --cmdline: install them and reboot once, whatever the uptime; the new boot
+        ID."""
+        if self.dtb:
+            self.set_dtb()
+        if self.cmdline:
+            self.write_laptop(GRUB_DROPIN, grub_dropin(self.cmdline))
+            self.dropin = True
+            self.laptop("sudo update-grub", timeout=600)
+            self.event("cmdline-set", args=self.cmdline, dropin=GRUB_DROPIN, boot_before=boot)
+        return self.setup_reboot(boot)
+
+    def setup_reboot(self, boot):
+        self.event("reboot-asked", phase="start", boot_before=boot, why="setup")
+        try:
+            self.laptop("sudo systemctl reboot", timeout=30, check=False)
+        except Failure:
+            pass
+        boot = self.wait_new_boot(boot)
+        self.event("kernel", phase=self.phase, release=self.kernel_release(), boot_id=boot)
+        return boot
+
+    def remove_cmdline(self):
+        """Remove the --cmdline drop-in and update GRUB; the next boot has no ARGS."""
+        if not self.dropin:
+            return
+        try:
+            self.laptop(f"sudo rm -f {GRUB_DROPIN} && sudo update-grub", timeout=600)
+        except Failure as error:
+            self.event("cmdline-removed", error=str(error))
+            return
+        self.dropin = False
+        self.event("cmdline-removed", dropin=GRUB_DROPIN)
+
+    def params_script(self, *names):
+        return self.root_script("parameters", "_params", *names)
+
+    def check_cmdline(self, why):
+        """Record the boot's kernel command line and, with --cmdline, whether it holds ARGS and
+        each module parameter reads back. A failure is an error after the --cmdline reboot."""
+        asked = module_params(self.cmdline or "")
+        try:
+            reading = self.params_script(*[name for name, _ in asked])
+        except Failure as error:
+            self.event("cmdline", phase=self.phase, why=why, error=str(error))
+            if why == "cmdline":
+                raise
+            return
+        data = {"boot": reading["boot"], "cmdline": reading["cmdline"],
+                "release": reading.get("release"), "tree": reading.get("tree"),
+                "dtb_file": reading.get("dtb_file"),
+                "watched": {n: reading["params"].get(n) for n in WATCH_PARAMS}}
+        now = (data["tree"], data["watched"])
+        if self.expected is None or why in ("cmdline", "start"):
+            self.expected = now
+        else:
+            differs = [f"device tree {data['tree']} (expected {self.expected[0]})"
+                       for _ in [0] if data["tree"] != self.expected[0]]
+            differs += [f"{n} reads {data['watched'].get(n)} (expected {v})"
+                        for n, v in self.expected[1].items() if data["watched"].get(n) != v]
+            data["same"] = not differs
+            if differs:
+                data["differs"] = differs
+        if self.cmdline:
+            no_entry = set(reading.get("no_entry", []))
+            params = {name: {"asked": value, "reads": reading["params"].get(name),
+                             **({"cmdline_only": True} if name in no_entry else {})}
+                      for name, value in asked}
+            ok = cmdline_has(reading["cmdline"], self.cmdline) and all(
+                p.get("cmdline_only") or param_reads(p["asked"], p["reads"])
+                for p in params.values())
+            data.update(args=self.cmdline, params=params, ok=ok)
+        self.event("cmdline", phase=self.phase, why=why, **data)
+        if self.cmdline and not data["ok"] and why == "cmdline":
+            raise Failure(f"--cmdline not taken: /proc/cmdline is {reading['cmdline']!r}, "
+                          f"parameters read {reading['params']}")
+
     def genpd_script(self):
         """The power domain idle state reading on the laptop."""
         return self.root_script("pm_genpd", "_genpd")
@@ -1466,7 +1546,8 @@ class Run:
             return
         self.domains_read = time.monotonic()
         self.event("domain-usage", phase=self.phase, boot=reading["boot"],
-                   domains=reading["domains"], **({"at": at} if at else {}))
+                   domains=reading["domains"], **({"at": at} if at else {}),
+                   **({"stats": reading["stats"]} if "stats" in reading else {}))
 
     def last_domains(self, phase, boot):
         """Record the domain stream's last reading of boot, taken before the streams stopped,
@@ -1477,7 +1558,8 @@ class Run:
             return
         self.domains_read = last[1]
         self.event("domain-usage", phase=phase, boot=boot, domains=last[2]["domains"],
-                   at="last-reading", read_at=last[0])
+                   at="last-reading", read_at=last[0],
+                   **({"stats": last[2]["stats"]} if "stats" in last[2] else {}))
 
     def read_domain_stream(self, stream):
         for line in stream.stdout:
@@ -1635,80 +1717,6 @@ class Run:
         except Failure as error:
             reading = {"error": str(error)}
         self.event("pmic", phase=self.phase, **reading)
-
-    def tzlog_script(self):
-        """(exit status or None, the JSON readings, the other output) of the TZ log reader on
-        the laptop."""
-        with open(__file__, "rb") as script:
-            try:
-                result = subprocess.run(ssh_argv(self.user, "sudo python3 -I - _tzlog"),
-                                        stdin=script, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, timeout=60)
-            except subprocess.TimeoutExpired:
-                return None, [], "no answer in 60 s"
-        readings, other = [], []
-        for line in result.stdout.splitlines():
-            try:
-                reading = json.loads(line)
-            except ValueError:
-                reading = None
-            if isinstance(reading, dict):
-                readings.append(reading)
-            elif line.strip():
-                other.append(line.strip())
-        return result.returncode, readings, "\n".join(other)
-
-    def wait_answer(self):
-        """(the boot ID once the laptop answers SSH, seconds waited), or (None, WAIT_SSH)."""
-        started = time.monotonic()
-        while (boot := self.boot_id()) is None:
-            if time.monotonic() - started > WAIT_SSH:
-                return None, WAIT_SSH
-            time.sleep(5)
-        return boot, round(time.monotonic() - started)
-
-    def tz_file(self, boot):
-        name = f"tzlog-{boot}.bin"
-        n = 1
-        while (self.dir / name).exists():
-            n += 1
-            name = f"tzlog-{boot}-{n}.bin"
-        return name
-
-    def read_tzlog(self, why, boot):
-        """Read the TZ log into tzlog-<boot>.bin: at the start, and after a reset while the
-        reads work. A read that is refused, faults or resets the laptop stops the reads for
-        the run. Returns the boot ID after the read, or None if the laptop does not answer."""
-        if why != "start" and not self.tz_on:
-            return boot
-        status, readings, other = self.tzlog_script()
-        last = readings[-1] if readings else {}
-        data = {"phase": self.phase, "why": why, "boot": boot}
-        if "pointer" in last:
-            data["pointer"] = f"0x{last['pointer']:08x}"
-        if "raw" in last:
-            name = self.tz_file(boot)
-            (self.dir / name).write_bytes(bytes.fromhex(last["raw"]))
-            data.update(result="read", file=name)
-        elif "error" in last:
-            data.update(result="refused", error=last["error"])
-        elif last.get("pointer") == 0 and status == 0:
-            data["result"] = "pointer 0"
-        else:
-            data.update(result="faulted", status=status,
-                        error=(other or "no output")[-500:])
-        now, waited = self.wait_answer()
-        if now is None:
-            data.update(result="no answer", waited_s=waited)
-        elif now != boot:
-            data.update(result="reset", boot_after=now, ssh_back_after_s=waited)
-        self.tz_on = data["result"] in ("read", "pointer 0")
-        self.event("tzlog", **data)
-        if data["result"] == "reset":
-            self.event("kernel", phase=self.phase, release=self.kernel_release(), boot_id=now)
-            self.read_pmic()
-            self.read_bootstatus()
-        return now
 
     def remote(self, command):
         """Popen of this file run on the laptop with command's arguments."""
@@ -1871,10 +1879,7 @@ class Run:
             self.event("kernel", phase=phase, release=self.kernel_release(), boot_id=boot)
             self.read_pmic()
             self.read_bootstatus()
-            boot = self.read_tzlog(name, boot)
-            if boot is None:
-                self.event("no-answer", phase=phase, waited_s=WAIT_SSH)
-                return "lost"
+            self.check_cmdline(name)
             self.fix_freq(name)
             self.fix_idle(name)
             self.hold_latency(name)
@@ -1988,6 +1993,8 @@ def load_run(args, steps, cap, extra):
     run.idle_spec = getattr(args, "idle", None)
     run.idle_cpus = getattr(args, "idle_cpus", None)
     run.latency_us = getattr(args, "latency", None)
+    run.cmdline = getattr(args, "cmdline", None)
+    run.dtb = getattr(args, "dtb", None)
     if run.idle_cpus is not None and run.idle_spec is None:
         raise Failure("--idle-cpus needs --idle wfi")
     boot = run.boot_id()
@@ -1999,15 +2006,24 @@ def load_run(args, steps, cap, extra):
               note=args.note or "", floor=steps[0][2] or "", cap=cap or "", uptime=uptime or "",
               idle=run.idle_spec or "",
               idle_cpus=cpu_ranges(run.idle_cpus) if run.idle_cpus is not None else "",
-              latency=run.latency_us if run.latency_us is not None else "", **extra,
+              latency=run.latency_us if run.latency_us is not None else "",
+              cmdline=run.cmdline or "", **extra,
               kernel=run.laptop("uname -r").strip(), boot_id=boot, pi_clock_synced=clock,
               max_mhz=run.laptop("cat /sys/devices/system/cpu/cpufreq/policy*/"
                                  "cpuinfo_max_freq").split())
-    run.read_pmic()
-    boot = run.read_tzlog("start", boot)
-    if boot is None:
-        raise Failure("the laptop did not answer SSH again after the TZ log read")
-    install_packages(run)
+    run.start_usb_watch()
+    try:
+        if run.cmdline or run.dtb:
+            boot = run.prepare_boot(boot)
+            run.check_cmdline("cmdline")
+        else:
+            run.check_cmdline("start")
+        run.read_pmic()
+        install_packages(run)
+    except BaseException:
+        run.remove_cmdline()
+        run.restore_dtb()
+        raise
     try:
         run.start_receiver()
         run.netconsole_on("start", boot)
@@ -2040,6 +2056,9 @@ def load_run(args, steps, cap, extra):
         run.restore_idle()
         run.release_latency()
         run.netconsole_off()
+        run.remove_cmdline()
+        run.restore_dtb()
+        run.stop_usb_watch()
         run.stop_receiver()
         run.close()
         text = summary(folder)
@@ -2084,10 +2103,13 @@ def summary(folder):
     lines += limit_lines(events, start)
     lines += idle_lines(events, start)
     lines += latency_lines(events, start)
+    lines += cmdline_lines(events, start)
+    lines += tree_lines(events)
+    lines += usb_lines(events)
     lines += domain_names_lines(events)
+    lines += entered_lines(events)
     lines += netconsole_lines(events)
     lines += remoteproc_lines(kernel)
-    lines += tz_first_lines(folder, events)
     netconsole = read_netconsole(folder)
     freqs = [k for k in (rows[0] if rows else {}) if k.startswith("freq_")]
     for name in start.get("phases", []):
@@ -2148,8 +2170,9 @@ def summary(folder):
                                      after(events, event, "latency-set"),
                                      after(events, event, "watchdog"),
                                      netconsole if netconsole_lines(events) else None,
-                                     after(events, event, "netconsole-set"))
-                lines += tz_reset_lines(folder, events, event)
+                                     after(events, event, "netconsole-set"),
+                                     usb_drop_of(events, event),
+                                     any(e["kind"] == "usb-drop" for e in events))
             elif event["kind"] == "no-answer":
                 lines += reset_lines(dict(event, last_sample=stopped.get("last_sample"),
                                           boot_before=stopped.get("boot_id")), rows, kernel)
@@ -2299,6 +2322,79 @@ def latency_lines(events, start):
     return out
 
 
+def cmdline_lines(events, start):
+    """The kernel command line of every boot and, with --cmdline, whether each boot took
+    ARGS and its module parameters read back."""
+    reads = [e for e in events if e["kind"] == "cmdline" and "cmdline" in e]
+    out = []
+    if start.get("cmdline"):
+        head = f"--cmdline {start['cmdline']}"
+        first = next((e for e in events if e["kind"] == "cmdline"), None)
+        if first is None or "error" in first:
+            out.append(f"{head}: not checked: {(first or {}).get('error', 'no reading')}")
+        else:
+            params = ", ".join(
+                f"{name}: no /sys/module entry, checked on /proc/cmdline" if p.get("cmdline_only")
+                else f"{name} reads {p['reads']}" for name, p in first.get("params", {}).items())
+            out.append(f"{head}: " + ("taken" if first["ok"] else "NOT TAKEN")
+                       + (f"; {params}" if params else ""))
+        bad = [e for e in reads if not e.get("ok", True)]
+        out += [f"  NOT TAKEN on boot {e['boot']} ({e['why']})" for e in bad if e is not first]
+        removed = next((e for e in events if e["kind"] == "cmdline-removed"), None)
+        out.append("  GRUB drop-in " + (
+            "not removed at the end" if removed is None else
+            f"removal failed: {removed['error']}" if "error" in removed else
+            "removed at the end"))
+    lines = {}
+    for e in reads:
+        lines.setdefault(e["cmdline"], []).append(e["boot"])
+    if len(lines) == 1:
+        out.append(f"kernel command line, every boot: {next(iter(lines))}")
+    elif lines:
+        out.append("kernel command lines:")
+        out += [f"  {', '.join(boots)}: {line}" for line, boots in lines.items()]
+    return out
+
+
+def tree_lines(events):
+    """The device tree of the run's boots: the blob --dtb installed, the hash of the booted
+    tree, and every boot whose tree or watched parameters differ from the first."""
+    out = []
+    dtb = next((e for e in events if e["kind"] == "dtb-set"), None)
+    if dtb:
+        out.append(f"--dtb {dtb['dtb']} (sha256 {dtb['sha256'][:16]}) installed and booted")
+    reads = [e for e in events if e["kind"] == "cmdline" and e.get("tree")]
+    if reads:
+        first = reads[0]
+        out.append(f"booted device tree (hash without /chosen): {first['tree'][:16]}, "
+                   f"/boot/dtb {str(first.get('dtb_file'))[:16]}; watched parameters: "
+                   + ", ".join(f"{n}={v}" for n, v in first.get("watched", {}).items()))
+    out += [f"  DIFFERENT on boot {e['boot']} ({e.get('phase')}): " + "; ".join(e["differs"])
+            for e in reads if e.get("same") is False]
+    return out
+
+
+def entered_lines(events):
+    """Whether CL4, CL5 and SS3 were each entered in the run, on every domain that has them."""
+    readings = [e for e in events if e["kind"] == "domain-usage" and "domains" in e]
+    if not readings:
+        return []
+    names, entries, _, _, _ = domain_counts(readings)
+    if entries is None:
+        return []
+    parts = []
+    for state in STATES:
+        keys = [key for key, name in names.items() if name == state]
+        if not keys:
+            if state in ("cluster-cl4", "cluster-cl5"):
+                parts.append(f"{state} not in the device tree")
+            continue
+        missing = [short_domain(key[0]) for key in keys if entries.get(key, 0) <= 0]
+        parts.append(f"{state} " + (f"NOT entered on {', '.join(missing)}" if missing else
+                                    f"entered on all {len(keys)} domains"))
+    return ["states entered in the run: " + "; ".join(parts)]
+
+
 def short_domain(domain):
     return domain.removeprefix("power-domain-")
 
@@ -2376,92 +2472,6 @@ def remoteproc_lines(kernel):
     return out
 
 
-def tz_decoded(folder, event):
-    """The decoded TZ log area of a tzlog event, or None if it read none."""
-    path = Path(folder) / event.get("file", "")
-    if "file" not in event or not path.is_file():
-        return None
-    return decode_tzlog(path.read_bytes())
-
-
-def tz_result_text(folder, event):
-    """What a TZ log read did, in words."""
-    result, pointer = event["result"], event.get("pointer")
-    at = f"pointer 0x{TZ_LOG_POINTER:08x} reads {pointer}" if pointer else "pointer not read"
-    if result == "read":
-        decoded = tz_decoded(folder, event)
-        return (f"read 0x{TZ_LOG_SIZE:x} bytes, {at}, {event['file']}: "
-                + (tz_state_text(decoded) if decoded else "file missing"))
-    if result == "pointer 0":
-        return f"{at}: no TZ log area"
-    if result == "refused":
-        return f"refused ({at}): {event['error']}"
-    if result == "faulted":
-        return f"faulted ({at}), exit status {event.get('status')}: {event['error']}"
-    if result == "reset":
-        return (f"the laptop reset during the read ({at}), boot ID {event['boot']} -> "
-                f"{event['boot_after']}, SSH back after {event['ssh_back_after_s']} s")
-    return f"no SSH answer within {event.get('waited_s')} s after the read ({at})"
-
-
-def tz_stop_lines(events, tz, indent):
-    if tz["result"] in ("read", "pointer 0"):
-        return []
-    out = [f"{indent}TZ log reads stopped for the rest of the run"]
-    if tz["result"] == "reset":
-        pmic = after(events, tz, "pmic")
-        if pmic and "last" in pmic:
-            out.append(f"{indent}PMIC after it: " + "; ".join(
-                f"{key} {value}" for key, value in pmic["last"].items()))
-    return out
-
-
-def tz_first_lines(folder, events):
-    """The TZ log's first read in the run (at the start)."""
-    first = next((e for e in events if e["kind"] == "tzlog"), None)
-    if first is None:
-        return []
-    out = [f"TZ log, first read ({first['why']}): {tz_result_text(folder, first)}"]
-    decoded = tz_decoded(folder, first)
-    if decoded and "resets" in decoded:
-        out.append(f"  reset type/count per CPU: {tz_reset_text(decoded)}")
-        if decoded["lines"]:
-            out.append(f"  last ring buffer line: {decoded['lines'][-1]}")
-    return out + tz_stop_lines(events, first, "  ")
-
-
-def tz_reset_lines(folder, events, reset):
-    """The TZ log read after a reset: what the read did, the reset type and count per CPU,
-    whether the area kept the reading before the reset, the counters changed against the
-    start reading and the last ring buffer lines not in the start reading."""
-    reads = [e for e in events if e["kind"] == "tzlog"]
-    if not reads:
-        return []
-    tz = after(events, reset, "tzlog")
-    if tz is None:
-        return ["  TZ log: not read after this reset"]
-    out = [f"  TZ log after the reset: {tz_result_text(folder, tz)}"]
-    now = tz_decoded(folder, tz)
-    if now and "resets" in now:
-        out.append(f"    reset type/count per CPU: {tz_reset_text(now)}")
-        earlier = [d for d in (tz_decoded(folder, e) for e in reads[:reads.index(tz)])
-                   if d and "resets" in d]
-        if earlier:
-            out.append(f"    kept the reading before the reset: {tz_survived(earlier[-1], now)}")
-        start = tz_decoded(folder, reads[0])
-        if start and "resets" in start and reads[0] is not tz:
-            changes = tz_changes(start, now)
-            out.append("    counters changed against the start reading:"
-                       + ("" if changes else " none"))
-            out += [f"      {line}" for line in changes]
-            seen = set(start["lines"])
-            new = [line for line in now["lines"] if line not in seen]
-            out.append(f"    last {TZ_LINES} ring buffer lines not in the start reading:"
-                       + ("" if new else " none"))
-            out += [f"      {line}" for line in new[-TZ_LINES:]]
-    return out + tz_stop_lines(events, tz, "    ")
-
-
 def domain_names_lines(events):
     """The domains' idle state names from the first domain reading, and each later reading
     whose names differ, so the summary shows which device tree the run ran on."""
@@ -2514,15 +2524,44 @@ def rate_text(count, seconds):
     return f"{rate:.0f}/s" if rate >= 10 else f"{rate:.1f}/s"
 
 
+def domain_shares(readings):
+    """{(domain, state): share of the time counted} from the states' time counters (Time(ms)
+    in pm_genpd), between readings on the same boot; {} when the readings carry no times."""
+    if not all("time_ms" in info for r in readings for states in r["domains"].values()
+               for info in states.values()):
+        return {}
+    times, _ = idle_usage([{"boot": r["boot"], "usage": {
+        (domain, state): info["time_ms"] for domain, states in r["domains"].items()
+        for state, info in states.items()}} for r in readings])
+    _, _, _, seconds, _ = domain_counts(readings)
+    if not times or not seconds:
+        return {}
+    return {key: ms / 1000 / seconds for key, ms in times.items()}
+
+
 def domain_line(title, readings):
     """One summary line of the domain idle state entries, their rate and rejections."""
     names, entries, refused, seconds, gap = domain_counts(readings)
     if entries is None:
         return f"  {title}: not counted (no two readings on one boot)"
+    shares = domain_shares(readings)
+    stats_text = ""
+    if any("stats" in r for r in readings):
+        counted, _ = idle_usage([{"boot": r["boot"], "usage": {
+            name: entry["count"] for name, entry in r.get("stats", {}).items()}}
+            for r in readings])
+        shown = [n for n in STATS_SHOWN if n in (counted or {})]
+        stats_text = "; firmware sleeps: " + (", ".join(
+            f"{n} {counted[n]} ({rate_text(counted[n], seconds)})" for n in shown) or "none")
     return (f"  {title} ({seconds:.0f} s counted): " + ", ".join(
-        f"{short_domain(domain)} {names[(domain, state)]} {count} "
-        f"({rate_text(count, seconds)}, rejected {refused.get((domain, state), 0)})"
-        for (domain, state), count in entries.items())
+        f"{short_domain(domain)} {names[(domain, state)]} completed {count} "
+        f"({rate_text(count, seconds)}), requested "
+        f"{count + refused.get((domain, state), 0)} "
+        f"({rate_text(count + refused.get((domain, state), 0), seconds)}), refused "
+        f"{refused.get((domain, state), 0)}"
+        + (f", {100 * shares[(domain, state)]:.1f} % of the time"
+           if (domain, state) in shares else "")
+        for (domain, state), count in entries.items()) + stats_text
         + ("; not counted across a reset" if gap else ""))
 
 
@@ -2599,16 +2638,119 @@ def sweep_lines(events, start):
     return lines
 
 
+def when(text):
+    """A UTC time of events.log ("2026-12-07T10:00:00Z", or with fractions of a second)."""
+    return datetime.datetime.fromisoformat(text.rstrip("Z"))
+
+
+def usb_windows(events):
+    """[(kind, event, start, end)]: the stretches in which a laptop boot cycle is expected: from
+    the last sample before each reset to its reset event, and from each reboot the run asked for
+    to the event that saw the laptop back."""
+    out = []
+    for n, event in enumerate(events):
+        if event["kind"] == "reset" and event.get("last_sample"):
+            out.append(("reset", event, when(event["last_sample"]), when(event["time"])))
+        elif event["kind"] == "reboot-asked":
+            back = next((e for e in events[n + 1:] if e["kind"] in ("reboot", "kernel")), None)
+            out.append(("reboot", event, when(event["time"]),
+                        when(back["time"]) if back else datetime.datetime.max))
+    return out
+
+
+def usb_drop_of(events, reset):
+    """The first USB drop at or after a reset's last sample and before its reset event."""
+    start, end = when(reset["last_sample"]), when(reset["time"])
+    for event in events:
+        if event["kind"] == "usb-drop" and start <= when(event["at"]) <= end:
+            return event
+    return None
+
+
+def missed_resets(events):
+    """The USB drops (laptop boot cycles) that no reset or asked reboot accounts for: resets
+    the SSH check missed."""
+    windows = usb_windows(events)
+    out = []
+    for event in events:
+        if event["kind"] != "usb-drop":
+            continue
+        at = when(event["at"])
+        if not any(start - datetime.timedelta(seconds=1) <= at <= end
+                   for _, _, start, end in windows):
+            out.append(event)
+    return out
+
+
+def usb_lines(events):
+    """The boot cycles in the Pi's USB log against the resets and reboots the run counted."""
+    drops = [e for e in events if e["kind"] == "usb-drop"]
+    errors = [e for e in events if e["kind"] == "usb-watch" and "error" in e]
+    if errors:
+        return [f"USB log of the Pi: not followed: {errors[0]['error']}"]
+    if not drops and not any(e["kind"] == "usb-watch" for e in events) and \
+            not any(e["kind"] == "reset" for e in events):
+        return []
+    resets = sum(e["kind"] == "reset" for e in events)
+    asked = sum(e["kind"] == "reboot-asked" for e in events)
+    missed = missed_resets(events)
+    out = [f"laptop boot cycles in the Pi's USB log: {len(drops)} ({resets} resets and {asked} "
+           f"asked reboots counted by SSH; {len(missed)} more resets the SSH check missed)"]
+    out += [f"  reset missed by the SSH check: USB drop at {e['at']} ({e.get('phase', '?')})"
+            for e in missed]
+    return out
+
+
+def run_parts(start, k):
+    labels = [label for label in start["phases"] if label.endswith(f" run {k}")]
+    return labels, {label + part for label in labels for part in ("", " idle", " wait")}
+
+
+def boots_not_counted(events, parts):
+    """The boots of a run whose device tree or watched parameters differ from the first."""
+    return [e for e in events if e["kind"] == "cmdline" and e.get("phase") in parts
+            and e.get("same") is False]
+
+
+def burst_seconds(events, label):
+    """(seconds of bursts run in a phase, resets in them): up to the last sample before its
+    first reset, or the whole phase."""
+    began = next((e for e in events if e["kind"] == "phase-start" and e["phase"] == label), None)
+    if began is None:
+        return 0, 0
+    resets = [e for e in events if e["kind"] == "reset" and e.get("phase") == label]
+    missed = [e for e in missed_resets(events) if e.get("phase") == label]
+    first = min([when(e["last_sample"]) for e in resets]
+                + [when(e["at"]) for e in missed], default=None)
+    if first is not None:
+        return max(0, (first - when(began["time"])).total_seconds()), 1
+    ended = next((e for e in events if e["kind"] == "phase-end" and e["phase"] == label), None)
+    seconds = (when(ended["time"]) - when(began["time"])).total_seconds() if ended else \
+        began.get("seconds", 0)
+    return min(seconds, began.get("seconds", seconds)), 0
+
+
+def rate_line(resets, seconds):
+    if not seconds:
+        return "no bursts run"
+    if not resets:
+        return f"no reset in {seconds:.0f} s of bursts"
+    return (f"{resets} reset{'s' if resets != 1 else ''} in {seconds:.0f} s of bursts: one per "
+            f"{seconds / resets:.0f} s")
+
+
 def repeat_lines(events, start):
     """Per run of a repeat: the uptime at its start, its resets with the seconds from the start
     of its first phase and the uptime; then the runs with a reset, the median time to the
     first reset and the uptime at every reset."""
     times = start["repeat"]
     options = " ".join(f"--{o.replace('_', '-')} {start[o]}"
-                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus", "latency")
+                       for o in ("floor", "cap", "uptime", "idle", "idle_cpus", "latency",
+                                 "cmdline")
                        if start.get(o))
     lines = ["", f"repeat, {times} runs" + (f", {options}" if options else "") + ":"]
     firsts, uptimes, waiting = [], [], []
+    total_resets, total_seconds, not_counted = 0, 0.0, []
     for k in range(1, times + 1):
         labels = [label for label in start["phases"] if label.endswith(f" run {k}")]
         began = next((e for e in events if e["kind"] == "phase-start"
@@ -2633,6 +2775,17 @@ def repeat_lines(events, start):
             text.append("no reset")
         lost = [e for e in events if e["kind"] == "no-answer" and e.get("phase") in parts]
         text += ["no SSH answer"] if lost else []
+        bursts = [label for label in labels if label.startswith("bursts")]
+        if bursts:
+            seconds, count = burst_seconds(events, bursts[0])
+            text.append(rate_line(count, seconds))
+        wrong = boots_not_counted(events, run_parts(start, k)[1])
+        if wrong:
+            not_counted.append(k)
+            text.append("NOT COUNTED: boot " + wrong[0]["boot"] + " differs: "
+                        + "; ".join(wrong[0]["differs"]))
+        elif bursts:
+            total_resets, total_seconds = total_resets + count, total_seconds + seconds
         lines.append(f"  run {k}: " + "; ".join(text))
     lines.append(f"{len(firsts)} of {times} runs reset" + (
         f"; median time to the first reset {statistics.median(firsts):.0f} s; uptime at each "
@@ -2640,6 +2793,11 @@ def repeat_lines(events, start):
     if waiting:
         lines.append(f"resets while waiting for the uptime: {len(waiting)} (uptime "
                      + ", ".join(fmt(e.get("uptime_s"), "s") for e in waiting) + ")")
+    if total_seconds:
+        lines.append("reset rate over the counted runs: " + rate_line(total_resets, total_seconds))
+    if not_counted:
+        lines.append("runs not counted (another device tree or parameters on a boot): "
+                     + ", ".join(map(str, not_counted)))
     return lines
 
 
@@ -2679,7 +2837,8 @@ def after(events, event, kind):
 
 
 def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=None,
-                latency=None, watchdog=None, netconsole=None, netconsole_set=None):
+                latency=None, watchdog=None, netconsole=None, netconsole_set=None,
+                usb_drop=None, usb_watched=False):
     before = event["boot_before"]
     last = [r for r in rows if r["boot_id"] == before][-10:]
     if event["kind"] == "reset":
@@ -2690,7 +2849,14 @@ def reset_lines(event, rows, kernel, pmic=None, release=None, freq=None, idle=No
     else:
         head = (f"  NO ANSWER in {event['phase']}: last sample {event['last_sample']}, boot ID "
                 f"{before}, no SSH within {event['waited_s']} s (off or hung)")
-    out = [head, "  last 10 samples:"]
+    out = [head]
+    if event["kind"] == "reset" and usb_drop is not None:
+        out.append(f"  USB drop at {usb_drop['at']}, "
+                   f"{(when(usb_drop['at']) - when(event['last_sample'])).total_seconds():.1f} s "
+                   "after the last sample")
+    elif event["kind"] == "reset" and usb_watched:
+        out.append("  USB drop: none in the Pi's USB log between the last sample and SSH")
+    out.append("  last 10 samples:")
     if last:
         out.append("    " + ",".join(last[0]))
         out += ["    " + ",".join(r.values()) for r in last]
@@ -2763,10 +2929,10 @@ def main(argv=None):
         return laptop_genpd(argv[1:])
     if argv[:1] == ["_netconsole"]:
         return laptop_netconsole(argv[1:])
-    if argv[:1] == ["_tzlog"]:
-        return laptop_tzlog()
     if argv[:1] == ["_latency"]:
         return laptop_latency(int(argv[1]))
+    if argv[:1] == ["_params"]:
+        return laptop_params(argv[1:])
     parser = argparse.ArgumentParser(description="Load test of the Zenbook A14, run from the "
                                                  "Pi bench.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2800,6 +2966,14 @@ def main(argv=None):
         command.add_argument("--latency", type=latency_us, metavar="US",
                              help="hold the CPU latency limit (/dev/cpu_dma_latency) at US "
                                   "microseconds for the run")
+        command.add_argument("--cmdline", type=cmdline_args, metavar="ARGS",
+                             help="add ARGS to the laptop's kernel command line for the test "
+                                  f"(a GRUB drop-in, {GRUB_DROPIN}), rebooting into it first; "
+                                  "the drop-in is removed at the end")
+        command.add_argument("--dtb", metavar="PATH",
+                             help="a device tree blob on the laptop to boot for the test: "
+                                  "installed as the running kernel's /boot/dtb (original kept), "
+                                  "then a reboot; put back at the end")
         command.add_argument("--note", help="a line for events.log, such as how the bench is "
                                             "powered")
     sweep = commands.add_parser("sweep", help="run one phase once per floor, in one run "
