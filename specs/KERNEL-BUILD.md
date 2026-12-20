@@ -12,7 +12,7 @@
 
 | Path | Content |
 |---|---|
-| `kernel/base` | One line: the base tree URL and commit, `https://github.com/raw-iq/laptops-kernel bce5d007b7…` (full 40-character hash). |
+| `kernel/base` | One line: the base tree URL and commit, `https://github.com/linux-msm/laptops-kernel bff2ab7410…` (full 40-character hash). |
 | `kernel/patches/series` | The patch files in apply order, one per line, each as its path under `kernel/patches/` (`rawiq/0001-….patch`). |
 | `kernel/patches/qualcomm/*.patch` | Patches Qualcomm has posted for mainline that the base does not have yet. |
 | `kernel/patches/kernelzeroday/*.patch` | Patches from kernelzeroday's A14 kernel tree. |
@@ -25,12 +25,9 @@ itself.
 
 ## Inputs
 
-- **Base:** `qcom-laptops-rc5` at `bce5d007b7` in
-  [raw-iq/laptops-kernel](https://github.com/raw-iq/laptops-kernel), a fork of
-  linux-msm/laptops-kernel: linux-msm's `qcom-laptops` (`4a302227163f`, 7.4-rc4 plus the Qualcomm
-  laptop patch stack) rebased onto mainline v7.4-rc5 with no conflicts. 342 of its 354 commits
-  remain; the other 12 are in rc5. The fork's branch is used until linux-msm moves `qcom-laptops`
-  past rc5; then the base goes back to linux-msm.
+- **Base:** `qcom-laptops` at `bff2ab7410` in
+  [linux-msm/laptops-kernel](https://github.com/linux-msm/laptops-kernel): mainline v7.4-rc6 plus
+  the Qualcomm laptop patch stack (357 commits).
 - **Patches:** the 14 patches the hand-built `7.4.0-rc4.5-a14` kernel carries on that base:
   eDP link limit and bpp fix, the two INT2_GDSC patches, the WSA884x PA Volume ceiling, the HDMI
   bridge power domain, the keyboard backlight, the WCD9378 headset codec, the RGB and IR cameras,

@@ -21,7 +21,7 @@ Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
  2 files changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
-index 4aaa6d401..64bafdfae 100644
+index 4e1066475..9a66affa7 100644
 --- a/arch/arm64/boot/dts/qcom/glymur.dtsi
 +++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
 @@ -6568,7 +6568,9 @@ &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,

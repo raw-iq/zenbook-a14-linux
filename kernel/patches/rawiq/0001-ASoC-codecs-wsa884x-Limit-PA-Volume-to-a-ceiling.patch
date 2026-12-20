@@ -8,7 +8,7 @@ Subject: [PATCH 05/14] ASoC: codecs: wsa884x: Limit PA Volume to a ceiling
  1 file changed, 50 insertions(+), 3 deletions(-)
 
 diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
-index c8d3c353e..a9e67e503 100644
+index d0a00aced..0ffe495d5 100644
 --- a/sound/soc/codecs/wsa884x.c
 +++ b/sound/soc/codecs/wsa884x.c
 @@ -416,6 +416,15 @@
