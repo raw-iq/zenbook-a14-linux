@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>
+Date: Sat, 5 Dec 2026 12:10:46 +0100
+Subject: [PATCH] arm64: dts: qcom: glymur-asus-zenbook-a14: Add the CL4
+ cluster state
+
+Add a cluster-cl4 domain idle state to the A14 (PSCI suspend parameter
+0x01000044, entry latency 350 us, exit latency 500 us, minimum
+residency 2500 us) and list it before CL5 in each of the three cluster
+domains. An idle cluster can then enter a shallower state than CL5.
+
+Over 2 minutes of idle on the A14, with this and the SS1 change that
+follows, the clusters spend 90.4, 88.3 and 93.0 % of the time in CL4
+or CL5, and 86.0, 84.8 and 91.4 % in CL5.
+---
+ .../qcom/glymur-asus-zenbook-a14-ux3407na.dts | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+index 9257b1086..38e26bd6c 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
++++ b/arch/arm64/boot/dts/qcom/glymur-asus-zenbook-a14-ux3407na.dts
+@@ -509,6 +509,31 @@ ov02c10_out_ep: endpoint {
+ 	};
+ };
+ 
++&cluster0_pd {
++	domain-idle-states = <&cluster_cl4 &cluster_cl5>;
++};
++
++&cluster1_pd {
++	domain-idle-states = <&cluster_cl4 &cluster_cl5>;
++};
++
++&cluster2_pd {
++	domain-idle-states = <&cluster_cl4 &cluster_cl5>;
++};
++
++&cpus {
++	domain-idle-states {
++		cluster_cl4: cluster-sleep-1 {
++			compatible = "domain-idle-state";
++			idle-state-name = "cluster-cl4";
++			arm,psci-suspend-param = <0x01000044>;
++			entry-latency-us = <350>;
++			exit-latency-us = <500>;
++			min-residency-us = <2500>;
++		};
++	};
++};
++
+ &csiphy0 {
+ 	vdda-0p9-supply = <&vreg_l1f1>;
+ 	vdda-1p2-supply = <&vreg_l4f1>;

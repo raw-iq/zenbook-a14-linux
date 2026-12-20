@@ -1,0 +1,631 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Legend 5.2 <legend-5-2@raw-iq.com>
+Date: Sun, 20 Dec 2026 14:15:46 +0100
+Subject: [PATCH] powercap: qcom: spel: Hold the SoC draw under PL1 with
+ cpufreq
+
+The firmware limiter behind the SPEL registers caps the clock of a CPU
+cluster when the SoC draws more than its long-term limit (PL1, 20 W on
+the ASUS Zenbook A14). Nothing in Linux reads or sets that limit, so
+every all-core burst runs into it: under 3 s all-core bursts with 1 s
+pauses the limiter is enforcing (a policy delivering under 95 % of its
+request) in 73 % of the samples. The A14 resets when a cluster powers
+down while the limiter is enforcing, about once per 1700 s of that
+load with the SCMI limits notifications disabled.
+
+Add a control to the SPEL driver that keeps the SoC draw under PL1, so
+that the limiter has nothing to enforce. It is on by default;
+qcom_spel.follow=0 turns it off. Every 100 ms a deferrable work on the
+freezable power-efficient workqueue reads the SoC energy counter and
+forms the average draw over the last second. Above SoC PL1, read from
+the register each time, the cap goes down 5 % per 200 ms. Between half
+of the low mark and the low mark (97 % of PL1) it goes up 4 % per
+200 ms, and below half of the low mark it goes up 1 % per second. The
+cap stays between 1 GHz and the highest frequency of any cpufreq
+policy and is the value of one FREQ_QOS_MAX request per policy. The
+requests are added and removed from the cpufreq policy notifier. With
+PL1 disabled the cap is the highest frequency and the energy counter
+is not read.
+
+The low mark and the three steps are module parameters writable at run
+time. Six read-only files on the platform device give the cap, the
+draw, the number of steps down and up, the number of readings of a
+policy's delivered frequency (arch_freq_get_on_cpu()) and the number
+of those under 95 % of the frequency the policy asked for.
+
+arch_freq_get_on_cpu() is not exported, so the control is the new
+option QCOM_SPEL_FOLLOW, which needs QCOM_SPEL=y. The driver's object
+is spel.o; the parameters are declared with the prefix "qcom_spel.",
+the name of the platform driver. The SoC domain is looked up once
+among the zones of the powercap hierarchy, and without it the control
+stays off.
+
+On the A14 with the control: no reset in ten 30-minute runs of the
+burst load (18000 s), nor in 30 minutes each of a steady CPU load, a
+GPU load and both together. The limiter enforces in 0.9 % of the
+samples and the hottest zone stays under 70 C. Under the bursts the
+cap moves between 2.4 and 2.9 GHz.
+
+Limitations: the control costs 8.6 % on a burst benchmark (485881
+matrix products against 531858 without it). The root cause of the
+reset in the firmware has not been found. The control was run only
+together with the SCMI quirk before it.
+---
+ drivers/powercap/qcom/Kconfig |  13 +
+ drivers/powercap/qcom/spel.c  | 473 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 486 insertions(+)
+
+diff --git a/drivers/powercap/qcom/Kconfig b/drivers/powercap/qcom/Kconfig
+index a870ac606..2c3da0e7f 100644
+--- a/drivers/powercap/qcom/Kconfig
++++ b/drivers/powercap/qcom/Kconfig
+@@ -11,3 +11,16 @@ config QCOM_SPEL
+ 	  SPEL provides energy monitoring and power capping for multiple
+ 	  domains including system, SoC, CPU clusters, GPU, and various
+ 	  other subsystems.
++
++config QCOM_SPEL_FOLLOW
++	bool "Qualcomm SPEL: hold the SoC draw under its limit with cpufreq"
++	depends on QCOM_SPEL=y && CPU_FREQ
++	default y
++	help
++	  The SPEL driver samples the SoC energy counter and lowers the
++	  maximum frequency of all cpufreq policies while the SoC draws
++	  more than its long-term limit (PL1), so that the firmware limiter
++	  does not have to cap a CPU cluster. The ASUS Zenbook A14 resets
++	  when a cluster powers down while the limiter is capping. With
++	  qcom_spel.follow=0 on the kernel command line nothing is sampled
++	  and no frequency request is made.
+diff --git a/drivers/powercap/qcom/spel.c b/drivers/powercap/qcom/spel.c
+index 56cf98bc5..970ddcc55 100644
+--- a/drivers/powercap/qcom/spel.c
++++ b/drivers/powercap/qcom/spel.c
+@@ -6,19 +6,25 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/cpufreq.h>
+ #include <linux/device.h>
+ #include <linux/device-id/of.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/overflow.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
++#include <linux/pm_qos.h>
+ #include <linux/powercap.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+ #include <linux/units.h>
++#include <linux/workqueue.h>
+ 
+ /* SPEL register bitmasks */
+ #define ENERGY_STATUS_MASK		GENMASK(31, 0)
+@@ -38,6 +44,16 @@
+ #define LIMITS_CAPABILITY_OFFSET	0x20
+ #define ENERGY_RPT_UNIT_OFFSET		0x04
+ 
++/* Follow: the cpufreq maximum that holds the SoC draw under SoC PL1 */
++#define SPEL_FOLLOW_PERIOD_MS		100
++#define SPEL_FOLLOW_WINDOW_MS		1000
++#define SPEL_FOLLOW_MIN_SPAN_MS		500
++#define SPEL_FOLLOW_STEP_MS		200
++#define SPEL_FOLLOW_IDLE_STEP_MS	1000
++#define SPEL_FOLLOW_FLOOR_KHZ		1000000
++#define SPEL_FOLLOW_ENFORCING_PCT	95
++#define SPEL_FOLLOW_NR_SAMPLES		16
++
+ /* Domain types */
+ enum spel_domain_type {
+ 	SPEL_DOMAIN_SYS,
+@@ -148,6 +164,66 @@ struct spel_domain {
+ 	u32 last_raw;
+ };
+ 
++/**
++ * struct spel_follow_policy - Frequency request on one cpufreq policy
++ * @node:		Entry in the list of policies
++ * @policy:		The cpufreq policy
++ * @req:		Maximum frequency request on the policy
++ */
++struct spel_follow_policy {
++	struct list_head node;
++	struct cpufreq_policy *policy;
++	struct freq_qos_request req;
++};
++
++/**
++ * struct spel_follow_sample - One reading of the SoC energy counter
++ * @time:		Time of the reading, including time in suspend
++ * @energy:		Raw value of the energy counter
++ */
++struct spel_follow_sample {
++	ktime_t time;
++	u32 energy;
++};
++
++/**
++ * struct spel_follow - State of the follow control
++ * @work:		Sampling work
++ * @nb:			cpufreq policy notifier
++ * @soc:		The SoC domain, whose draw and PL1 are read
++ * @lock:		Mutex protecting all fields below
++ * @policies:		List of struct spel_follow_policy
++ * @window:		Energy readings of the last second, oldest first
++ * @nr_samples:		Number of readings in @window
++ * @last_step:		Time of the last change of @cap_khz
++ * @cap_khz:		Value of the frequency requests
++ * @top_khz:		Highest frequency of any policy
++ * @draw_uw:		Average SoC draw over @window, 0 while it is too short
++ * @steps_down:		Number of times @cap_khz was lowered
++ * @steps_up:		Number of times @cap_khz was raised
++ * @samples:		Number of delivered frequency readings
++ * @enforcing:		Readings under SPEL_FOLLOW_ENFORCING_PCT of the request
++ * @enabled:		Policies are tracked and the work is running
++ */
++struct spel_follow {
++	struct delayed_work work;
++	struct notifier_block nb;
++	struct spel_domain *soc;
++	struct mutex lock; /* Protects the policy list and the control state */
++	struct list_head policies;
++	struct spel_follow_sample window[SPEL_FOLLOW_NR_SAMPLES];
++	unsigned int nr_samples;
++	ktime_t last_step;
++	unsigned int cap_khz;
++	unsigned int top_khz;
++	u64 draw_uw;
++	unsigned long steps_down;
++	unsigned long steps_up;
++	unsigned long samples;
++	unsigned long enforcing;
++	bool enabled;
++};
++
+ /**
+  * struct spel_system - SPEL system
+  * @control_type:	Embedded powercap control type
+@@ -160,6 +236,7 @@ struct spel_domain {
+  * @power_unit_shift:	Power unit exponent (base unit: one watt)
+  * @energy_unit_shift:	Energy unit exponent (base unit: one joule)
+  * @time_unit_shift:	Time unit exponent (base unit: one millisecond)
++ * @follow:		Follow control
+  */
+ struct spel_system {
+ 	struct powercap_control_type control_type;
+@@ -172,6 +249,9 @@ struct spel_system {
+ 	unsigned int power_unit_shift;
+ 	unsigned int energy_unit_shift;
+ 	unsigned int time_unit_shift;
++#ifdef CONFIG_QCOM_SPEL_FOLLOW
++	struct spel_follow follow;
++#endif
+ };
+ 
+ #define power_zone_to_spel_domain(_zone) \
+@@ -787,6 +867,392 @@ static void spel_destroy_zone(struct powercap_control_type *pct,
+ 	powercap_unregister_zone(pct, zone);
+ }
+ 
++#ifdef CONFIG_QCOM_SPEL_FOLLOW
++/*
++ * The parameters use the prefix of the platform driver's name, qcom_spel:
++ * qcom_spel.follow on the command line, /sys/module/qcom_spel/parameters.
++ * QCOM_SPEL_FOLLOW needs a built-in driver, so the prefix is always used.
++ */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "qcom_spel."
++
++static bool follow = true;
++module_param(follow, bool, 0444);
++MODULE_PARM_DESC(follow, "Hold the SoC draw under SoC PL1 with the cpufreq maximum");
++
++static int spel_follow_set_pct(const char *val, const struct kernel_param *kp)
++{
++	return param_set_uint_minmax(val, kp, 1, 100);
++}
++
++static const struct kernel_param_ops spel_follow_pct_ops = {
++	.set = spel_follow_set_pct,
++	.get = param_get_uint,
++};
++
++static unsigned int follow_low_pct = 97;
++module_param_cb(follow_low_pct, &spel_follow_pct_ops, &follow_low_pct, 0644);
++MODULE_PARM_DESC(follow_low_pct, "Low mark in percent of SoC PL1");
++
++static unsigned int follow_down_pct = 5;
++module_param_cb(follow_down_pct, &spel_follow_pct_ops, &follow_down_pct, 0644);
++MODULE_PARM_DESC(follow_down_pct, "Step down in percent, above SoC PL1");
++
++static unsigned int follow_up_pct = 4;
++module_param_cb(follow_up_pct, &spel_follow_pct_ops, &follow_up_pct, 0644);
++MODULE_PARM_DESC(follow_up_pct, "Step up in percent, between half of the low mark and the low mark");
++
++static unsigned int follow_idle_up_pct = 1;
++module_param_cb(follow_idle_up_pct, &spel_follow_pct_ops, &follow_idle_up_pct, 0644);
++MODULE_PARM_DESC(follow_idle_up_pct, "Step up in percent, below half of the low mark");
++
++/* The SoC domain of the hierarchy, NULL when it has no zone */
++static struct spel_domain *spel_follow_soc_domain(struct spel_system *sp)
++{
++	for (size_t i = 0; i < sp->hierarchy->nr_nodes; i++) {
++		struct powercap_zone *zone = sp->hierarchy->nodes[i].zone;
++		struct spel_domain *sd;
++
++		if (!zone)
++			continue;
++
++		sd = power_zone_to_spel_domain(zone);
++		if (sd->id == SPEL_DOMAIN_SOC)
++			return sd;
++	}
++
++	return NULL;
++}
++
++/* SoC PL1 in microwatts, 0 when the limit is disabled */
++static u64 spel_follow_limit_uw(struct spel_system *sp)
++{
++	struct spel_domain *sd = sp->follow.soc;
++	u32 value;
++
++	scoped_guard(mutex, &sd->lock)
++		value = readl(sp->constraint_base +
++			      get_pl_ops_offset(sd, POWER_LIMIT1, PL_LIMIT));
++
++	if (!(value & POWER_LIMIT_ENABLE))
++		return 0;
++
++	return spel_unit_xlate(sd, POWER_UNIT,
++			       FIELD_GET(POWER_LIMIT_MASK, value), 0);
++}
++
++/* Add a reading of the SoC energy counter and form the draw over the window */
++static void spel_follow_read_draw(struct spel_system *sp, ktime_t now)
++{
++	struct spel_follow *f = &sp->follow;
++	struct spel_domain *sd = f->soc;
++	struct spel_follow_sample *first = f->window;
++	unsigned int drop = 0;
++	s64 span_us;
++	u64 energy;
++
++	while (drop < f->nr_samples &&
++	       ktime_ms_delta(now, f->window[drop].time) > SPEL_FOLLOW_WINDOW_MS)
++		drop++;
++	if (!drop && f->nr_samples == SPEL_FOLLOW_NR_SAMPLES)
++		drop = 1;
++
++	f->nr_samples -= drop;
++	memmove(f->window, f->window + drop, f->nr_samples * sizeof(*first));
++
++	f->window[f->nr_samples].time = now;
++	f->window[f->nr_samples].energy = readl(sd->status_reg);
++	f->nr_samples++;
++
++	span_us = ktime_us_delta(now, first->time);
++	if (span_us < SPEL_FOLLOW_MIN_SPAN_MS * USEC_PER_MSEC) {
++		f->draw_uw = 0;
++		return;
++	}
++
++	/* The counter is 32 bits wide and wraps */
++	energy = spel_unit_xlate(sd, ENERGY_UNIT,
++				 (u32)(f->window[f->nr_samples - 1].energy - first->energy), 0);
++	f->draw_uw = div64_u64(energy * USEC_PER_SEC, span_us);
++}
++
++static void spel_follow_step(struct spel_follow *f, u64 limit_uw, ktime_t now,
++			     unsigned int floor_khz)
++{
++	u64 low_uw = div_u64(limit_uw * follow_low_pct, 100);
++	s64 since_ms = ktime_ms_delta(now, f->last_step);
++	u64 cap = f->cap_khz;
++
++	if (!f->draw_uw)
++		return;
++
++	if (f->draw_uw > limit_uw) {
++		if (cap <= floor_khz || since_ms < SPEL_FOLLOW_STEP_MS)
++			return;
++		cap = div_u64(cap * (100 - follow_down_pct), 100);
++		f->steps_down++;
++	} else if (f->draw_uw >= low_uw || cap >= f->top_khz) {
++		return;
++	} else if (f->draw_uw > low_uw / 2) {
++		if (since_ms < SPEL_FOLLOW_STEP_MS)
++			return;
++		cap = div_u64(cap * (100 + follow_up_pct), 100) + 1;
++		f->steps_up++;
++	} else {
++		if (since_ms < SPEL_FOLLOW_IDLE_STEP_MS)
++			return;
++		cap = div_u64(cap * (100 + follow_idle_up_pct), 100) + 1;
++		f->steps_up++;
++	}
++
++	f->cap_khz = clamp_t(u64, cap, floor_khz, f->top_khz);
++	f->last_step = now;
++}
++
++/* Compare each policy's delivered frequency with the frequency it asked for */
++static void spel_follow_count(struct spel_follow *f)
++{
++	struct spel_follow_policy *fp;
++
++	list_for_each_entry(fp, &f->policies, node) {
++		unsigned int cur = READ_ONCE(fp->policy->cur);
++		int delivered = 0;
++		int cpu;
++
++		for_each_cpu(cpu, fp->policy->cpus)
++			delivered = max(delivered, arch_freq_get_on_cpu(cpu));
++
++		if (delivered <= 0)
++			continue;
++
++		f->samples++;
++		if ((u64)delivered * 100 < (u64)cur * SPEL_FOLLOW_ENFORCING_PCT)
++			f->enforcing++;
++	}
++}
++
++static void spel_follow_sample(struct spel_system *sp)
++{
++	struct spel_follow *f = &sp->follow;
++	struct spel_follow_policy *fp;
++	unsigned int top_khz = 0;
++	unsigned int floor_khz;
++	ktime_t now = ktime_get_boottime();
++	u64 limit_uw;
++
++	list_for_each_entry(fp, &f->policies, node)
++		top_khz = max(top_khz, fp->policy->cpuinfo.max_freq);
++	if (!top_khz)
++		return;
++
++	/* A cap at the top stays at the top when the top moves */
++	if (f->cap_khz >= f->top_khz)
++		f->cap_khz = top_khz;
++	f->top_khz = top_khz;
++	floor_khz = min(SPEL_FOLLOW_FLOOR_KHZ, top_khz);
++	f->cap_khz = clamp(f->cap_khz, floor_khz, top_khz);
++
++	limit_uw = spel_follow_limit_uw(sp);
++	if (limit_uw) {
++		spel_follow_read_draw(sp, now);
++		spel_follow_step(f, limit_uw, now, floor_khz);
++		spel_follow_count(f);
++	} else {
++		f->cap_khz = top_khz;
++		f->nr_samples = 0;
++		f->draw_uw = 0;
++	}
++
++	list_for_each_entry(fp, &f->policies, node)
++		freq_qos_update_request(&fp->req, f->cap_khz);
++}
++
++static void spel_follow_work(struct work_struct *work)
++{
++	struct spel_follow *f = container_of(to_delayed_work(work),
++					     struct spel_follow, work);
++	struct spel_system *sp = container_of(f, struct spel_system, follow);
++
++	scoped_guard(mutex, &f->lock)
++		spel_follow_sample(sp);
++
++	queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
++			   msecs_to_jiffies(SPEL_FOLLOW_PERIOD_MS));
++}
++
++/* Called with the follow lock held */
++static void spel_follow_add_policy(struct spel_system *sp,
++				   struct cpufreq_policy *policy)
++{
++	struct spel_follow *f = &sp->follow;
++	struct spel_follow_policy *fp;
++	s32 value = FREQ_QOS_MAX_DEFAULT_VALUE;
++	int ret;
++
++	list_for_each_entry(fp, &f->policies, node) {
++		if (fp->policy == policy)
++			return;
++	}
++
++	fp = kzalloc_obj(struct spel_follow_policy);
++	if (!fp)
++		return;
++
++	if (f->cap_khz < f->top_khz)
++		value = f->cap_khz;
++
++	ret = freq_qos_add_request(&policy->constraints, &fp->req, FREQ_QOS_MAX,
++				   value);
++	if (ret < 0) {
++		dev_warn(sp->dev, "No frequency request for policy %u: %d\n",
++			 policy->cpu, ret);
++		kfree(fp);
++		return;
++	}
++
++	fp->policy = policy;
++	list_add_tail(&fp->node, &f->policies);
++}
++
++static void spel_follow_del_policy(struct spel_follow_policy *fp)
++{
++	freq_qos_remove_request(&fp->req);
++	list_del(&fp->node);
++	kfree(fp);
++}
++
++static int spel_follow_policy_notify(struct notifier_block *nb,
++				     unsigned long event, void *data)
++{
++	struct spel_follow *f = container_of(nb, struct spel_follow, nb);
++	struct spel_system *sp = container_of(f, struct spel_system, follow);
++	struct cpufreq_policy *policy = data;
++	struct spel_follow_policy *fp;
++
++	guard(mutex)(&f->lock);
++
++	if (!f->enabled)
++		return NOTIFY_OK;
++
++	switch (event) {
++	case CPUFREQ_CREATE_POLICY:
++		spel_follow_add_policy(sp, policy);
++		break;
++	case CPUFREQ_REMOVE_POLICY:
++		list_for_each_entry(fp, &f->policies, node) {
++			if (fp->policy == policy) {
++				spel_follow_del_policy(fp);
++				break;
++			}
++		}
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
++static void spel_follow_start(struct spel_system *sp)
++{
++	struct spel_follow *f = &sp->follow;
++	int cpu, ret;
++
++	mutex_init(&f->lock);
++	INIT_LIST_HEAD(&f->policies);
++
++	if (!follow)
++		return;
++
++	f->soc = spel_follow_soc_domain(sp);
++	if (!f->soc) {
++		dev_warn(sp->dev, "No SoC domain, follow is off\n");
++		return;
++	}
++
++	INIT_DEFERRABLE_WORK(&f->work, spel_follow_work);
++	f->nb.notifier_call = spel_follow_policy_notify;
++	f->enabled = true;
++
++	ret = cpufreq_register_notifier(&f->nb, CPUFREQ_POLICY_NOTIFIER);
++	if (ret) {
++		dev_warn(sp->dev, "No cpufreq policy notifier, follow is off: %d\n",
++			 ret);
++		f->enabled = false;
++		return;
++	}
++
++	/*
++	 * The policies that exist already. A policy that is on its way out
++	 * is either not returned here or removed by the notifier, which
++	 * waits for the lock.
++	 */
++	scoped_guard(mutex, &f->lock) {
++		for_each_possible_cpu(cpu) {
++			struct cpufreq_policy *policy __free(put_cpufreq_policy) =
++				cpufreq_cpu_get(cpu);
++
++			if (policy)
++				spel_follow_add_policy(sp, policy);
++		}
++	}
++
++	queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
++			   msecs_to_jiffies(SPEL_FOLLOW_PERIOD_MS));
++}
++
++static void spel_follow_stop(struct spel_system *sp)
++{
++	struct spel_follow *f = &sp->follow;
++	struct spel_follow_policy *fp, *tmp;
++
++	if (f->enabled) {
++		cancel_delayed_work_sync(&f->work);
++
++		/* From here on the notifier leaves the list alone */
++		scoped_guard(mutex, &f->lock) {
++			f->enabled = false;
++			list_for_each_entry_safe(fp, tmp, &f->policies, node)
++				spel_follow_del_policy(fp);
++		}
++
++		cpufreq_unregister_notifier(&f->nb, CPUFREQ_POLICY_NOTIFIER);
++	}
++
++	mutex_destroy(&f->lock);
++}
++
++#define SPEL_FOLLOW_ATTR(_name, _fmt, _field)				\
++static ssize_t _name##_show(struct device *dev,				\
++			    struct device_attribute *attr, char *buf)	\
++{									\
++	struct spel_system *sp = dev_get_drvdata(dev);			\
++									\
++	guard(mutex)(&sp->follow.lock);					\
++	return sysfs_emit(buf, _fmt "\n", sp->follow._field);		\
++}									\
++static DEVICE_ATTR_RO(_name)
++
++SPEL_FOLLOW_ATTR(follow_cap_khz, "%u", cap_khz);
++SPEL_FOLLOW_ATTR(follow_draw_uw, "%llu", draw_uw);
++SPEL_FOLLOW_ATTR(follow_steps_down, "%lu", steps_down);
++SPEL_FOLLOW_ATTR(follow_steps_up, "%lu", steps_up);
++SPEL_FOLLOW_ATTR(follow_samples, "%lu", samples);
++SPEL_FOLLOW_ATTR(follow_enforcing, "%lu", enforcing);
++
++static struct attribute *spel_follow_attrs[] = {
++	&dev_attr_follow_cap_khz.attr,
++	&dev_attr_follow_draw_uw.attr,
++	&dev_attr_follow_steps_down.attr,
++	&dev_attr_follow_steps_up.attr,
++	&dev_attr_follow_samples.attr,
++	&dev_attr_follow_enforcing.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(spel_follow);
++#else
++static inline void spel_follow_start(struct spel_system *sp) { }
++static inline void spel_follow_stop(struct spel_system *sp) { }
++#endif
++
+ static int spel_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -856,6 +1322,8 @@ static int spel_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, sp);
+ 
++	spel_follow_start(sp);
++
+ 	return 0;
+ 
+ err_free_hierarchy:
+@@ -877,6 +1345,8 @@ static void spel_remove(struct platform_device *pdev)
+ {
+ 	struct spel_system *sp = platform_get_drvdata(pdev);
+ 
++	spel_follow_stop(sp);
++
+ 	/* Destroy the hierarchy (unregisters all zones) */
+ 	powercap_hierarchy_destroy(&sp->control_type, sp->hierarchy, spel_destroy_zone);
+ 
+@@ -940,6 +1410,9 @@ static struct platform_driver spel_driver = {
+ 		.name = "qcom_spel",
+ 		.of_match_table = spel_of_match,
+ 		.pm = pm_sleep_ptr(&spel_pm_ops),
++#ifdef CONFIG_QCOM_SPEL_FOLLOW
++		.dev_groups = spel_follow_groups,
++#endif
+ 	},
+ };
+ 
