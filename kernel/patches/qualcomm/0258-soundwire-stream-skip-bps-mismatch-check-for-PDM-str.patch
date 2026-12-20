@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Tue, 20 Oct 2026 08:38:55 +0100
+Subject: [PATCH] soundwire: stream: skip bps mismatch check for PDM streams
+
+PDM data-port terminals carry a wire word length defined by the
+stream payload, not by any host-side bps field.
+
+Skip the sdw_config_stream() bps mismatch check for SDW_STREAM_PDM.
+Behaviour for SDW_STREAM_PCM and SDW_STREAM_BPT is unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Reviewed-by: Charles Keepax <ckeepax@opensource.cirrus.com>
+Link: https://patch.msgid.link/20261020073856.1177749-6-srinivas.kandagatla@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/soundwire/stream.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soundwire/stream.c b/drivers/soundwire/stream.c
+index 0b00fcdca..31db368ba 100644
+--- a/drivers/soundwire/stream.c
++++ b/drivers/soundwire/stream.c
+@@ -1374,7 +1374,9 @@ static int sdw_config_stream(struct device *dev,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (stream->params.bps &&
++	/* PDM streams have no stream-wide bps; skip the match for them. */
++	if (stream_config->type != SDW_STREAM_PDM &&
++	    stream->params.bps &&
+ 	    stream->params.bps != stream_config->bps) {
+ 		dev_err(dev, "bps not matching, stream:%s\n", stream->name);
+ 		return -EINVAL;

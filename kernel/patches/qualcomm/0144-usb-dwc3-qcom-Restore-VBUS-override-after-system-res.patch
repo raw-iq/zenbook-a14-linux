@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 16:17:23 +0530
+Subject: [PATCH] usb: dwc3: qcom: Restore VBUS override after system resume
+
+The controller reset on system resume returns the Qscratch registers to
+their power-on defaults, which clears the VBUS valid override that was
+set up for device mode. Without it the PHY does not see VBUS and the
+gadget fails to enumerate after resume.
+
+Re-enable the override after resume when the controller is not in host
+mode.
+
+Co-developed-by: Sriram Dash <sriram.dash@oss.qualcomm.com>
+Signed-off-by: Sriram Dash <sriram.dash@oss.qualcomm.com>
+Signed-off-by: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Reviewed-by: Krishna Kurapati <krishna.kurapati@oss.qualcomm.com>
+Reviewed-by: Peter Chen <peter.chen@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123104727.1539149-9-faisal.hassan@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index b7b01c97d..c32088b25 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -478,6 +478,14 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, pm_message_t msg)
+ 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
+ 	}
+ 
++	/*
++	 * The reset above returned Qscratch to its power-on defaults, so
++	 * restore the VBUS valid override set up for device mode.
++	 */
++	if (qcom->power_lost_in_suspend && !PMSG_IS_AUTO(msg) &&
++	    !dwc3_qcom_is_host(qcom))
++		dwc3_qcom_vbus_override_enable(qcom, true);
++
+ 	qcom->is_suspended = false;
+ 
+ 	return 0;

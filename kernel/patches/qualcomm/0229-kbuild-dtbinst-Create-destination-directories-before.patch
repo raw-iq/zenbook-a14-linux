@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Fri, 16 Oct 2026 16:40:01 +0200
+Subject: [PATCH] kbuild: dtbinst: Create destination directories before
+ installing
+
+dtbs_install installs each DTB with 'install -D', which creates the
+parent directory of the destination on demand. With a parallel build,
+two DTBs that share a not yet existing directory are installed
+concurrently and both try to create it. The loser fails, which aborts
+the whole build:
+
+  install: cannot create directory 'debian/linux-image-7.1.0/usr/lib/linux-image-7.1.0/arm'
+  make[6]: *** [scripts/Makefile.dtbinst:23: .../arm/foundation-v8-gicv3.dtb] Error 1
+
+The failure depends on job scheduling, so it shows up as a build that
+fails for no apparent reason and passes when re-run.
+
+Create all destination directories up front, the same way
+scripts/Makefile.modinst does for modules, so the install rules no
+longer race.
+
+Fixes: aefd80307a05 ("kbuild: refactor Makefile.dtbinst more")
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Reviewed-by: Nathan Chancellor <nathan@kernel.org>
+Link: https://patch.msgid.link/20261016-topic-dtbs_install_fix-v1-1-8cf50b642cba@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ scripts/Makefile.dtbinst | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/scripts/Makefile.dtbinst b/scripts/Makefile.dtbinst
+index 9d920419a..a55f2a7ac 100644
+--- a/scripts/Makefile.dtbinst
++++ b/scripts/Makefile.dtbinst
+@@ -37,6 +37,10 @@ dtbs := $(notdir $(dtbs))
+ 
+ endif # CONFIG_ARCH_WANT_FLAT_DTB_INSTALL
+ 
++# Create destination directories up front: with parallel make, concurrent
++# 'install -D' calls race on creating the same parent directory.
++$(foreach dir, $(sort $(dir $(addprefix $(dst)/, $(dtbs)))), $(shell mkdir -p $(dir)))
++
+ __dtbs_install: $(addprefix $(dst)/, $(dtbs))
+ 	@:
+ 

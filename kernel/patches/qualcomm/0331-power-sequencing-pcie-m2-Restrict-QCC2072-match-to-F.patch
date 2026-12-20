@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lo=C3=AFc=20Minier?= <lminier@tern.invalid>
+Date: Fri, 9 Oct 2026 15:08:20 +0200
+Subject: [PATCH] power: sequencing: pcie-m2: Restrict QCC2072 match to Foxconn
+ 105b:e14f
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+QCC2072 is also shipped with Bluetooth over USB, which is handled by
+btusb. Matching on the PCI device ID alone would make the M.2 power
+sequencer create a UART serdev for such cards too.
+
+Follow the other Qualcomm entries in the table and match on the
+subsystem ID instead, starting with the Foxconn 105b:e14f card found in
+the ASUS Zenbook A16.
+
+Signed-off-by: Loïc Minier <lminier@tern.invalid>
+---
+ drivers/power/sequencing/pwrseq-pcie-m2.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/power/sequencing/pwrseq-pcie-m2.c b/drivers/power/sequencing/pwrseq-pcie-m2.c
+index a4fe92a54..aedbe739f 100644
+--- a/drivers/power/sequencing/pwrseq-pcie-m2.c
++++ b/drivers/power/sequencing/pwrseq-pcie-m2.c
+@@ -227,7 +227,7 @@ static const struct pci_device_id pwrseq_m2_pci_ids[] = {
+ 	  .driver_data = (kernel_ulong_t)"qcom,wcn7850-bt" },
+ 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x1107, PCI_VENDOR_ID_FOXCONN, 0xe0ee),
+ 	  .driver_data = (kernel_ulong_t)"qcom,wcn7850-bt" },
+-	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x1112),
++	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_QCOM, 0x1112, PCI_VENDOR_ID_FOXCONN, 0xe14f),
+ 	  .driver_data = (kernel_ulong_t)"qcom,qcc2072-bt" },
+ 	{ } /* Sentinel */
+ };

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manaf Meethalavalappu Pallikunhi <manaf.pallikunhi@oss.qualcomm.com>
+Date: Tue, 24 Nov 2026 02:24:49 +0530
+Subject: [PATCH] arm64: dts: qcom: pmh0101: Enable BCL sensor node
+
+Add Battery Current Limiting (BCL) hardware monitor node for pmh0101
+PMIC. The BCL monitors battery voltage and current, providing hardware
+interrupts when configurable thresholds are violated.
+
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Signed-off-by: Manaf Meethalavalappu Pallikunhi <manaf.pallikunhi@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261124-qcom-bcl-hwmon-v5-9-747d5383d538@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/pmh0101.dtsi | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/pmh0101.dtsi b/arch/arm64/boot/dts/qcom/pmh0101.dtsi
+index b1ec41325..5635ed350 100644
+--- a/arch/arm64/boot/dts/qcom/pmh0101.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmh0101.dtsi
+@@ -43,6 +43,17 @@ pmh0101_temp_alarm: temp-alarm@a00 {
+ 			#thermal-sensor-cells = <0>;
+ 		};
+ 
++		sensor@4700 {
++			compatible = "qcom,pmh0101-bcl";
++			reg = <0x4700>;
++			interrupts = <0x1 0x47 0x0 IRQ_TYPE_EDGE_RISING>,
++				     <0x1 0x47 0x1 IRQ_TYPE_EDGE_RISING>,
++				     <0x1 0x47 0x2 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "max-min",
++					  "critical",
++					  "emergency";
++		};
++
+ 		pmh0101_gpios: gpio@8800 {
+ 			compatible = "qcom,pmh0101-gpio", "qcom,spmi-gpio";
+ 			reg = <0x8800>;

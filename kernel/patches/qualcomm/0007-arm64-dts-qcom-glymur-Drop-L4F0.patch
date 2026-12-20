@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Fri, 6 Nov 2026 10:29:04 +0100
+Subject: [PATCH] arm64: dts: qcom: glymur: Drop L4F0
+
+This is VDD_LPI_MX, already controlled by RPMH as an ARC/RPMHPD.
+Drop it.
+
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Tested-by: Sivansh Gupta <sivansh.gupta@oss.qualcomm.com>
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261106-topic-sip_cob-v3-3-52cd3826ab49@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-crd.dtsi                   | 7 -------
+ arch/arm64/boot/dts/qcom/glymur-qcb.dtsi                   | 7 -------
+ .../boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts  | 7 -------
+ 3 files changed, 21 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+index 422ed0308..422b3778c 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+@@ -390,13 +390,6 @@ vreg_l17b0: ldo17 {
+ };
+ 
+ &rpmh_vregs_f_e0 {
+-	vreg_l4f0: ldo4 {
+-		regulator-name = "vreg_l4f0";
+-		regulator-min-microvolt = <1080000>;
+-		regulator-max-microvolt = <1200000>;
+-		regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+-	};
+-
+ 	vreg_s7f0: smps7 {
+ 		regulator-name = "vreg_s7f0";
+ 		regulator-min-microvolt = <1320000>;
+diff --git a/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi b/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi
+index 622e84f87..7173ab5bb 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi
+@@ -202,13 +202,6 @@ vreg_l17b0: ldo17 {
+ };
+ 
+ &rpmh_vregs_f_e0 {
+-	vreg_l4f0: ldo4 {
+-		regulator-name = "vreg_l4f0";
+-		regulator-min-microvolt = <1080000>;
+-		regulator-max-microvolt = <1200000>;
+-		regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+-	};
+-
+ 	vreg_s7f0: smps7 {
+ 		regulator-name = "vreg_s7f0";
+ 		regulator-min-microvolt = <1320000>;
+diff --git a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+index e61eb3a3b..27a30c4db 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+@@ -411,13 +411,6 @@ vreg_l17b0: ldo17 {
+ };
+ 
+ &rpmh_vregs_f_e0 {
+-	vreg_l4f0: ldo4 {
+-		regulator-name = "vreg_l4f0";
+-		regulator-min-microvolt = <1080000>;
+-		regulator-max-microvolt = <1200000>;
+-		regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+-	};
+-
+ 	vreg_s7f0: smps7 {
+ 		regulator-name = "vreg_s7f0";
+ 		regulator-min-microvolt = <1320000>;

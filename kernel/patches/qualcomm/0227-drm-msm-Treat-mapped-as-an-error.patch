@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rob Clark <robin.clark@oss.qualcomm.com>
+Date: Fri, 30 Oct 2026 14:32:48 -0700
+Subject: [PATCH] drm/msm: Treat !mapped as an error
+
+Rather than silenty mapping nothing, treat this as an error.  It should
+never happen, but if it does we want to flag the VM as unusable.
+
+Signed-off-by: Rob Clark <robin.clark@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261030213251.55365-7-robin.clark@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/gpu/drm/msm/msm_iommu.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/msm_iommu.c b/drivers/gpu/drm/msm/msm_iommu.c
+index c2950d32c..255972323 100644
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -186,6 +186,10 @@ __do_map(unsigned long pgsize_bitmap, u64 iova, struct sg_table *sgt, size_t off
+ 			size -= mapped;
+ 			len  -= mapped;
+ 
++			/* If nothing was mapped, consider it an ENOMEM. */
++			if (!ret && !mapped)
++				ret = -ENOMEM;
++
+ 			if (ret) {
+ 				__do_unmap(pgsize_bitmap, iova, addr - iova, arg, ops);
+ 				return -EINVAL;

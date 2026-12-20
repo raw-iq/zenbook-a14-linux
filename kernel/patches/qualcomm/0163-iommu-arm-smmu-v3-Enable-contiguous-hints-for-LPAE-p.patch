@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vijayanand Jitta <vijayanand.jitta@oss.qualcomm.com>
+Date: Tue, 1 Dec 2026 15:07:13 +0530
+Subject: [PATCH] iommu/arm-smmu-v3: Enable contiguous hints for LPAE page
+ tables
+
+Enable the ARM LPAE contiguous hint for SMMUv3 stage-1 and stage-2
+page tables. The LPAE allocator derives the effective CONT mapping sizes
+and publishes them in the domain page-size bitmap.
+
+Dirty-tracking stage-1 domains also request the feature, but the LPAE
+allocator gives ARM_HD precedence and disables contiguous hints there.
+
+Signed-off-by: Vijayanand Jitta <vijayanand.jitta@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261201-iommu_contig_hint-v6-3-674811c372d5@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+index 100b34f07..7802df0b7 100644
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -3104,6 +3104,8 @@ static int arm_smmu_domain_finalise(struct arm_smmu_domain *smmu_domain,
+ 		return -EINVAL;
+ 	}
+ 
++	pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CONT_HINT;
++
+ 	pgtbl_ops = alloc_io_pgtable_ops(fmt, &pgtbl_cfg, smmu_domain);
+ 	if (!pgtbl_ops)
+ 		return -ENOMEM;

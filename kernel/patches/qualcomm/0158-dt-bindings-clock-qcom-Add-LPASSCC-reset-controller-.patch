@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 25 Nov 2026 13:17:55 +0000
+Subject: [PATCH] dt-bindings: clock: qcom: Add LPASSCC reset controller for
+ Glymur
+
+The LPASS (Low Power Audio Subsystem) clock controller on Glymur
+provides reset support for the SoundWire TX master when LPASS is under
+the control of Q6DSP.
+
+Add the qcom,glymur-lpasscc compatible to the existing
+qcom,sc8280xp-lpasscc.yaml and add the TX reset ID to the Glymur
+reset-ID header.
+
+Acked-by: Rob Herring (Arm) <robh@kernel.org>
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261125131757.1163466-3-srinivas.kandagatla@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml       | 1 +
+ include/dt-bindings/clock/qcom,glymur-lpasscc.h                | 3 +++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml b/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml
+index a25e043ab..b611f1a8b 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml
+@@ -22,6 +22,7 @@ properties:
+     oneOf:
+       - enum:
+           - qcom,glymur-lpassaudiocc
++          - qcom,glymur-lpasscc
+           - qcom,sc8280xp-lpassaudiocc
+           - qcom,sc8280xp-lpasscc
+       - items:
+diff --git a/include/dt-bindings/clock/qcom,glymur-lpasscc.h b/include/dt-bindings/clock/qcom,glymur-lpasscc.h
+index 3006b12e3..3fc8e7313 100644
+--- a/include/dt-bindings/clock/qcom,glymur-lpasscc.h
++++ b/include/dt-bindings/clock/qcom,glymur-lpasscc.h
+@@ -13,4 +13,7 @@
+ #define LPASS_AUDIO_SWR_WSA3_CGCR			3
+ #define LPASS_AUDIO_SWR_WSA4_CGCR			4
+ 
++/* LPASS CC CSR */
++#define LPASS_AUDIO_SWR_TX_CGCR				0
++
+ #endif

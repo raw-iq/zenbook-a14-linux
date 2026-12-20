@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nabige Aala <nabige.aala@oss.qualcomm.com>
+Date: Mon, 9 Nov 2026 21:20:00 +0530
+Subject: [PATCH] arm64: dts: qcom: mahua-crd: Enable DisplayPort
+
+Mahua CRD uses the same DisplayPort configuration as Glymur CRD.
+Enable the two DisplayPort controllers associated with the
+Type-C ports and define the supported link frequencies for
+their outputs.
+
+Signed-off-by: Nabige Aala <nabige.aala@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261109-mahua-dp-v1-1-c1fdfb8eedb5@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/mahua-crd.dts | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua-crd.dts b/arch/arm64/boot/dts/qcom/mahua-crd.dts
+index 8e98ca42d..9b2427cd3 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-crd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-crd.dts
+@@ -13,6 +13,22 @@ / {
+ 	compatible = "qcom,mahua-crd", "qcom,mahua";
+ };
+ 
++&mdss_dp0 {
++	status = "okay";
++};
++
++&mdss_dp0_out {
++	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
++};
++
++&mdss_dp1 {
++	status = "okay";
++};
++
++&mdss_dp1_out {
++	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
++};
++
+ &pcie3b_phy {
+ 	vdda-phy-supply = <&vreg_l3c1>;
+ 	vdda-pll-supply = <&vreg_l2c1>;

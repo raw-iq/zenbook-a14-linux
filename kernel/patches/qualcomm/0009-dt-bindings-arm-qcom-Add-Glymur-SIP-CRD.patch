@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Fri, 6 Nov 2026 10:29:06 +0100
+Subject: [PATCH] dt-bindings: arm: qcom: Add Glymur SIP CRD
+
+Document the compatible for the Glymur CRD variant which uses the
+System-in-Package variant of the chip (different package and power
+grid). The rest of the board is seemingly identical.
+
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261106-topic-sip_cob-v3-5-52cd3826ab49@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/arm/qcom.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index 933a2361b..b5ebee87e 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -92,6 +92,7 @@ properties:
+               - lenovo,yoga-slim7x-gen11
+               - qcom,glymur-crd
+               - qcom,glymur-qcb
++              - qcom,glymur-sip-crd
+           - const: qcom,glymur
+ 
+       - items:

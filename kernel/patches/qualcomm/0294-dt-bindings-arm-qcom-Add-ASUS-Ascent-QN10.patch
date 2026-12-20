@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bjorn Andersson <bjorn.andersson@oss.qualcomm.com>
+Date: Sun, 15 Nov 2026 21:48:59 -0600
+Subject: [PATCH] dt-bindings: arm: qcom: Add ASUS Ascent QN10
+
+The ASUS Ascent QN10 is a compact desktop computer based on the Qualcomm
+Snapdragon X2 Elite (Glymur) platform, featuring an 18-core Oryon
+CPU, Adreno X2-90 GPU, and Hexagon NPU. The system comes with 16 or 32GB
+of LPDDR5x memory, two M.2 NVMe SSDs slots, Wi-Fi 7, Bluetooth 6.0, 2.5Gb
+Ethernet, three USB Type-C ports, four USB Type-A port, and HDMI output.
+
+Add a compatible for the device.
+
+Acked-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Signed-off-by: Bjorn Andersson <bjorn.andersson@oss.qualcomm.com>
+Tested-by: Marc Zyngier <maz@kernel.org>
+Link: https://patch.msgid.link/20261115-qn10-v2-1-19b11603e776@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/arm/qcom.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index 688966ee0..8a33bed0c 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -86,6 +86,7 @@ properties:
+ 
+       - items:
+           - enum:
++              - asus,ascent-qn10
+               - asus,zenbook-a14-ux3407na
+               - asus,zenbook-a16-ux3607oa
+               - hp,elitebook-x-g2q

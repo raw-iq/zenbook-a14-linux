@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Date: Thu, 1 Oct 2026 19:02:22 +0300
+Subject: [PATCH] arm64: defconfig: Enable ASUS and Lenovo Glymur EC drivers
+
+Enable the embedded controller drivers for the ASUS Zenbook A16 and Lenovo
+Yoga Slim 7x Gen 11 as modules. These provide platform-specific monitoring
+and control interfaces, including temperature and fan monitoring and
+keyboard backlight support.
+
+Both machines use EC protocols distinct from the Qualcomm reference-design
+controller already enabled by EC_QCOM_HAMOA.
+
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/configs/defconfig | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+index 54723a598..d8f68f7bf 100644
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -1450,8 +1450,10 @@ CONFIG_CROS_EC_SPI=y
+ CONFIG_CROS_KBD_LED_BACKLIGHT=m
+ CONFIG_CROS_EC_CHARDEV=m
+ CONFIG_EC_ACER_ASPIRE1=m
++CONFIG_EC_ASUS_GLYMUR=m
+ CONFIG_EC_HUAWEI_GAOKUN=m
+ CONFIG_EC_LENOVO_YOGA_C630=m
++CONFIG_EC_LENOVO_YOGA_SLIM7X_GEN11=m
+ CONFIG_EC_LENOVO_THINKPAD_T14S=m
+ CONFIG_EC_QCOM_HAMOA=m
+ CONFIG_COMMON_CLK_APPLE_NCO=m

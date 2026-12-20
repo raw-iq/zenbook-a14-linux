@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vinayak Katoch <vinayak.katoch@oss.qualcomm.com>
+Date: Mon, 2 Nov 2026 14:01:04 +0530
+Subject: [PATCH] dt-bindings: misc: qcom,fastrpc: deprecate qcom,nsessions
+
+The qcom,nsessions property was used to duplicate FastRPC sessions
+inline during context bank initialisation. Session duplication is now
+handled at the driver level, making this DT property redundant. Mark
+it deprecated.
+
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Reviewed-by: Ekansh Gupta <ekansh.gupta@oss.qualcomm.com>
+Signed-off-by: Vinayak Katoch <vinayak.katoch@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261102-dup-sessions-v7-3-03f06c014e78@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+index d9444f452..6b6ad95d5 100644
+--- a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
++++ b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+@@ -101,8 +101,10 @@ patternProperties:
+       qcom,nsessions:
+         $ref: /schemas/types.yaml#/definitions/uint32
+         default: 1
++        deprecated: true
+         description: >
+           A value indicating how many sessions can share this context bank.
++          Session duplication is now handled by the driver.
+ 
+     required:
+       - compatible

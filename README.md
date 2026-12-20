@@ -49,7 +49,7 @@ Secure Boot must be off: the kernel is not signed.
 
 | Folder | What it holds |
 |---|---|
-| `kernel/` | The base tree ([linux-msm/laptops-kernel](https://github.com/linux-msm/laptops-kernel) at a pinned commit), the A14 patches and the kernel config; the `kernel` workflow builds the package from them |
+| `kernel/` | The base tree (mainline Linux at a pinned commit), Qualcomm's laptop patch stack, the A14 patches and the kernel config; the `kernel` workflow builds the package from them |
 | `setup/` | `a14-setup.py`, which installs kernel, firmware, sound and Wi-Fi settings, and the test install that rebuilds the lab laptop from scratch |
 | `firmware/` | `a14-firmware.py`, which extracts the firmware from ASUS's driver package |
 | `pi/` | The Pi test bench: a Raspberry Pi Zero 2 W on the laptop's USB that boots it from a drive, types on its keyboard and gives it a network ([docs/pi-bench.md](docs/pi-bench.md)) |

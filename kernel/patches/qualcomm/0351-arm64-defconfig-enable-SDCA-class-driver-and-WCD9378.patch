@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Fri, 25 Sep 2026 11:26:58 +0100
+Subject: [PATCH] arm64: defconfig: enable SDCA class driver and WCD9378
+ Tambora codec
+
+Enable the SDCA core, class driver and Qualcomm Tambora (WCD9378)
+SDCA codec so that Qualcomm platforms using WCD9378 headset codec
+over SoundWire (e.g. Glymur / X2E CRD) work out of the tree with the
+default arm64 configuration.
+
+CONFIG_SND_SOC_SDCA_CLASS transitively enables SDCA_HID, SDCA_IRQ,
+SDCA_FDL and SDCA_CLASS_FUNCTION via Kconfig select/default.
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+---
+ arch/arm64/configs/defconfig | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+index d8f68f7bf..02d5b9bb9 100644
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -1183,6 +1183,8 @@ CONFIG_SND_SOC_RK3308=m
+ CONFIG_SND_SOC_RK817=m
+ CONFIG_SND_SOC_RT5640=m
+ CONFIG_SND_SOC_RT5659=m
++CONFIG_SND_SOC_SDCA=m
++CONFIG_SND_SOC_SDCA_CLASS=m
+ CONFIG_SND_SOC_SIMPLE_AMPLIFIER=m
+ CONFIG_SND_SOC_SIMPLE_MUX=m
+ CONFIG_SND_SOC_TAS2552=m
+@@ -1193,6 +1195,7 @@ CONFIG_SND_SOC_WCD9335=m
+ CONFIG_SND_SOC_WCD934X=m
+ CONFIG_SND_SOC_WCD937X_SDW=m
+ CONFIG_SND_SOC_WCD939X_SDW=m
++CONFIG_SND_SOC_WCD9378_SDCA=m
+ CONFIG_SND_SOC_WM8524=m
+ CONFIG_SND_SOC_WM8904=m
+ CONFIG_SND_SOC_WM8960=m

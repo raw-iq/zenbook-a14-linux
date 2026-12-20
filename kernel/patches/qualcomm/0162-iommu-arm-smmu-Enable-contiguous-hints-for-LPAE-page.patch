@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vijayanand Jitta <vijayanand.jitta@oss.qualcomm.com>
+Date: Tue, 1 Dec 2026 15:07:12 +0530
+Subject: [PATCH] iommu/arm-smmu: Enable contiguous hints for LPAE page tables
+
+Enable the ARM LPAE contiguous hint for page tables used by ARM SMMU
+v2. The LPAE allocator derives the effective CONT mapping sizes and
+publishes them in the domain page-size bitmap.
+
+Restrict the opt-in to v2 LPAE page tables, leaving SMMUv1 and ARMv7s
+formats unchanged.
+
+Signed-off-by: Vijayanand Jitta <vijayanand.jitta@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261201-iommu_contig_hint-v6-2-674811c372d5@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 8d50a4ad2..9253afea4 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -822,6 +822,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
+ 	if (smmu_domain->pgtbl_quirks)
+ 		pgtbl_cfg.quirks |= smmu_domain->pgtbl_quirks;
+ 
++	if (smmu->version == ARM_SMMU_V2 && fmt != ARM_V7S)
++		pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CONT_HINT;
++
+ 	pgtbl_ops = alloc_io_pgtable_ops(fmt, &pgtbl_cfg, smmu_domain);
+ 	if (!pgtbl_ops) {
+ 		ret = -ENOMEM;

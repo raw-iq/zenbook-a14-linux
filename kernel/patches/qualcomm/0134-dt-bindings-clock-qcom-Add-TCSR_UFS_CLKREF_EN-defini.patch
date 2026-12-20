@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jagadeesh Kona <jagadeesh.kona@oss.qualcomm.com>
+Date: Sat, 5 Sep 2026 00:20:42 +0530
+Subject: [PATCH] dt-bindings: clock: qcom: Add TCSR_UFS_CLKREF_EN definition
+
+UFS and PCIE_4 share the same clkref enable on Glymur. Hence define
+TCSR_UFS_CLKREF_EN as an alias of TCSR_PCIE_4_CLKREF_EN for UFS consumers
+to reference the shared clkref on Qualcomm Glymur platform.
+
+Signed-off-by: Jagadeesh Kona <jagadeesh.kona@oss.qualcomm.com>
+Link: https://patch.msgid.link/20260905-glymur-ufs-clk-changes-v1-1-cdff2c67a8c2@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ include/dt-bindings/clock/qcom,glymur-tcsr.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/include/dt-bindings/clock/qcom,glymur-tcsr.h b/include/dt-bindings/clock/qcom,glymur-tcsr.h
+index 72614226b..f338ab445 100644
+--- a/include/dt-bindings/clock/qcom,glymur-tcsr.h
++++ b/include/dt-bindings/clock/qcom,glymur-tcsr.h
+@@ -20,5 +20,6 @@
+ #define TCSR_USB3_1_CLKREF_EN					10
+ #define TCSR_USB4_1_CLKREF_EN					11
+ #define TCSR_USB4_2_CLKREF_EN					12
++#define TCSR_UFS_CLKREF_EN					TCSR_PCIE_4_CLKREF_EN
+ 
+ #endif

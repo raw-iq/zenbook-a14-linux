@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamal Wadhwa <kamal.wadhwa@oss.qualcomm.com>
+Date: Fri, 9 Oct 2026 17:36:05 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur-crd: Mark L4C regulator as boot-on
+ to save power
+
+On current Glymur Rev-1 boards, the third USB controller and PHY are
+not enabled, so the L4C regulator has no active consumers. The
+regulator node cannot be removed, however, since Rev-2 boards will
+enable the corresponding USB hardware.
+
+This rail may have been left enabled by the bootloader. The RPMH
+regulator driver cannot query real hardware state, so without
+regulator-boot-on the core assumes the rail is already off and never
+issues an explicit disable during late cleanup, leaving it enabled
+indefinitely while unused.
+
+Add regulator-boot-on so the core knows to explicitly disable the
+rail during late cleanup when no consumers are present.
+
+Signed-off-by: Kamal Wadhwa <kamal.wadhwa@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+[ Adapted to "arm64: dts: qcom: Consolidate Glymur CoB power grid": L4C now
+  lives in glymur-cob.dtsi as vreg_l4c1, so mark it boot-on there. ]
+Link: https://patch.msgid.link/20261009-b4-regulator-boot-on-l4c-v1-1-7b76c2b2ea76@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-cob.dtsi | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-cob.dtsi b/arch/arm64/boot/dts/qcom/glymur-cob.dtsi
+index efc1da9f1..5dd4ef0f5 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-cob.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-cob.dtsi
+@@ -100,6 +100,7 @@ vreg_l4c1: ldo4 {
+ 			regulator-min-microvolt = <912000>;
+ 			regulator-max-microvolt = <912000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-boot-on;
+ 		};
+ 	};
+ 

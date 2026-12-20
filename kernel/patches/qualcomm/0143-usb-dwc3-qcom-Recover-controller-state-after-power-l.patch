@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 16:17:22 +0530
+Subject: [PATCH] usb: dwc3: qcom: Recover controller state after power loss in
+ system suspend
+
+On SA8255P, automotive platform requirements call for powering down the
+controller's GDSC and entering VDDmin on the APPS side during system
+suspend. The controller therefore loses all of its state across system
+suspend, regardless of whether wakeup is enabled. Runtime suspend does
+not remove power.
+
+Add a per-compatible flag, power_lost_in_suspend, and use it to recover:
+
+ - Assert and deassert the controller reset on system resume, so the
+   controller starts from a known state. Skip this on runtime resume
+   as the controller keeps its state there.
+ - Set needs_full_reinit, so dwc3 core reinitializes the controller on
+   resume, and xhci_reset_on_resume, so the xHCI host is reset as well.
+ - Return 0 from .prepare, so the PM core does not apply direct_complete
+   to a runtime-suspended device. The system resume callback must always
+   run to reset the controller.
+
+This follows dwc3-imx, which also sets needs_full_reinit because the
+controller loses power across system suspend.
+
+Co-developed-by: Sriram Dash <sriram.dash@oss.qualcomm.com>
+Signed-off-by: Sriram Dash <sriram.dash@oss.qualcomm.com>
+Signed-off-by: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123104727.1539149-8-faisal.hassan@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 47 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 8f5029df7..b7b01c97d 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -68,6 +68,10 @@ struct dwc3_qcom_port {
+ 	enum usb_device_speed	usb2_speed;
+ };
+ 
++struct dwc3_qcom_priv_data {
++	bool power_lost_in_suspend;
++};
++
+ struct dwc3_qcom {
+ 	struct device		*dev;
+ 	void __iomem		*qscratch_base;
+@@ -87,6 +91,12 @@ struct dwc3_qcom {
+ 
+ 	enum usb_role		current_role;
+ 	bool			has_eusb2_phy;
++
++	bool			power_lost_in_suspend;
++};
++
++static const struct dwc3_qcom_priv_data sa8255p_dwc3_qcom_priv_data = {
++	.power_lost_in_suspend	= true,
+ };
+ 
+ #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+@@ -428,6 +438,23 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, pm_message_t msg)
+ 	if (!qcom->is_suspended)
+ 		return 0;
+ 
++	if (qcom->power_lost_in_suspend && !PMSG_IS_AUTO(msg)) {
++		/* Runtime suspend keeps power, so there is no state to recover */
++		ret = reset_control_assert(qcom->resets);
++		if (ret) {
++			dev_err(qcom->dev, "failed to assert resets, err=%d\n", ret);
++			return ret;
++		}
++
++		usleep_range(10, 1000);
++
++		ret = reset_control_deassert(qcom->resets);
++		if (ret) {
++			dev_err(qcom->dev, "failed to deassert resets, err=%d\n", ret);
++			return ret;
++		}
++	}
++
+ 	/*
+ 	 * If a later step fails, the wakeup interrupts stay disarmed, as a
+ 	 * level-triggered wakeup line could otherwise keep firing while the
+@@ -670,6 +697,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	struct dwc3_qcom	*qcom;
+ 	struct resource		res;
+ 	struct resource		*r;
++	const struct dwc3_qcom_priv_data *priv_data;
+ 	int			ret;
+ 	bool			ignore_pipe_clk;
+ 	bool			wakeup_source;
+@@ -681,6 +709,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 
+ 	qcom->dev = &pdev->dev;
+ 
++	priv_data = of_device_get_match_data(dev);
++	if (priv_data)
++		qcom->power_lost_in_suspend = priv_data->power_lost_in_suspend;
++
+ 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
+ 	if (IS_ERR(qcom->resets)) {
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
+@@ -773,6 +805,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	probe_data.res = &res;
+ 	probe_data.ignore_clocks_and_resets = true;
+ 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
++	/* Controller loses power on system suspend, even with wakeup enabled */
++	probe_data.properties.needs_full_reinit = qcom->power_lost_in_suspend;
++	probe_data.properties.xhci_reset_on_resume = qcom->power_lost_in_suspend;
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+@@ -861,6 +896,14 @@ static void dwc3_qcom_complete(struct device *dev)
+ static int dwc3_qcom_prepare(struct device *dev)
+ {
+ 	struct dwc3 *dwc = dev_get_drvdata(dev);
++	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++
++	/*
++	 * Resume must always run to reset the controller, so don't let the
++	 * PM core skip it for a runtime-suspended device (direct_complete).
++	 */
++	if (qcom->power_lost_in_suspend)
++		return 0;
+ 
+ 	return dwc3_pm_prepare(dwc);
+ }
+@@ -905,6 +948,10 @@ static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
+ };
+ 
+ static const struct of_device_id dwc3_qcom_of_match[] = {
++	{
++		.compatible	= "qcom,sa8255p-dwc3",
++		.data		= &sa8255p_dwc3_qcom_priv_data,
++	},
+ 	{ .compatible = "qcom,snps-dwc3" },
+ 	{ }
+ };

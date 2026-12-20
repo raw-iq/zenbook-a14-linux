@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Saurabh Anand <saurabh.anand@oss.qualcomm.com>
+Date: Thu, 21 May 2026 17:30:58 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur: Configure DP endpoints for 2-lane
+ operation
+
+Add explicit data-lanes to the MDSS DP output endpoints to enable
+display port in 2 lanes configuration and disable the mode-switch
+property from the USB QMP PHY node.
+
+Signed-off-by: Saurabh Anand <saurabh.anand@oss.qualcomm.com>
+Link: https://patch.msgid.link/20260521120058.2966709-1-saurabh.anand@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur.dtsi | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 7de66a977..22638ae29 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -2655,7 +2655,6 @@ usb_0_qmpphy: phy@fd5000 {
+ 			#clock-cells = <1>;
+ 			#phy-cells = <1>;
+ 
+-			mode-switch;
+ 			orientation-switch;
+ 
+ 			status = "disabled";
+@@ -2727,7 +2726,6 @@ usb_1_qmpphy: phy@fde000 {
+ 			#clock-cells = <1>;
+ 			#phy-cells = <1>;
+ 
+-			mode-switch;
+ 			orientation-switch;
+ 
+ 			status = "disabled";
+@@ -6147,6 +6145,7 @@ port@1 {
+ 						reg = <1>;
+ 
+ 						mdss_dp0_out: endpoint {
++							data-lanes = <0 1>;
+ 							remote-endpoint = <&usb_dp_qmpphy_dp_in>;
+ 						};
+ 					};
+@@ -6238,6 +6237,7 @@ port@1 {
+ 						reg = <1>;
+ 
+ 						mdss_dp1_out: endpoint {
++							data-lanes = <0 1>;
+ 							remote-endpoint = <&usb_1_qmpphy_dp_in>;
+ 						};
+ 					};

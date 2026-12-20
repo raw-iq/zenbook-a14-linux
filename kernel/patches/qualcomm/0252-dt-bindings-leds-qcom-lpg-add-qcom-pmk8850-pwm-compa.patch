@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 25 Nov 2026 19:52:24 +0000
+Subject: [PATCH] dt-bindings: leds: qcom-lpg: add qcom,pmk8850-pwm compatible
+
+The PMK8850 sleep-clock PMIC on Snapdragon X2 Elite (Mahua) exposes
+the same two-channel LPG/PWM block as PMK8550 and reuses the same
+programming model, so list it with qcom,pmk8550-pwm as a fallback
+compatible.
+
+Used on the Lenovo ThinkPad T14s Gen 7 to drive the eDP backlight
+(EDP_BL/PWMR_BV_PS).
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261125195226.1563577-2-srinivas.kandagatla@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/leds/leds-qcom-lpg.yaml | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/leds/leds-qcom-lpg.yaml b/Documentation/devicetree/bindings/leds/leds-qcom-lpg.yaml
+index 3da0fe532..e018f1f35 100644
+--- a/Documentation/devicetree/bindings/leds/leds-qcom-lpg.yaml
++++ b/Documentation/devicetree/bindings/leds/leds-qcom-lpg.yaml
+@@ -49,6 +49,10 @@ properties:
+           - enum:
+               - qcom,pm8937-pwm
+           - const: qcom,pm8916-pwm
++      - items:
++          - enum:
++              - qcom,pmk8850-pwm
++          - const: qcom,pmk8550-pwm
+ 
+   "#pwm-cells":
+     const: 2

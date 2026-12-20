@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anvesh Jain P <anvesh.p@oss.qualcomm.com>
+Date: Mon, 28 Sep 2026 12:06:37 +0530
+Subject: [PATCH] dt-bindings: embedded-controller: qcom,hamoa-crd-ec: Add
+ thermal sensors
+
+Describe the Hamoa embedded controller as a thermal-sensor provider for
+firmware-reported thermistors. The populated channels are discovered from
+the EC firmware capability response.
+
+Signed-off-by: Anvesh Jain P <anvesh.p@oss.qualcomm.com>
+Link: https://patch.msgid.link/20260928-ec_thermistor_support-v1-1-d9c1bae4cd0d@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../embedded-controller/qcom,hamoa-crd-ec.yaml       | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/embedded-controller/qcom,hamoa-crd-ec.yaml b/Documentation/devicetree/bindings/embedded-controller/qcom,hamoa-crd-ec.yaml
+index aa2338259..6280af952 100644
+--- a/Documentation/devicetree/bindings/embedded-controller/qcom,hamoa-crd-ec.yaml
++++ b/Documentation/devicetree/bindings/embedded-controller/qcom,hamoa-crd-ec.yaml
+@@ -15,6 +15,9 @@ description:
+   EC running on different MCU chips. The EC handles things like fan control,
+   temperature sensors, access to EC internal state changes.
+ 
++allOf:
++  - $ref: /schemas/thermal/thermal-sensor.yaml#
++
+ properties:
+   compatible:
+     oneOf:
+@@ -35,6 +38,14 @@ properties:
+   interrupts:
+     maxItems: 1
+ 
++  "#thermal-sensor-cells":
++    description:
++      The EC exposes up to 7 onboard thermistors (indices 0-6). Which
++      indices are physically populated on a given board is discovered at
++      runtime from EC firmware capabilities; a board may reference any index
++      0-6.
++    const: 1
++
+ required:
+   - compatible
+   - reg
+@@ -52,6 +63,7 @@ examples:
+         embedded-controller@76 {
+             compatible = "qcom,hamoa-crd-ec";
+             reg = <0x76>;
++            #thermal-sensor-cells = <1>;
+ 
+             interrupts-extended = <&tlmm 66 IRQ_TYPE_LEVEL_HIGH>;
+         };

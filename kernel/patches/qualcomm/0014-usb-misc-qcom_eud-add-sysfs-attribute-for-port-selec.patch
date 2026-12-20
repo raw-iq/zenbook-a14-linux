@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elson Serrao <elson.serrao@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 10:28:42 -0800
+Subject: [PATCH] usb: misc: qcom_eud: add sysfs attribute for port selection
+
+EUD can be mapped to either the primary USB port or the secondary USB port
+depending on the value of the EUD_PORT_SEL register. Add a 'port' sysfs
+attribute to allow userspace to select which port EUD should operate on
+and update the ABI documentation. This is needed for systems with dual
+USB ports where EUD needs to be accessible on either port depending on the
+system configuration and use case.
+
+Reviewed-by: Peter Chen <peter.chen@kernel.org>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Tested-by: Gopikrishna Garmidi <gopikrishna.garmidi@oss.qualcomm.com>
+Signed-off-by: Elson Serrao <elson.serrao@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123182847.143892-3-elson.serrao@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/ABI/testing/sysfs-driver-eud | 18 ++++++++++
+ drivers/usb/misc/qcom_eud.c                | 42 ++++++++++++++++++++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/Documentation/ABI/testing/sysfs-driver-eud b/Documentation/ABI/testing/sysfs-driver-eud
+index 2bab0db2d..fb927a003 100644
+--- a/Documentation/ABI/testing/sysfs-driver-eud
++++ b/Documentation/ABI/testing/sysfs-driver-eud
+@@ -7,3 +7,21 @@ Description:
+ 		EUD based on a 1 or a 0 value. By enabling EUD,
+ 		the user is able to activate the mini-usb hub of
+ 		EUD for debug and trace capabilities.
++
++What:		/sys/bus/platform/drivers/qcom_eud/.../port
++Date:		January 2026
++Contact:	Elson Serrao <elson.serrao@oss.qualcomm.com>
++Description:
++		Selects which USB port the Embedded USB Debugger (EUD)
++		is mapped to on platforms providing multiple High-Speed
++		USB ports.
++
++		Valid values:
++		  primary   - Primary USB port
++		  secondary - Secondary USB port
++
++		Writing any other value returns -EINVAL.
++
++		The attribute is writable only while EUD is disabled.
++		Writing it while EUD is enabled returns -EBUSY. Reading
++		the attribute returns the currently selected USB port.
+diff --git a/drivers/usb/misc/qcom_eud.c b/drivers/usb/misc/qcom_eud.c
+index 73f9fac22..3e4647acd 100644
+--- a/drivers/usb/misc/qcom_eud.c
++++ b/drivers/usb/misc/qcom_eud.c
+@@ -23,13 +23,22 @@
+ #define EUD_REG_VBUS_INT_CLR	0x0080
+ #define EUD_REG_CSR_EUD_EN	0x1014
+ #define EUD_REG_SW_ATTACH_DET	0x1018
++#define EUD_REG_PORT_SEL	0x1028
+ #define EUD_REG_EUD_EN2		0x0000
+ 
++#define EUD_MAX_PORTS		2
++
+ #define EUD_ENABLE		BIT(0)
+ #define EUD_INT_PET_EUD		BIT(0)
+ #define EUD_INT_VBUS		BIT(2)
+ #define EUD_INT_SAFE_MODE	BIT(4)
+ #define EUD_INT_ALL		(EUD_INT_VBUS | EUD_INT_SAFE_MODE)
++#define EUD_PORT_SEL_MASK	BIT(0)
++
++static const char * const eud_port_names[] = {
++	"primary",
++	"secondary",
++};
+ 
+ struct eud_chip {
+ 	struct device			*dev;
+@@ -40,6 +49,7 @@ struct eud_chip {
+ 	int				irq;
+ 	bool				enabled;
+ 	bool				usb_attached;
++	u8				port_idx;
+ };
+ 
+ static int enable_eud(struct eud_chip *priv)
+@@ -104,8 +114,38 @@ static ssize_t enable_store(struct device *dev,
+ 
+ static DEVICE_ATTR_RW(enable);
+ 
++static ssize_t port_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct eud_chip *chip = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", eud_port_names[chip->port_idx]);
++}
++
++static ssize_t port_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct eud_chip *chip = dev_get_drvdata(dev);
++	int port;
++
++	port = sysfs_match_string(eud_port_names, buf);
++	if (port < 0)
++		return port;
++
++	/* Port selection must be done before enabling EUD */
++	if (chip->enabled)
++		return -EBUSY;
++
++	writel(port, chip->base + EUD_REG_PORT_SEL);
++	chip->port_idx = port;
++
++	return count;
++}
++
++static DEVICE_ATTR_RW(port);
++
+ static struct attribute *eud_attrs[] = {
+ 	&dev_attr_enable.attr,
++	&dev_attr_port.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(eud);
+@@ -218,6 +258,8 @@ static int eud_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 	chip->mode_mgr = res->start;
+ 
++	chip->port_idx = readl(chip->base + EUD_REG_PORT_SEL) & EUD_PORT_SEL_MASK;
++
+ 	chip->irq = platform_get_irq(pdev, 0);
+ 	if (chip->irq < 0)
+ 		return chip->irq;

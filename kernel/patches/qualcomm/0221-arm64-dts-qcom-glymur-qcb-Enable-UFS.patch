@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pradeep P V K <pradeep.pragallapati@oss.qualcomm.com>
+Date: Wed, 28 Oct 2026 17:54:47 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur-qcb: Enable UFS
+
+Enable UFS for glymur-qcb board.
+
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Signed-off-by: Pradeep P V K <pradeep.pragallapati@oss.qualcomm.com>
+[ Adapted to "arm64: dts: qcom: Commonize glymur-qcb.dts to glymur-qcb.dtsi":
+  the glymur-qcb.dts changes are applied to glymur-qcb.dtsi instead. ]
+[ Adapted to "arm64: dts: qcom: Unify Glymur/Mahua regulator handles":
+  use the new regulator handle names. ]
+Link: https://patch.msgid.link/20261028-glymur_ufs_qcb_enablement-v5-2-09cda5e3bab3@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-qcb.dtsi | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi b/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi
+index 7173ab5bb..b3f0883ea 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-qcb.dtsi
+@@ -472,3 +472,21 @@ bluetooth {
+ 		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
+ 	};
+ };
++
++&ufs_mem_hc {
++	reset-gpios = <&tlmm 250 GPIO_ACTIVE_LOW>;
++
++	vcc-supply = <&vreg_l17b0>;
++	vcc-max-microamp = <1200000>;
++	vccq-supply = <&vreg_l12b0>;
++	vccq-max-microamp = <1200000>;
++
++	status = "okay";
++};
++
++&ufs_mem_phy {
++	vdda-phy-supply = <&vreg_l1c1>;
++	vdda-pll-supply = <&vreg_l4f1>;
++
++	status = "okay";
++};

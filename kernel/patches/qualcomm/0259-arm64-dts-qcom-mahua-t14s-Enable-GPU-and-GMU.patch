@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lukas=20M=C3=A4rdian?= <lukas.maerdian@oss.qualcomm.com>
+Date: Mon, 2 Nov 2026 15:28:12 +0100
+Subject: [PATCH] arm64: dts: qcom: mahua-t14s: Enable GPU and GMU
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The GPU and GMU were disabled when the ThinkPad T14s Gen 7 device tree
+was introduced, as the Adreno X2-85 found in the Mahua SoC was not
+supported yet. Until then, mahua.dtsi inherited the GPU and GMU nodes
+from glymur.dtsi unchanged, describing them as Glymur's larger Adreno
+X2-90, which is not what the Mahua hardware is.
+
+Mahua's own GPU is now described: mahua.dtsi overrides the compatibles
+with "qcom,adreno-44060000" and "qcom,adreno-gmu-x285.0", and the msm
+driver carries a matching Adreno X2-85 entry. With that, the nodes
+work as-is on this laptop, so drop the board-level overrides and let
+them inherit the default enabled status.
+
+Tested on a ThinkPad T14s Gen 7 (LCD): the GPU and GMU bind, the
+gen80100 SQE/AQE/GMU firmware loads (GMU firmware v5.2.38), and Mesa
+26.3.0-rc2 reports "Adreno (TM) X2-85" for both OpenGL 4.6 (freedreno)
+and Vulkan (turnip).
+
+Assisted-by: LLM
+Signed-off-by: Lukas Märdian <lukas.maerdian@oss.qualcomm.com>
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Tested-by: Christopher Obbard <chris.obbard@oss.qualcomm.com>
+Reviewed-by: Akhil P Oommen <akhilpo@oss.qualcomm.com>
+Reviewed-by: Pankaj Patil <pankaj.patil@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261102142812.1353199-1-lukas.maerdian@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts     | 9 ---------
+ 1 file changed, 9 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+index 6c4674964..bad49ba54 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+@@ -445,15 +445,6 @@ vreg_s7f1: smps7 {
+ 	};
+ };
+ 
+-/* GPU/GMU not fully functional yet on this platform. */
+-&gmu {
+-	status = "disabled";
+-};
+-
+-&gpu {
+-	status = "disabled";
+-};
+-
+ &i2c0 {
+ 	clock-frequency = <400000>;
+ 

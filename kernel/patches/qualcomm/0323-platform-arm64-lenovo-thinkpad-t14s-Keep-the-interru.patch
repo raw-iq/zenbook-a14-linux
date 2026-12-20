@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 17:39:25 +0200
+Subject: [PATCH] platform: arm64: lenovo-thinkpad-t14s: Keep the interrupt off
+ while suspended
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The interrupt handler reads the event from the EC over I2C. Nothing
+keeps it from running while the system is suspending or resuming, when
+the I2C controller cannot be used.
+
+On resume the interrupts are enabled again after the noirq phase, while
+runtime PM of the I2C controller stays disabled until its early resume.
+An EC interrupt that is pending by then fails, and so does every further
+one until the controller is back. On the ThinkPad T14s Gen 7 that showed
+up as more than a thousand of these in a few milliseconds when resuming
+from hibernation:
+
+  geni_i2c a84000.i2c: error turning SE resources:-13
+  thinkpad-t14s-ec 7-0028: Failed to read event
+
+Disable the interrupt when suspending and enable it at the end of
+resume, once the EC can be talked to. An event that arrives in between
+is handled then.
+
+Fixes: 60b7ab6ce030 ("platform: arm64: thinkpad-t14s-ec: new driver")
+Cc: stable@vger.kernel.org
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Reviewed-by: Sebastian Reichel <sre@kernel.org>
+Reviewed-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261118-platform-arm64-t14s-ec-irq-suspended-v1-1-635eb3e7325e@oss.qualcomm.com
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Signed-off-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+---
+ drivers/platform/arm64/lenovo-thinkpad-t14s.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/platform/arm64/lenovo-thinkpad-t14s.c b/drivers/platform/arm64/lenovo-thinkpad-t14s.c
+index e4e57f470..8dca04a4e 100644
+--- a/drivers/platform/arm64/lenovo-thinkpad-t14s.c
++++ b/drivers/platform/arm64/lenovo-thinkpad-t14s.c
+@@ -776,6 +776,12 @@ static int t14s_ec_suspend(struct device *dev)
+ {
+ 	struct t14s_ec *ec = dev_get_drvdata(dev);
+ 
++	/*
++	 * The handler needs the I2C controller, which is not available
++	 * again until this device is resumed.
++	 */
++	disable_irq(to_i2c_client(dev)->irq);
++
+ 	led_classdev_suspend(&ec->kbd_backlight);
+ 
+ 	if (ec->variant == &t14s_ec_variant) {
+@@ -807,6 +813,8 @@ static int t14s_ec_resume(struct device *dev)
+ 
+ 	led_classdev_resume(&ec->kbd_backlight);
+ 
++	enable_irq(to_i2c_client(dev)->irq);
++
+ 	return 0;
+ }
+ 

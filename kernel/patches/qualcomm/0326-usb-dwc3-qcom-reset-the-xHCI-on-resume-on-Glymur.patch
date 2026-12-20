@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyler Baker <forcedinductionz@gmail.com>
+Date: Sun, 27 Sep 2026 10:37:28 -0400
+Subject: [PATCH] usb: dwc3: qcom: reset the xHCI on resume on Glymur
+
+The Glymur USB controllers lose their state in s2idle. dwc3 keeps the
+core across system suspend while the controller is a wakeup source, and
+xhci_resume() restores the saved registers, so a controller with a
+device attached writes through a stale address on resume:
+
+  arm-smmu 15000000.iommu: Unhandled context fault: fsr=0x402, iova=0x792c2da4c0, fsynr=0x770010, cbfrsynra=0xda0, cb=11
+  xhci-hcd xhci-hcd.3.auto: WARNING: Host System Error
+  usb usb5-port1: couldn't allocate usb_device
+
+and every device behind it is lost until reboot. Resetting the xHCI on
+resume while the controller stays a wakeup source instead times out:
+
+  xhci-hcd xhci-hcd.3.auto: PM: failed to resume async: error -110
+
+A controller that is powered down cannot wake the system, so do not
+register the Glymur controllers as wakeup sources, and request
+XHCI_RESET_ON_RESUME so the host is reset and its devices re-enumerated.
+
+Signed-off-by: Tyler Baker <forcedinductionz@gmail.com>
+Link: https://github.com/EmbeddedAndroid/linux/commit/12b940c257d0f94bf656240c95b0ad35d15eb9f5
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 9bdfbe5fd..47ae84402 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -906,6 +906,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	bool			ignore_pipe_clk;
+ 	bool			wakeup_source;
+ 	struct phy		*phy;
++	bool			glymur;
+ 
+ 	qcom = devm_kzalloc_obj(&pdev->dev, *qcom);
+ 	if (!qcom)
+@@ -1026,6 +1027,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	/* Controller loses power on system suspend, even with wakeup enabled */
+ 	probe_data.properties.needs_full_reinit = qcom->power_lost_in_suspend;
+ 	probe_data.properties.xhci_reset_on_resume = qcom->power_lost_in_suspend;
++
++	/* Glymur powers the controllers down in s2idle: xHCI state is lost. */
++	glymur = of_device_is_compatible(dev->of_node, "qcom,glymur-dwc3") ||
++		 of_device_is_compatible(dev->of_node, "qcom,glymur-dwc3-mp");
++	if (glymur)
++		probe_data.properties.xhci_reset_on_resume = true;
++
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+@@ -1036,7 +1044,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto remove_core;
+ 
+-	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
++	/* A controller that loses power in s2idle cannot wake the system. */
++	wakeup_source = !glymur &&
++			of_property_read_bool(dev->of_node, "wakeup-source");
+ 	device_init_wakeup(&pdev->dev, wakeup_source);
+ 
+ 	qcom->is_suspended = false;
