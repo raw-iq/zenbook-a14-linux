@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Pettit <jason.pettit@oss.qualcomm.com>
+Date: Sun, 8 Nov 2026 16:15:24 -0800
+Subject: [PATCH] dt-bindings: arm: qcom: add HP OmniBook Ultra 14-kg0xxx
+
+Document compatible for the HP OmniBook Ultra Laptop 14-kg0xxx, a
+Snapdragon X2 Elite (Glymur) laptop.
+
+Acked-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Signed-off-by: Jason Pettit <jason.pettit@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261108-hp-omnibook-v2-v3-1-f489fd0bdf33@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/arm/qcom.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index b5ebee87e..688966ee0 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -89,6 +89,7 @@ properties:
+               - asus,zenbook-a14-ux3407na
+               - asus,zenbook-a16-ux3607oa
+               - hp,elitebook-x-g2q
++              - hp,omnibook-ultra-kg0xxx
+               - lenovo,yoga-slim7x-gen11
+               - qcom,glymur-crd
+               - qcom,glymur-qcb

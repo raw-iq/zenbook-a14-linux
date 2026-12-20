@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 16:17:24 +0530
+Subject: [PATCH] usb: dwc3: qcom: Assert controller reset on remove and probe
+ failure
+
+The controller is taken out of reset at probe, but nothing puts it back
+into reset when the driver is removed or when probe fails after that
+point. The controller is left running when its clocks are gated, and a
+later bind starts from whatever state it was left in.
+
+Assert the reset before disabling the clocks on remove and on the probe
+error path, so the controller is held in reset while unused.
+
+Co-developed-by: Shazad Hussain <shazad.hussain@oss.qualcomm.com>
+Signed-off-by: Shazad Hussain <shazad.hussain@oss.qualcomm.com>
+Co-developed-by: Sriram Dash <sriram.dash@oss.qualcomm.com>
+Signed-off-by: Sriram Dash <sriram.dash@oss.qualcomm.com>
+Signed-off-by: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Reviewed-by: Peter Chen <peter.chen@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123104727.1539149-10-faisal.hassan@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index c32088b25..d85fb5d96 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -836,6 +836,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ remove_core:
+ 	dwc3_core_remove(&qcom->dwc);
+ clk_disable:
++	reset_control_assert(qcom->resets);
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 
+ 	return ret;
+@@ -850,6 +851,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 		return;
+ 
+ 	dwc3_core_remove(&qcom->dwc);
++	reset_control_assert(qcom->resets);
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
+ 	dwc3_qcom_interconnect_exit(qcom);
+ 

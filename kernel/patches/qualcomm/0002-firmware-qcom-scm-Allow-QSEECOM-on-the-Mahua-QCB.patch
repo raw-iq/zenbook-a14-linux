@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gopikrishna Garmidi <gopikrishna.garmidi@oss.qualcomm.com>
+Date: Tue, 27 Oct 2026 17:19:53 +0530
+Subject: [PATCH] firmware: qcom: scm: Allow QSEECOM on the Mahua QCB
+
+Add the Mahua QCB to the QSEECOM allowlist for enabling access to
+efivars and the UEFI bootloader.
+
+Signed-off-by: Gopikrishna Garmidi <gopikrishna.garmidi@oss.qualcomm.com>
+Signed-off-by: Sivansh Gupta <sivansh.gupta@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261027114955.1266499-3-sivansh.gupta@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/firmware/qcom/qcom_scm.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index b1a821d3b..c81fe3483 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2260,6 +2260,7 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
+ 	{ .compatible = "qcom,hamoa-iot-evk" },
+ 	{ .compatible = "qcom,kalambo-crd" },
+ 	{ .compatible = "qcom,mahua-crd" },
++	{ .compatible = "qcom,mahua-qcb" },
+ 	{ .compatible = "qcom,purwa-iot-evk" },
+ 	{ .compatible = "qcom,sc8180x-primus" },
+ 	{ .compatible = "qcom,x1e001de-devkit" },

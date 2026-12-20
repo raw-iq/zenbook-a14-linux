@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 11:35:17 +0200
+Subject: [PATCH] arm64: dts: qcom: mahua-lenovo-thinkpad-t14s-gen7: Describe
+ the Embedded Controller
+
+The ThinkPad T14s Gen 7 has its embedded controller at 0x28 on QUP
+i2c9 (ACPI \_SB.IC10). It uses a different command protocol than the
+Gen 6 one, so describe it with the Gen 7 compatible. Its interrupt is
+GPIO 66, as on the Gen 6, but the firmware describes it as edge
+triggered, active low. Using a level trigger makes the handler fire
+continuously while the EC holds the line low, with no event pending.
+
+This provides the EC hotkeys, LEDs and keyboard backlight.
+
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+[ Adapted: context only, the EC pin state goes after ts0_default (gpio48)
+  and before kybd_default (gpio67). ]
+Link: https://patch.msgid.link/20261123-t14s-gen7-ec-v2-4-3420a6202366@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../mahua-lenovo-thinkpad-t14s-gen7-lcd.dts   | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+index b88832a54..6dd446371 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+@@ -569,6 +569,24 @@ touchscreen@24 {
+ 	};
+ };
+ 
++&i2c9 {
++	clock-frequency = <400000>;
++
++	status = "okay";
++
++	embedded-controller@28 {
++		compatible = "lenovo,thinkpad-t14s-gen7-ec";
++		reg = <0x28>;
++
++		interrupts-extended = <&tlmm 66 IRQ_TYPE_EDGE_FALLING>;
++
++		pinctrl-0 = <&ec_int_n_default>;
++		pinctrl-names = "default";
++
++		wakeup-source;
++	};
++};
++
+ &lpass_vamacro {
+ 	pinctrl-0 = <&dmic01_default>;
+ 	pinctrl-names = "default";
+@@ -821,6 +839,12 @@ reset-n-pins {
+ 		};
+ 	};
+ 
++	ec_int_n_default: ec-int-n-state {
++		pins = "gpio66";
++		function = "gpio";
++		bias-disable;
++	};
++
+ 	kybd_default: kybd-default-state {
+ 		pins = "gpio67";
+ 		function = "gpio";

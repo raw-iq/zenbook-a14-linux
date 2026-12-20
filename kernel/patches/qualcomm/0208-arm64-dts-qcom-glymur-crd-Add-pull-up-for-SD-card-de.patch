@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Monish Chunara <monish.chunara@oss.qualcomm.com>
+Date: Wed, 28 Oct 2026 18:44:20 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur-crd: Add pull-up for SD card detect
+
+The SD card detect signal is active low and requires a defined high
+level when no card is inserted. With the GPIO bias disabled, the
+card-detect input can be left floating and result in spurious
+interrupts.
+
+Enable the internal pull-up on the SD card detect GPIO to keep the
+signal at a defined level when the card is absent and avoid spurious
+card-detect interrupts.
+
+Signed-off-by: Monish Chunara <monish.chunara@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Fixes: 51fe74e44c69 ("arm64: dts: qcom: glymur-crd: Enable SD card")
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261028-gly_spu-v1-1-1b5b4e1f8341@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-crd.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+index 581765ce4..bcfe25364 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+@@ -1254,7 +1254,7 @@ sdc2_card_det_n: sd-card-det-n-state {
+ 		pins = "gpio221";
+ 		function = "gpio";
+ 		drive-strength = <2>;
+-		bias-disable;
++		bias-pull-up;
+ 	};
+ 
+ 	tpad_default: tpad-default-state {

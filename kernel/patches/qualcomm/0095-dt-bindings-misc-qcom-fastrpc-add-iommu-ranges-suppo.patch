@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vinayak Katoch <vinayak.katoch@oss.qualcomm.com>
+Date: Wed, 7 Oct 2026 17:07:48 +0530
+Subject: [PATCH] dt-bindings: misc: qcom,fastrpc: add iommu-ranges support for
+ context bank
+
+The driver uses the presence of iommu-ranges on a context bank node to
+identify it as dedicated for extended IOVA mapping. iommu-ranges lists
+the IOVA ranges the IOMMU allocator may use for that device; any range
+not listed is left unused.
+
+Add iommu-ranges to the compute-cb subnode properties so the DT
+validator accepts it on context bank nodes.
+
+Relax #address-cells to enum: [1, 2] and #size-cells to enum: [0, 2] to
+allow platforms that require 64-bit values in iommu-ranges to pass
+binding validation.
+
+Signed-off-by: Vinayak Katoch <vinayak.katoch@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261007-extended-mapping-v2-1-5dca3aa2c2d3@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+index 6b6ad95d5..979b3cae8 100644
+--- a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
++++ b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+@@ -73,10 +73,10 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/uint32-array
+ 
+   "#address-cells":
+-    const: 1
++    enum: [1, 2]
+ 
+   "#size-cells":
+-    const: 0
++    enum: [0, 2]
+ 
+ patternProperties:
+   "(compute-)?cb@[0-9a-f]+$":
+@@ -98,6 +98,8 @@ patternProperties:
+         minItems: 1
+         maxItems: 10
+ 
++      iommu-ranges: true
++
+       qcom,nsessions:
+         $ref: /schemas/types.yaml#/definitions/uint32
+         default: 1

@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Fri, 4 Dec 2026 11:30:54 +0000
+Subject: [PATCH] ASoC: qcom: audioreach: add live speaker temperature (T0)
+ readback
+
+A calibration needs each speaker's die temperature when R0 is measured,
+so that the R0/T0 pair given back to the DSP is consistent.
+
+Let the machine driver register the speakers' thermal zones in VI
+channel order with audioreach_sp_register_speaker_map(), and expose
+their temperatures in Q6 format as a read-only "Speaker Protection T0"
+control. Record T0 with R0 when a calibration completes. A slot that
+cannot be read reports 0.
+
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Reported-by: kernel test robot <lkp@intel.com>
+Closes: https://lore.kernel.org/oe-kbuild-all/202611231947.lq10qE2P-lkp@intel.com/
+Link: https://patch.msgid.link/20261204113101.1141644-19-srinivas.kandagatla@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 132 +++++++++++++++++++++++-------
+ sound/soc/qcom/qdsp6/audioreach.h |   5 ++
+ sound/soc/qcom/qdsp6/q6apm-dai.c  |   7 ++
+ sound/soc/qcom/qdsp6/topology.c   |  41 ++++++++++
+ 4 files changed, 156 insertions(+), 29 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 5d459fcb5..9d3eb8174 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -2,9 +2,11 @@
+ // Copyright (c) 2020, Linaro Limited
+ 
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/apr.h>
++#include <linux/thermal.h>
+ #include <linux/workqueue.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dai.h>
+@@ -44,6 +46,13 @@ struct sp_vi_r0t0_cfg {
+ static struct sp_vi_r0t0_cfg sp_vi_r0t0_cfg;
+ static DEFINE_MUTEX(sp_vi_r0t0_cfg_lock);
+ 
++/* Speakers' thermal zones in VI channel order, set by the machine driver */
++static struct {
++	struct thermal_zone_device	*tz[MAX_SP_VI_SPEAKERS];
++	unsigned int			 num;
++} sp_speaker_map;
++static DEFINE_MUTEX(sp_speaker_map_lock);
++
+ /* SubGraph Config */
+ struct apm_sub_graph_data {
+ 	struct apm_sub_graph_cfg sub_graph_cfg;
+@@ -1605,6 +1614,61 @@ void audioreach_get_sp_vi_r0t0(long *vals, unsigned int count)
+ 	}
+ }
+ 
++int audioreach_sp_register_speaker_map(struct thermal_zone_device * const *tzs,
++				       unsigned int num)
++{
++	unsigned int i;
++
++	if (num > MAX_SP_VI_SPEAKERS)
++		return -EINVAL;
++
++	guard(mutex)(&sp_speaker_map_lock);
++
++	for (i = 0; i < num; i++)
++		sp_speaker_map.tz[i] = tzs[i];
++	for (; i < MAX_SP_VI_SPEAKERS; i++)
++		sp_speaker_map.tz[i] = NULL;
++	sp_speaker_map.num = num;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(audioreach_sp_register_speaker_map);
++
++/*
++ * Read each speaker's T0 in Q6 (degC * 64), 0 if its zone cannot be read.
++ * Returns the number of slots read, or -EAGAIN if any registered slot came
++ * back unreadable (e.g. the PA was on, so TADC was off). A partial reading
++ * must not be cached as a valid calibration reference.
++ */
++int audioreach_get_sp_vi_t0(long *vals, unsigned int count)
++{
++	unsigned int i, n;
++	bool any_failed = false;
++
++	guard(mutex)(&sp_speaker_map_lock);
++
++	n = min(count, sp_speaker_map.num);
++	for (i = 0; i < n; i++) {
++		int mdeg;
++
++		if (sp_speaker_map.tz[i] &&
++		    !thermal_zone_get_temp(sp_speaker_map.tz[i], &mdeg)) {
++			vals[i] = div_s64((s64)mdeg * 64, 1000);
++		} else {
++			vals[i] = 0;
++			any_failed = true;
++		}
++	}
++	for (; i < count; i++)
++		vals[i] = 0;
++
++	if (any_failed)
++		return -EAGAIN;
++
++	return n;
++}
++EXPORT_SYMBOL_GPL(audioreach_get_sp_vi_t0);
++
+ int audioreach_set_sp_vi_r0t0(struct device *dev, const long *vals, unsigned int count)
+ {
+ 	struct sp_vi_r0t0_cfg new = {};
+@@ -1670,6 +1734,7 @@ void audioreach_vi_calibration_event(struct device *dev,
+ 				     const struct event_id_vi_per_spkr_calibration *cali,
+ 				     u32 num_ch)
+ {
++	long t0_live[MAX_SP_VI_SPEAKERS];
+ 	bool decisive = true;
+ 	bool success = true;
+ 	unsigned int i;
+@@ -1730,12 +1795,28 @@ void audioreach_vi_calibration_event(struct device *dev,
+ 			 i, r0_int, r0_frac, sp_vi_r0.r0_cali_q24[i]);
+ 	}
+ 
+-	/* Only a run where every speaker succeeded gives a usable R0/T0 set */
++	/*
++	 * Only a run where every speaker succeeded gives a usable R0/T0 set.
++	 * The DSP reports only R0, so pair it with the speakers' last T0
++	 * reading. If any zone was unreadable (e.g. PA still on), skip the
++	 * cache: a 0 degC Q6 would be stored as a valid calibration ref.
++	 */
+ 	if (success) {
+-		guard(mutex)(&sp_vi_r0t0_cfg_lock);
+-		sp_vi_r0t0_cfg.num_ch = num_ch;
+-		for (i = 0; i < num_ch; i++)
+-			sp_vi_r0t0_cfg.r0_cali_q24[i] = cali->cali_param[i].r0_cali_q24;
++		int t0_rc = audioreach_get_sp_vi_t0(t0_live, num_ch);
++
++		if (t0_rc < 0) {
++			dev_warn(dev,
++				 "VI calibration: T0 unreadable, not caching R0/T0 (%d)\n",
++				 t0_rc);
++			success = false;
++		} else {
++			guard(mutex)(&sp_vi_r0t0_cfg_lock);
++			sp_vi_r0t0_cfg.num_ch = num_ch;
++			for (i = 0; i < num_ch; i++) {
++				sp_vi_r0t0_cfg.r0_cali_q24[i] = cali->cali_param[i].r0_cali_q24;
++				sp_vi_r0t0_cfg.t0_cali_q6[i] = (s16)t0_live[i];
++			}
++		}
+ 	}
+ 
+ 	dev_info(dev, "VI calibration complete: %s\n", success ? "success" : "failed");
+@@ -1820,11 +1901,8 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 		audioreach_arm_vi_calibration();
+ 
+ 		rc = audioreach_register_events(graph, module);
+-		if (rc) {
+-			audioreach_sp_finish_calibration();
+-			audioreach_sp_disarm_vi();
++		if (rc)
+ 			return rc;
+-		}
+ 	}
+ 
+ 	op_sz = APM_SP_VI_OP_MODE_CFG_PSIZE(num_speakers);
+@@ -1888,26 +1966,23 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	if (rc)
+ 		return rc;
+ 
+-	if (mode == PARAM_ID_SP_VI_OP_MODE_NORMAL) {
++	if (sp_operation_mode == PARAM_ID_SP_VI_OP_MODE_NORMAL) {
+ 		struct apm_module_sp_th_vi_r0t0_cfg *r0t0_cfg;
+-		struct sp_vi_r0t0_cfg snap;
+ 		int r0t0_sz;
+ 
+-		/* Snapshot the cache so q6apm_send_cmd_sync runs with no locks held */
+-		scoped_guard(mutex, &sp_vi_r0t0_cfg_lock)
+-			snap = sp_vi_r0t0_cfg;
++		guard(mutex)(&sp_vi_r0t0_cfg_lock);
+ 
+-		if (!snap.num_ch)
++		if (!sp_vi_r0t0_cfg.num_ch)
+ 			return 0;
+ 
+-		if (snap.num_ch != num_speakers) {
++		if (sp_vi_r0t0_cfg.num_ch != num_speakers) {
+ 			dev_err(graph->dev,
+ 				"SP R0T0 is for %u speakers, graph has %u\n",
+-				snap.num_ch, num_speakers);
++				sp_vi_r0t0_cfg.num_ch, num_speakers);
+ 			return -EINVAL;
+ 		}
+ 
+-		r0t0_sz = APM_SP_TH_VI_R0T0_CFG_PSIZE(snap.num_ch);
++		r0t0_sz = APM_SP_TH_VI_R0T0_CFG_PSIZE(sp_vi_r0t0_cfg.num_ch);
+ 		pkt = audioreach_alloc_apm_cmd_pkt(r0t0_sz, APM_CMD_SET_CFG, 0);
+ 		if (IS_ERR(pkt))
+ 			return PTR_ERR(pkt);
+@@ -1921,10 +1996,10 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 		param_data->param_id = PARAM_ID_SP_TH_VI_R0T0_CFG;
+ 		param_data->param_size = r0t0_sz - APM_MODULE_PARAM_DATA_SIZE;
+ 
+-		r0t0_cfg->cfg.num_ch = snap.num_ch;
+-		for (i = 0; i < snap.num_ch; i++) {
+-			r0t0_cfg->cfg.r0t0_cfg[i].r0_cali_q24 = snap.r0_cali_q24[i];
+-			r0t0_cfg->cfg.r0t0_cfg[i].t0_cali_q6 = snap.t0_cali_q6[i];
++		r0t0_cfg->cfg.num_ch = sp_vi_r0t0_cfg.num_ch;
++		for (i = 0; i < sp_vi_r0t0_cfg.num_ch; i++) {
++			r0t0_cfg->cfg.r0t0_cfg[i].r0_cali_q24 = sp_vi_r0t0_cfg.r0_cali_q24[i];
++			r0t0_cfg->cfg.r0t0_cfg[i].t0_cali_q6 = sp_vi_r0t0_cfg.t0_cali_q6[i];
+ 			r0t0_cfg->cfg.r0t0_cfg[i].reserved = 0;
+ 		}
+ 
+@@ -1939,16 +2014,16 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 
+ 		/* Protection is now active on the DSP */
+ 		dev_info(graph->dev, "SP active in Normal mode (%u channels)\n",
+-			 snap.num_ch);
+-		for (i = 0; i < snap.num_ch; i++) {
++			 sp_vi_r0t0_cfg.num_ch);
++		for (i = 0; i < sp_vi_r0t0_cfg.num_ch; i++) {
+ 			int r0_int, r0_frac;
+ 
+-			r0_int = sp_vi_q24_to_int_frac(snap.r0_cali_q24[i], &r0_frac);
++			r0_int = sp_vi_q24_to_int_frac(sp_vi_r0t0_cfg.r0_cali_q24[i], &r0_frac);
+ 			dev_info(graph->dev,
+ 				 "  SP ch%u: R0 %d.%03d ohms, T0 %d.%03d degC\n",
+ 				 i, r0_int, r0_frac,
+-				 snap.t0_cali_q6[i] / 64,
+-				 abs((snap.t0_cali_q6[i] % 64) * 1000 / 64));
++				 sp_vi_r0t0_cfg.t0_cali_q6[i] / 64,
++				 abs((sp_vi_r0t0_cfg.t0_cali_q6[i] % 64) * 1000 / 64));
+ 		}
+ 	}
+ 
+@@ -2179,8 +2254,7 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 
+ 		break;
+ 	case MODULE_ID_SPEAKER_PROTECTION_VI:
+-		rc = audioreach_speaker_protection_vi(graph, module, cfg,
+-						      READ_ONCE(sp_operation_mode));
++		rc = audioreach_speaker_protection_vi(graph, module, cfg);
+ 		if (!rc)
+ 			rc = audioreach_speaker_protection_vi_static_cfg(graph, module);
+ 		if (!rc)
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index aaed04e76..1bcc43785 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -8,6 +8,7 @@
+ #include <sound/soc.h>
+ struct q6apm;
+ struct q6apm_graph;
++struct thermal_zone_device;
+ 
+ /* Module IDs */
+ #define MODULE_ID_WR_SHARED_MEM_EP	0x07001000
+@@ -1137,6 +1138,10 @@ u32 audioreach_get_sp_operation_mode(void);
+ int audioreach_trigger_sp_calibration(void);
+ void audioreach_get_sp_vi_r0t0(long *vals, unsigned int count);
+ int audioreach_set_sp_vi_r0t0(struct device *dev, const long *vals, unsigned int count);
++int audioreach_sp_register_speaker_map(struct thermal_zone_device * const *tzs,
++				       unsigned int num);
++int audioreach_get_sp_vi_t0(long *vals, unsigned int count);
++int audioreach_add_sp_telemetry_controls(struct snd_soc_component *component);
+ void audioreach_vi_calibration_event(struct device *dev,
+ 				     const struct event_id_vi_per_spkr_calibration *cali,
+ 				     u32 num_ch);
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 9a5d6f5c7..acf41f429 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -20,6 +20,7 @@
+ #include <sound/soc-dapm.h>
+ #include <asm/div64.h>
+ #include <asm/dma.h>
++#include "audioreach.h"
+ #include "q6apm.h"
+ 
+ #define DRV_NAME "q6apm-dai"
+@@ -1176,8 +1177,14 @@ static const struct snd_compress_ops q6apm_dai_compress_ops = {
+ 	.copy		= q6apm_compr_copy,
+ };
+ 
++static int q6apm_dai_component_probe(struct snd_soc_component *component)
++{
++	return audioreach_add_sp_telemetry_controls(component);
++}
++
+ static const struct snd_soc_component_driver q6apm_fe_dai_component = {
+ 	.name		= DRV_NAME,
++	.probe		= q6apm_dai_component_probe,
+ 	.open		= q6apm_dai_open,
+ 	.close		= q6apm_dai_close,
+ 	.prepare	= q6apm_dai_prepare,
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index f9a3e9cf4..a8fdd73cd 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -1527,6 +1527,47 @@ static int audioreach_put_sp_r0t0(struct snd_kcontrol *kcontrol,
+ 	return 1;
+ }
+ 
++/* Live T0 per speaker in Q6 (degC * 64), 0 if it cannot be read */
++static int audioreach_info_sp_t0(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = MAX_SP_VI_SPEAKERS;
++	uinfo->value.integer.min = S32_MIN;
++	uinfo->value.integer.max = S32_MAX;
++
++	return 0;
++}
++
++static int audioreach_get_sp_t0(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_value *ucontrol)
++{
++	audioreach_get_sp_vi_t0(ucontrol->value.integer.value,
++				MAX_SP_VI_SPEAKERS);
++
++	return 0;
++}
++
++static const struct snd_kcontrol_new audioreach_sp_telemetry_controls[] = {
++	{
++		.iface	= SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name	= "Speaker Protection T0",
++		.access	= SNDRV_CTL_ELEM_ACCESS_READ |
++			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
++		.info	= audioreach_info_sp_t0,
++		.get	= audioreach_get_sp_t0,
++	},
++};
++
++/* Kept apart from the topology SP controls, so FEs have them without it */
++int audioreach_add_sp_telemetry_controls(struct snd_soc_component *component)
++{
++	return snd_soc_add_component_controls(component,
++					      audioreach_sp_telemetry_controls,
++					      ARRAY_SIZE(audioreach_sp_telemetry_controls));
++}
++EXPORT_SYMBOL_GPL(audioreach_add_sp_telemetry_controls);
++
+ static int audioreach_control_load_mix(struct snd_soc_component *scomp,
+ 				       struct snd_ar_control *scontrol,
+ 				       struct snd_kcontrol_new *kc,

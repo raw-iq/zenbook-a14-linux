@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 16:17:26 +0530
+Subject: [PATCH] usb: dwc3: qcom: Enable VBUS override at probe for default
+ peripheral role
+
+When the controller is in OTG mode with usb-role-switch and
+role-switch-default-mode set to peripheral, the role notifier never sees
+a transition at probe, so the QSCRATCH VBUS override is not programmed
+and the device never gets a session-valid indication.
+
+Enable the VBUS override once at probe, after the initial role has been
+determined, whenever that role is USB_ROLE_DEVICE. This also covers the
+dr_mode = "peripheral" case, which previously programmed the override on
+its own.
+
+Validated on SA8255P with an HS host attached: 20 unbind/bind and 20
+suspend/resume iterations completed with no failures.
+
+Signed-off-by: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Reviewed-by: Krishna Kurapati <krishna.kurapati@oss.qualcomm.com>
+Reviewed-by: Peter Chen <peter.chen@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123104727.1539149-12-faisal.hassan@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 66fc79f7d..9a3c5995b 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -997,7 +997,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 		qcom->current_role = USB_ROLE_HOST;
+ 	} else if (qcom->mode == USB_DR_MODE_PERIPHERAL) {
+ 		qcom->current_role = USB_ROLE_DEVICE;
+-		dwc3_qcom_vbus_override_enable(qcom, true);
+ 	} else {
+ 		if ((device_property_read_bool(dev, "usb-role-switch")) &&
+ 		    (usb_get_role_switch_default_mode(dev) == USB_DR_MODE_HOST))
+@@ -1006,6 +1005,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 			qcom->current_role = USB_ROLE_DEVICE;
+ 	}
+ 
++	/* Force the VBUS valid indication to the PHYs in device mode */
++	if (qcom->current_role == USB_ROLE_DEVICE)
++		dwc3_qcom_vbus_override_enable(qcom, true);
++
+ 	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
+ 
+ 	qcom->dwc.dev = dev;

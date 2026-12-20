@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+Date: Fri, 20 Nov 2026 16:05:15 +0530
+Subject: [PATCH] iommu/of: Make OF_IOMMU depend on OF_ADDRESS
+
+Currently, the OF_IOMMU code is built when OF and IOMMU_API are enabled.
+However, the code also uses OF address parsing helpers, which are only
+available when OF_ADDRESS is enabled. Since this dependency is not
+expressed in Kconfig, when OF_ADDRESS is disabled the code relies on
+CONFIG_OF_ADDRESS guards and a __maybe_unused annotation to avoid
+compilation issues.
+
+The only architecture supporting OF without OF_ADDRESS is SPARC, which
+does not use OF_IOMMU. Therefore, make the OF_IOMMU code depend on
+OF_ADDRESS so that it is built only when the required address parsing
+support is available, avoiding the CONFIG_OF_ADDRESS guards and
+__maybe_unused annotation in the code. No functional change is intended.
+
+Suggested-by: Rob Herring <robh@kernel.org>
+Reviewed-by: Krzysztof Kozlowski <krzk@kernel.org>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261120-add_iommu_ranges-v8-3-d90486973b73@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/iommu/Kconfig    | 2 +-
+ drivers/iommu/of_iommu.c | 4 +---
+ 2 files changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/iommu/Kconfig b/drivers/iommu/Kconfig
+index 85a8d7fdf..c1e97bd88 100644
+--- a/drivers/iommu/Kconfig
++++ b/drivers/iommu/Kconfig
+@@ -147,7 +147,7 @@ endchoice
+ 
+ config OF_IOMMU
+ 	def_bool y
+-	depends on OF && IOMMU_API
++	depends on OF_ADDRESS && IOMMU_API
+ 
+ # IOMMU-agnostic DMA-mapping layer
+ config IOMMU_DMA
+diff --git a/drivers/iommu/of_iommu.c b/drivers/iommu/of_iommu.c
+index 5c266511d..6675fc900 100644
+--- a/drivers/iommu/of_iommu.c
++++ b/drivers/iommu/of_iommu.c
+@@ -167,7 +167,7 @@ int of_iommu_configure(struct device *dev, struct device_node *master_np,
+ 	return err;
+ }
+ 
+-static enum iommu_resv_type __maybe_unused
++static enum iommu_resv_type
+ iommu_resv_region_get_type(struct device *dev,
+ 			   struct resource *phys,
+ 			   phys_addr_t start, resource_size_t length)
+@@ -203,7 +203,6 @@ iommu_resv_region_get_type(struct device *dev,
+  */
+ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
+ {
+-#if IS_ENABLED(CONFIG_OF_ADDRESS)
+ 	struct of_phandle_iterator it;
+ 	int err;
+ 
+@@ -265,6 +264,5 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
+ 			}
+ 		}
+ 	}
+-#endif
+ }
+ EXPORT_SYMBOL(of_iommu_get_resv_regions);

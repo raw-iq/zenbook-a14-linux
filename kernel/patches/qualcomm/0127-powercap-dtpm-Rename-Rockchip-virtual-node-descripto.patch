@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Lezcano <daniel.lezcano@oss.qualcomm.com>
+Date: Tue, 3 Nov 2026 05:48:19 +0100
+Subject: [PATCH] powercap: dtpm: Rename Rockchip virtual node descriptor
+
+The virtual DTPM node descriptor is named after the RK3399 even though
+it does not contain any SoC-specific information.
+
+Rename it to rockchip_virtual so it can be reused by other Rockchip SoC
+hierarchies.
+
+No functional change intended.
+
+Signed-off-by: Daniel Lezcano <daniel.lezcano@oss.qualcomm.com>
+Reviewed-by: Lukasz Luba <lukasz.luba@arm.com>
+Reviewed-by: Heiko Stuebner <heiko@sntech.de>
+Link: https://patch.msgid.link/d58bc47b95fad310cb506ca01b59cbc54f0d8c75.1793666444.git.daniel.lezcano@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/soc/rockchip/dtpm.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/rockchip/dtpm.c b/drivers/soc/rockchip/dtpm.c
+index 222d9098c..5ae006806 100644
+--- a/drivers/soc/rockchip/dtpm.c
++++ b/drivers/soc/rockchip/dtpm.c
+@@ -11,7 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ 
+-static struct dtpm_node rk3399_virtual = {
++static struct dtpm_node rockchip_virtual = {
+ 	.type = DTPM_NODE_VIRTUAL,
+ };
+ 
+@@ -33,12 +33,12 @@ static struct dtpm_node rk3399_gpu = {
+ static struct powercap_node rk3399_nodes[] __initdata = {
+ 	[0] = {
+ 		.name = "rk3399",
+-		.data = &rk3399_virtual,
++		.data = &rockchip_virtual,
+ 	},
+ 	[1] = {
+ 		.name = "package",
+ 		.parent = &rk3399_nodes[0],
+-		.data = &rk3399_virtual,
++		.data = &rockchip_virtual,
+ 	},
+ 	[2] = {
+ 		.name = "cpu0-cpufreq",

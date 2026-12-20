@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Liviu Nicoara <lnicoara@thinkoid.org>
+Date: Sun, 11 Oct 2026 16:41:25 -0400
+Subject: [PATCH] arm64: dts: qcom: x1e80100-dell-xps13-9345: add the front
+ camera
+
+Describe the OV02C10 front camera on CCI1 bus 1 at 0x36, fed by MCLK4
+at 19.2 MHz into CSIPHY4 over two D-PHY lanes at 400 MHz, the only
+link frequency the ov02c10 driver offers.
+
+The wiring comes from the Windows driver store. CAMF_RES_QRD.bin
+switches a single rail, GPIO 91, before releasing reset on GPIO 237;
+GPIOs 235 and 236 are muxed to aon_cci there, the CCI1 bus 1 pins, not
+rail enables. The sensor's avdd is PM8550 LDO7 at 2.8 V, which the
+firmware leaves on, so no resource file votes for it; the module
+regulates its own dvdd from the rails it is given, and the supply is
+named as on the Inspiron 14 Plus. The CSI PHY file votes LDO1_C at
+1.2 V and LDO2_C at 0.88 V for the PHYs, which is vdda-1p2 and
+vdda-0p9 here, as on the Inspiron 14 Plus. MCLK drive strength is
+2 mA, as CAMP_RES_QRD.bin programs GPIO 100, and tested streaming.
+
+The module sits upside down in the lid: with both sensor flips on, the
+picture is upright and unmirrored, so rotation is 180.
+
+The white camera indicator on GPIO 110 becomes the sensor's privacy LED,
+so the V4L2 core lights it while the sensor streams and takes it away
+from sysfs; the comment waiting for a "camera on" trigger goes, and
+panic-indicator stays, as on the X13s.
+
+Assisted-by: LLM
+Signed-off-by: Liviu Nicoara <lnicoara@thinkoid.org>
+Link: https://patch.msgid.link/20261011204125.8357-1-lnicoara@thinkoid.org
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../dts/qcom/x1e80100-dell-xps13-9345.dts     | 120 +++++++++++++++++-
+ 1 file changed, 118 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-dell-xps13-9345.dts b/arch/arm64/boot/dts/qcom/x1e80100-dell-xps13-9345.dts
+index fd1a2c53b..dd5b4a58e 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-dell-xps13-9345.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-dell-xps13-9345.dts
+@@ -10,6 +10,8 @@
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
++#include <dt-bindings/media/video-interfaces.h>
++#include <dt-bindings/media/video-interface-devices.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ 
+ #include "hamoa.dtsi"
+@@ -107,14 +109,13 @@ leds {
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&cam_indicator_en>;
+ 
+-		led-camera-indicator {
++		privacy_led: led-camera-indicator {
+ 			label = "white:camera-indicator";
+ 			function = LED_FUNCTION_INDICATOR;
+ 			color = <LED_COLOR_ID_WHITE>;
+ 			gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
+ 			linux,default-trigger = "none";
+ 			default-state = "off";
+-			/* Reuse as a panic indicator until we get a "camera on" trigger */
+ 			panic-indicator;
+ 		};
+ 	};
+@@ -256,6 +257,20 @@ platform {
+ 		};
+ 	};
+ 
++	vreg_cam_1p8: regulator-cam-1p8 {
++		compatible = "regulator-fixed";
++
++		regulator-name = "VREG_CAM_1P8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++
++		gpio = <&tlmm 91 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++
++		pinctrl-0 = <&cam_ldo_en>;
++		pinctrl-names = "default";
++	};
++
+ 	vreg_edp_3p3: regulator-edp-3p3 {
+ 		compatible = "regulator-fixed";
+ 
+@@ -548,6 +563,13 @@ vreg_l6b_1p8: ldo6 {
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
++		vreg_l7b_2p8: ldo7 {
++			regulator-name = "vreg_l7b_2p8";
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
+ 		vreg_l8b_3p0: ldo8 {
+ 			regulator-name = "vreg_l8b_3p0";
+ 			regulator-min-microvolt = <3072000>;
+@@ -793,6 +815,76 @@ vreg_l3j_0p8: ldo3 {
+ 	};
+ };
+ 
++&camss {
++	status = "okay";
++};
++
++&camss_csiphy4_in_port {
++	camss_csiphy4_inep: endpoint {
++		data-lanes = <1 2>;
++		remote-endpoint = <&csiphy4_out_ep>;
++	};
++};
++
++&cci1 {
++	status = "okay";
++};
++
++&cci1_i2c1 {
++	camera@36 {
++		compatible = "ovti,ov02c10";
++		reg = <0x36>;
++
++		reset-gpios = <&tlmm 237 GPIO_ACTIVE_LOW>;
++		pinctrl-0 = <&cam_rgb_default>;
++		pinctrl-names = "default";
++
++		clocks = <&camcc CAM_CC_MCLK4_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++		/* upside down in the lid; both sensor flips give an upright, unmirrored image */
++		rotation = <180>;
++
++		leds = <&privacy_led>;
++		led-names = "privacy";
++
++		avdd-supply = <&vreg_l7b_2p8>;
++		dvdd-supply = <&vreg_l7b_2p8>;
++		dovdd-supply = <&vreg_cam_1p8>;
++
++		port {
++			ov02c10_ep: endpoint {
++				data-lanes = <1 2>;
++				link-frequencies = /bits/ 64 <400000000>;
++				remote-endpoint = <&csiphy4_in_ep>;
++			};
++		};
++	};
++};
++
++&csiphy4 {
++	vdda-0p9-supply = <&vreg_l2c_0p8>;
++	vdda-1p2-supply = <&vreg_l1c_1p2>;
++
++	status = "okay";
++};
++
++&csiphy4_in_port {
++	csiphy4_in_ep: endpoint {
++		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++		data-lanes = <1 2>;
++		remote-endpoint = <&ov02c10_ep>;
++	};
++};
++
++&csiphy4_out_port {
++	csiphy4_out_ep: endpoint {
++		remote-endpoint = <&camss_csiphy4_inep>;
++	};
++};
++
+ &gpu {
+ 	status = "okay";
+ };
+@@ -1383,6 +1475,30 @@ ec_int_n_default: ec-int-n-state {
+ 		bias-disable;
+ 	};
+ 
++	cam_ldo_en: cam-ldo-en-state {
++		pins = "gpio91";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_rgb_default: cam-rgb-default-state {
++		/* 2 mA streams; the sibling X1E boards use 16 */
++		mclk-pins {
++			pins = "gpio100";
++			function = "cam_aon";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		reset-n-pins {
++			pins = "gpio237";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
+ 	edp_bl_en: edp-bl-en-state {
+ 		pins = "gpio74";
+ 		function = "gpio";

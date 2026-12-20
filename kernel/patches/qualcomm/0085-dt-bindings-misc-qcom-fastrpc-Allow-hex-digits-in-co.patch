@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ekansh Gupta <ekansh.gupta@oss.qualcomm.com>
+Date: Fri, 16 Oct 2026 12:06:46 +0530
+Subject: [PATCH] dt-bindings: misc: qcom,fastrpc: Allow hex digits in
+ compute-cb node names
+
+The patternProperties key for compute-cb subnodes used [0-9]* which
+only matches decimal digits. However, per DTS convention, node unit
+addresses must be the lowercase hexadecimal representation of the reg
+value. For compute-cb nodes with reg values >= 10 (e.g. 12, 13, 14),
+the correct node names are compute-cb@c, compute-cb@d, compute-cb@e
+respectively, which are not matched by the current pattern.
+
+Extend the pattern to [0-9a-f]+ to allow lowercase hex digits, making
+it consistent with DTS unit address conventions. Also change * to +
+to require at least one digit in the unit address.
+
+Reviewed-by: Mukesh Ojha <mukesh.ojha@oss.qualcomm.com>
+Acked-by: Rob Herring (Arm) <robh@kernel.org>
+Signed-off-by: Ekansh Gupta <ekansh.gupta@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261016-glymur-dtfix-v5-1-f56a8b94b4a9@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+index 49d2a5e8b..d9444f452 100644
+--- a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
++++ b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
+@@ -79,7 +79,7 @@ properties:
+     const: 0
+ 
+ patternProperties:
+-  "(compute-)?cb@[0-9]*$":
++  "(compute-)?cb@[0-9a-f]+$":
+     type: object
+ 
+     description: >

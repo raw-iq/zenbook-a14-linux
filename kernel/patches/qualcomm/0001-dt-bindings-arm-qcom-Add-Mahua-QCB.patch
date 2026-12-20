@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gopikrishna Garmidi <gopikrishna.garmidi@oss.qualcomm.com>
+Date: Tue, 27 Oct 2026 17:19:52 +0530
+Subject: [PATCH] dt-bindings: arm: qcom: Add Mahua QCB
+
+Document the Mahua QCB (Qualcomm Compute Board) board id, an open
+form-factor Mahua board intended for compute bring-up and power/signal
+measurement.
+
+Signed-off-by: Gopikrishna Garmidi <gopikrishna.garmidi@oss.qualcomm.com>
+Signed-off-by: Sivansh Gupta <sivansh.gupta@oss.qualcomm.com>
+Acked-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261027114955.1266499-2-sivansh.gupta@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ Documentation/devicetree/bindings/arm/qcom.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index 121ca557c..933a2361b 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -192,6 +192,7 @@ properties:
+       - items:
+           - enum:
+               - qcom,mahua-crd
++              - qcom,mahua-qcb
+           - const: qcom,mahua
+ 
+       - items:

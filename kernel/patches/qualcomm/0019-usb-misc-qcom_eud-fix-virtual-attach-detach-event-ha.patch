@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elson Serrao <elson.serrao@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 10:28:47 -0800
+Subject: [PATCH] usb: misc: qcom_eud: fix virtual attach/detach event handling
+
+EUD provides virtual USB attach/detach events to simulate cable
+plug/unplug while maintaining the physical debug connection. However,
+the current implementation incorrectly sets the USB role to HOST on
+virtual detach, which doesn't represent the disconnected state.
+
+Fix the virtual detach handling by setting the USB role to NONE
+instead of HOST, correctly representing the disconnected state.
+
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Reviewed-by: Peter Chen <peter.chen@kernel.org>
+Tested-by: Gopikrishna Garmidi <gopikrishna.garmidi@oss.qualcomm.com>
+Signed-off-by: Elson Serrao <elson.serrao@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123182847.143892-8-elson.serrao@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/usb/misc/qcom_eud.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/misc/qcom_eud.c b/drivers/usb/misc/qcom_eud.c
+index b434b0447..eba2ace4f 100644
+--- a/drivers/usb/misc/qcom_eud.c
++++ b/drivers/usb/misc/qcom_eud.c
+@@ -313,10 +313,26 @@ static irqreturn_t handle_eud_irq_thread(int irq, void *data)
+ 	path = chip->paths[chip->port_idx];
+ 
+ 	if (chip->enabled && path->curr_role == USB_ROLE_DEVICE) {
++		/*
++		 * EUD virtual attach/detach event handling for low power debugging:
++		 *
++		 * When EUD is enabled in debug mode, the device remains physically
++		 * connected to the PC throughout the debug session, keeping the USB
++		 * controller active. This prevents testing of low power scenarios that
++		 * require USB disconnection.
++		 *
++		 * EUD solves this by providing virtual USB attach/detach events while
++		 * maintaining the physical connection. These events are triggered from
++		 * the Host PC via the enumerated EUD control interface and delivered
++		 * to the EUD driver as interrupts.
++		 *
++		 * These notifications are forwarded to the USB controller through role
++		 * switch framework.
++		 */
+ 		if (chip->usb_attached)
+ 			ret = usb_role_switch_set_role(path->controller_sw, USB_ROLE_DEVICE);
+ 		else
+-			ret = usb_role_switch_set_role(path->controller_sw, USB_ROLE_HOST);
++			ret = usb_role_switch_set_role(path->controller_sw, USB_ROLE_NONE);
+ 		if (ret)
+ 			dev_err(chip->dev, "failed to set role switch\n");
+ 	}

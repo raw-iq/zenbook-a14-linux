@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rob Clark <robin.clark@oss.qualcomm.com>
+Date: Fri, 30 Oct 2026 14:32:47 -0700
+Subject: [PATCH] drm/msm: Convert map helper to use dma-address
+
+Now that we have everything unified in one path, switch over to using
+dma addresses for setting up the mapping.  This avoids issues with
+CONFIG_DMABUF_DEBUG stripping the pages from the sgt.
+
+Tested-by: Jianfeng Liu <liujianfeng1994@gmail.com> # x1e78100 (Acer SFA14-11), v7.3-rc5 + this series, CONFIG_DMABUF_DEBUG=y
+Signed-off-by: Rob Clark <robin.clark@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261030213251.55365-6-robin.clark@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/gpu/drm/msm/msm_iommu.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_iommu.c b/drivers/gpu/drm/msm/msm_iommu.c
+index 479e5450a..c2950d32c 100644
+--- a/drivers/gpu/drm/msm/msm_iommu.c
++++ b/drivers/gpu/drm/msm/msm_iommu.c
+@@ -153,9 +153,9 @@ __do_map(unsigned long pgsize_bitmap, u64 iova, struct sg_table *sgt, size_t off
+ 	u64 addr = iova;
+ 	unsigned int i;
+ 
+-	for_each_sgtable_sg (sgt, sg, i) {
+-		size_t size = sg->length;
+-		phys_addr_t phys = sg_phys(sg);
++	for_each_sgtable_dma_sg (sgt, sg, i) {
++		size_t size = sg_dma_len(sg);
++		phys_addr_t phys = sg_dma_address(sg);
+ 
+ 		if (!len)
+ 			break;

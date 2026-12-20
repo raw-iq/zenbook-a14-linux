@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 17:23:43 +0100
+Subject: [PATCH] arm64: dts: qcom: x1e78100-lenovo-thinkpad-t14s: Fix
+ touchscreen power on
+
+When the i2c-hid driver is builtin the touchscreen on the ThinkPad T14s
+fails to probe at boot. When the driver is builtin the touchscreen gets
+probed immediately after being taken out of reset. At this point
+the touchscreen is not ready to talk on the I2C bus yet, causing
+the probe to fail.
+
+The touchscreen on this laptop needs a delay of 200ms (taken from ACPI
+power-sequences) before it will accept I2C transfers.
+
+Add a post-power-on-delay-ms = 200 property to the touchscreen DT node
+to fix this.
+
+Fixes: 7d1cbe2f4985 ("arm64: dts: qcom: Add X1E78100 ThinkPad T14s Gen 6")
+Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261118162343.16197-1-johannes.goede@oss.qualcomm.com
+---
+ arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi b/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi
+index df10952e3..b3baeba94 100644
+--- a/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi
++++ b/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi
+@@ -1272,6 +1272,7 @@ touchscreen@10 {
+ 		reg = <0x10>;
+ 
+ 		hid-descr-addr = <0x1>;
++		post-power-on-delay-ms = <200>;
+ 		interrupts-extended = <&tlmm 51 IRQ_TYPE_LEVEL_LOW>;
+ 
+ 		vdd-supply = <&vreg_misc_3p3>;

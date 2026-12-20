@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mohammad Rafi Shaik <mohammad.rafi.shaik@oss.qualcomm.com>
+Date: Tue, 22 Sep 2026 15:45:50 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur-crd: Enable DMIC4 and DMIC5 on CRD
+
+Add the LPASS LPI pinctrl state for the third DMIC clock line, which
+drives DMIC4 and DMIC5.
+
+CRD has additional digital microphones connected to this clock line, so
+reference the new pinctrl state from the VA macro and route the
+microphone bias supply to DMIC4 and DMIC5 to make them usable.
+
+Signed-off-by: Mohammad Rafi Shaik <mohammad.rafi.shaik@oss.qualcomm.com>
+Link: https://patch.msgid.link/20260922101550.2216689-1-mohammad.rafi.shaik@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-crd.dtsi |  6 ++++--
+ arch/arm64/boot/dts/qcom/glymur.dtsi     | 16 ++++++++++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+index 54ec14d9c..ddb5d622e 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+@@ -241,7 +241,9 @@ sound {
+ 				"VA DMIC0", "vdd-micb",
+ 				"VA DMIC1", "vdd-micb",
+ 				"VA DMIC2", "vdd-micb",
+-				"VA DMIC3", "vdd-micb";
++				"VA DMIC3", "vdd-micb",
++				"VA DMIC4", "vdd-micb",
++				"VA DMIC5", "vdd-micb";
+ 
+ 		wsa-dai-link {
+ 			link-name = "WSA Playback";
+@@ -645,7 +647,7 @@ touchscreen@38 {
+ };
+ 
+ &lpass_vamacro {
+-	pinctrl-0 = <&dmic01_default>, <&dmic23_default>;
++	pinctrl-0 = <&dmic01_default>, <&dmic23_default>, <&dmic45_default>;
+ 	pinctrl-names = "default";
+ 	qcom,dmic-sample-rate = <4800000>;
+ };
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 80d1b0703..99cac87c4 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -4812,6 +4812,22 @@ data-pins {
+ 				};
+ 			};
+ 
++			dmic45_default: dmic45-default-state {
++				clk-pins {
++					pins = "gpio17";
++					function = "dmic4_clk";
++					drive-strength = <8>;
++					output-high;
++				};
++
++				data-pins {
++					pins = "gpio18";
++					function = "dmic4_data";
++					drive-strength = <8>;
++					input-enable;
++				};
++			};
++
+ 			wsa_swr_active: wsa-swr-active-state {
+ 				clk-pins {
+ 					pins = "gpio10";

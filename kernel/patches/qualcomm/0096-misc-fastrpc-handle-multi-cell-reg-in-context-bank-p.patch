@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vinayak Katoch <vinayak.katoch@oss.qualcomm.com>
+Date: Wed, 7 Oct 2026 17:07:49 +0530
+Subject: [PATCH] misc: fastrpc: handle multi-cell reg in context bank probe
+
+Platforms that use #address-cells = <2> on the fastrpc node encode the
+context bank number in cell[1] of the reg property rather than cell[0].
+Reading cell[0] on such platforms yields 0 for every context bank,
+causing all sessions to share SID 0 and corrupting IOVA address
+construction.
+
+Use of_property_read_u32_index() with of_n_addr_cells() - 1 as the
+index so the correct cell is read regardless of the parent address cell
+width.
+
+Signed-off-by: Vinayak Katoch <vinayak.katoch@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261007-extended-mapping-v2-2-5dca3aa2c2d3@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/misc/fastrpc.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 1dcc8602a..c9888c51d 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2475,7 +2475,8 @@ static int fastrpc_cb_init(struct platform_device *pdev)
+ 	if (!cctx)
+ 		return -EINVAL;
+ 
+-	if (of_property_read_u32(dev->of_node, "reg", &sid))
++	if (of_property_read_u32_index(dev->of_node, "reg",
++				       of_n_addr_cells(dev->of_node) - 1, &sid))
+ 		dev_info(dev, "FastRPC Session ID not specified in DT\n");
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);

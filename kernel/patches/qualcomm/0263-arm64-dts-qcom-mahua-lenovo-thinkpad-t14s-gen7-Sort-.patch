@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 11:35:16 +0200
+Subject: [PATCH] arm64: dts: qcom: mahua-lenovo-thinkpad-t14s-gen7: Sort the
+ TLMM states by pin number
+
+The TLMM pin states of the T14s Gen 7 are ordered by node name, while
+Qualcomm board files order them by the GPIO they configure. Sort them
+by pin number so that new states have an obvious place to go.
+
+No functional change.
+
+[ Adapted: this tree already has the touchscreen pin state (ts0_default),
+  which is sorted by pin number along with the others. ]
+Link: https://patch.msgid.link/20261123-t14s-gen7-ec-v2-3-3420a6202366@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../mahua-lenovo-thinkpad-t14s-gen7-lcd.dts   | 108 +++++++++---------
+ 1 file changed, 54 insertions(+), 54 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+index a57d466ad..b88832a54 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+@@ -784,6 +784,12 @@ &tlmm {
+ 			       <44 4>,  /* TPM */
+ 			       <139 1>; /* TZ trigger */
+ 
++	tpad_default: tpad-default-state {
++		pins = "gpio3";
++		function = "gpio";
++		bias-disable;
++	};
++
+ 	edp_bl_en: edp-bl-en-state {
+ 		pins = "gpio18";
+ 		function = "gpio";
+@@ -798,6 +804,29 @@ edp_bl_reg_en: edp-bl-reg-en-state {
+ 		bias-disable;
+ 	};
+ 
++	ts0_default: ts0-default-state {
++		int-n-pins {
++			pins = "gpio51";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-up;
++		};
++
++		reset-n-pins {
++			pins = "gpio48";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++			output-high;
++		};
++	};
++
++	kybd_default: kybd-default-state {
++		pins = "gpio67";
++		function = "gpio";
++		bias-disable;
++	};
++
+ 	edp_reg_en: edp-reg-en-state {
+ 		pins = "gpio70";
+ 		function = "gpio";
+@@ -805,21 +834,29 @@ edp_reg_en: edp-reg-en-state {
+ 		bias-disable;
+ 	};
+ 
+-	edp0_hpd_default: edp0-hpd-default-state {
+-		pins = "gpio119";
+-		function = "edp0_hot";
++	hall_int_n_default: hall-int-n-state {
++		pins = "gpio92";
++		function = "gpio";
+ 		bias-disable;
+ 	};
+ 
+-	hall_int_n_default: hall-int-n-state {
+-		pins = "gpio92";
++	wcn_sw_en: wcn-sw-en-state {
++		pins = "gpio94";
+ 		function = "gpio";
++		drive-strength = <2>;
+ 		bias-disable;
+ 	};
+ 
+-	kybd_default: kybd-default-state {
+-		pins = "gpio67";
++	wcn_wlan_bt_en: wcn-wlan-bt-en-state {
++		pins = "gpio116", "gpio117";
+ 		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	edp0_hpd_default: edp0-hpd-default-state {
++		pins = "gpio119";
++		function = "edp0_hot";
+ 		bias-disable;
+ 	};
+ 
+@@ -846,87 +883,50 @@ wake-n-pins {
+ 		};
+ 	};
+ 
+-	pcie5_default: pcie5-default-state {
++	pcie6_default: pcie6-default-state {
+ 		clkreq-n-pins {
+-			pins = "gpio153";
+-			function = "pcie5_clk_req_n";
++			pins = "gpio150";
++			function = "pcie6_clk_req_n";
+ 			drive-strength = <2>;
+ 			bias-pull-up;
+ 		};
+ 
+ 		perst-n-pins {
+-			pins = "gpio152";
++			pins = "gpio149";
+ 			function = "gpio";
+ 			drive-strength = <2>;
+ 			bias-disable;
+ 		};
+ 
+ 		wake-n-pins {
+-			pins = "gpio154";
++			pins = "gpio151";
+ 			function = "gpio";
+ 			drive-strength = <2>;
+ 			bias-pull-up;
+ 		};
+ 	};
+ 
+-	pcie6_default: pcie6-default-state {
++	pcie5_default: pcie5-default-state {
+ 		clkreq-n-pins {
+-			pins = "gpio150";
+-			function = "pcie6_clk_req_n";
++			pins = "gpio153";
++			function = "pcie5_clk_req_n";
+ 			drive-strength = <2>;
+ 			bias-pull-up;
+ 		};
+ 
+ 		perst-n-pins {
+-			pins = "gpio149";
++			pins = "gpio152";
+ 			function = "gpio";
+ 			drive-strength = <2>;
+ 			bias-disable;
+ 		};
+ 
+ 		wake-n-pins {
+-			pins = "gpio151";
+-			function = "gpio";
+-			drive-strength = <2>;
+-			bias-pull-up;
+-		};
+-	};
+-
+-	tpad_default: tpad-default-state {
+-		pins = "gpio3";
+-		function = "gpio";
+-		bias-disable;
+-	};
+-
+-	ts0_default: ts0-default-state {
+-		int-n-pins {
+-			pins = "gpio51";
++			pins = "gpio154";
+ 			function = "gpio";
+ 			drive-strength = <2>;
+ 			bias-pull-up;
+ 		};
+-
+-		reset-n-pins {
+-			pins = "gpio48";
+-			function = "gpio";
+-			drive-strength = <2>;
+-			bias-disable;
+-			output-high;
+-		};
+-	};
+-
+-	wcn_wlan_bt_en: wcn-wlan-bt-en-state {
+-		pins = "gpio116", "gpio117";
+-		function = "gpio";
+-		drive-strength = <2>;
+-		bias-disable;
+-	};
+-
+-	wcn_sw_en: wcn-sw-en-state {
+-		pins = "gpio94";
+-		function = "gpio";
+-		drive-strength = <2>;
+-		bias-disable;
+ 	};
+ 
+ 	wwan_reg_en: wwan-reg-en-state {

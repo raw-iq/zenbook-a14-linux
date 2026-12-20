@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jie Gan <jie.gan@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 15:01:43 +0800
+Subject: [PATCH] dt-bindings: arm: coresight-tnoc: Allow
+ arm,primecell-periphid
+
+Reference /schemas/arm/primecell.yaml and switch to
+unevaluatedProperties so that the TNOC device accepts the common primecell
+properties, including "arm,primecell-periphid", as the other CoreSight
+devices do.
+
+Signed-off-by: Jie Gan <jie.gan@oss.qualcomm.com>
+Reviewed-by: Rob Herring (Arm) <robh@kernel.org>
+Acked-by: Suzuki K Poulose <suzuki.poulose@arm.com>
+Link: https://patch.msgid.link/20261118-fix-tracenoc-probe-v1-1-0298dc5f05ac@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../devicetree/bindings/arm/qcom,coresight-tnoc.yaml         | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml b/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml
+index 371471244..99ff8d30f 100644
+--- a/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom,coresight-tnoc.yaml
+@@ -78,7 +78,10 @@ required:
+   - in-ports
+   - out-ports
+ 
+-additionalProperties: false
++allOf:
++  - $ref: /schemas/arm/primecell.yaml#
++
++unevaluatedProperties: false
+ 
+ examples:
+   - |

@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Date: Wed, 4 Nov 2026 22:00:37 +0200
+Subject: [PATCH] phy: qcom: uniphy-pcie-28lp: Rename the local PHY type
+ enumerators
+
+The driver defines its own enum qcom_uniphy_pcie_type with the
+enumerators PHY_TYPE_PCIE, PHY_TYPE_PCIE_GEN2 and PHY_TYPE_PCIE_GEN3.
+PHY_TYPE_PCIE is also a macro in <dt-bindings/phy/phy.h>, so as soon as
+<linux/phy/phy.h> pulls that header in, as done by "include: linux: phy:
+Add phy attribute "type" and associated helpers", the enumerator gets
+macro-expanded and the build fails:
+
+  include/dt-bindings/phy/phy.h:15:33: error: expected identifier before numeric constant
+     15 | #define PHY_TYPE_PCIE           2
+
+Prefix the driver-local enumerators with QCOM_UNIPHY_PCIE_ to avoid the
+clash. The values are unchanged, so there is no functional change.
+
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/phy/qualcomm/phy-qcom-uniphy-pcie-28lp.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-uniphy-pcie-28lp.c b/drivers/phy/qualcomm/phy-qcom-uniphy-pcie-28lp.c
+index ef8709ff0..6731a30c0 100644
+--- a/drivers/phy/qualcomm/phy-qcom-uniphy-pcie-28lp.c
++++ b/drivers/phy/qualcomm/phy-qcom-uniphy-pcie-28lp.c
+@@ -44,9 +44,9 @@
+ #define PHY_CFG_GEN3_ALIGN_HOLDOFF_TIME		0x3e8
+ 
+ enum qcom_uniphy_pcie_type {
+-	PHY_TYPE_PCIE = 1,
+-	PHY_TYPE_PCIE_GEN2,
+-	PHY_TYPE_PCIE_GEN3,
++	QCOM_UNIPHY_PCIE_TYPE_PCIE = 1,
++	QCOM_UNIPHY_PCIE_TYPE_PCIE_GEN2,
++	QCOM_UNIPHY_PCIE_TYPE_PCIE_GEN3,
+ };
+ 
+ struct qcom_uniphy_pcie_regs {
+@@ -124,7 +124,7 @@ static const struct qcom_uniphy_pcie_regs ipq5332_regs[] = {
+ 
+ static const struct qcom_uniphy_pcie_data ipq5018_data = {
+ 	.lane_offset	= 0x800,
+-	.phy_type	= PHY_TYPE_PCIE_GEN2,
++	.phy_type	= QCOM_UNIPHY_PCIE_TYPE_PCIE_GEN2,
+ 	.init_seq	= ipq5018_regs,
+ 	.init_seq_num	= ARRAY_SIZE(ipq5018_regs),
+ 	.pipe_clk_rate	= 125 * MEGA,
+@@ -132,7 +132,7 @@ static const struct qcom_uniphy_pcie_data ipq5018_data = {
+ 
+ static const struct qcom_uniphy_pcie_data ipq5332_data = {
+ 	.lane_offset	= 0x800,
+-	.phy_type	= PHY_TYPE_PCIE_GEN3,
++	.phy_type	= QCOM_UNIPHY_PCIE_TYPE_PCIE_GEN3,
+ 	.init_seq	= ipq5332_regs,
+ 	.init_seq_num	= ARRAY_SIZE(ipq5332_regs),
+ 	.pipe_clk_rate	= 250 * MEGA,

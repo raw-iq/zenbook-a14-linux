@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Date: Wed, 25 Nov 2026 19:52:26 +0000
+Subject: [PATCH] arm64: dts: qcom: mahua-t14s: wire backlight through pmk8850
+ pwm
+
+Move TLMM 18 (EDP_BL_EN) out of the panel node into a pwm-backlight
+node and wire real brightness control through the pmk8850 PWMR output
+(EDP_BL/PWMR_BV_PS on the schematic).
+
+panel-edp was asserting EDP_BL_EN before eDP link training, turning the
+backlight on ahead of video. With a dedicated backlight node the
+framework toggles EDP_BL_EN after the link is up; TLMM 18 remains the
+LED-driver enable, now gated correctly.
+
+The panel takes only its 3.3 V logic supply and references the
+backlight via a phandle. Brightness drives the LPG/PWM channel on
+pmk8850 routed out via pmk8850_gpios gpio5 (func3).
+
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Tested-by: Luke Macken <luke@phorex.org>
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261125195226.1563577-4-srinivas.kandagatla@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ .../mahua-lenovo-thinkpad-t14s-gen7-lcd.dts   | 26 ++++++++++++++++---
+ arch/arm64/boot/dts/qcom/pmk8850.dtsi         |  3 ---
+ 2 files changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+index 27a30c4db..339f4dfe2 100644
+--- a/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
++++ b/arch/arm64/boot/dts/qcom/mahua-lenovo-thinkpad-t14s-gen7-lcd.dts
+@@ -156,6 +156,16 @@ vreg_edp_bl: regulator-edp-bl {
+ 		regulator-always-on;
+ 	};
+ 
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pmk8850_pwm 0 4266537>;
++		enable-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
++		power-supply = <&vreg_edp_bl>;
++
++		pinctrl-0 = <&edp_bl_en>, <&edp_bl_pwm>;
++		pinctrl-names = "default";
++	};
++
+ 	vreg_misc_3p3: regulator-misc-3p3 {
+ 		compatible = "regulator-fixed";
+ 
+@@ -573,11 +583,8 @@ &mdss_dp3 {
+ 	aux-bus {
+ 		panel {
+ 			compatible = "edp-panel";
+-			enable-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+ 			power-supply = <&vreg_edp_3p3>;
+-
+-			pinctrl-0 = <&edp_bl_en>;
+-			pinctrl-names = "default";
++			backlight = <&backlight>;
+ 
+ 			port {
+ 				edp_panel_in: endpoint {
+@@ -690,6 +697,17 @@ misc_3p3_reg_en: misc-3p3-reg-en-state {
+ 	};
+ };
+ 
++&pmk8850_gpios {
++	edp_bl_pwm: edp-bl-pwm-state {
++		pins = "gpio5";
++		function = "func3";
++	};
++};
++
++&pmk8850_pwm {
++	status = "okay";
++};
++
+ &pmk8850_rtc {
+ 	qcom,no-alarm;
+ };
+diff --git a/arch/arm64/boot/dts/qcom/pmk8850.dtsi b/arch/arm64/boot/dts/qcom/pmk8850.dtsi
+index 1ad0178b5..df4fa2a83 100644
+--- a/arch/arm64/boot/dts/qcom/pmk8850.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmk8850.dtsi
+@@ -94,9 +94,6 @@ reboot_reason: reboot-reason@48 {
+ 
+ 		pmk8850_pwm: pwm {
+ 			compatible = "qcom,pmk8850-pwm", "qcom,pmk8550-pwm";
+-
+-			#address-cells = <1>;
+-			#size-cells = <0>;
+ 			#pwm-cells = <2>;
+ 
+ 			status = "disabled";

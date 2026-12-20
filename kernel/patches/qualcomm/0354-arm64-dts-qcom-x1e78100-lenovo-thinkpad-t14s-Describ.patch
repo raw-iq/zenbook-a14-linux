@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Manivannan Sadhasivam <manivannan.sadhasivam@oss.qualcomm.com>
+Date: Tue, 4 Nov 2025 23:49:34 +0530
+Subject: [PATCH] arm64: dts: qcom: x1e78100-lenovo-thinkpad-t14s: Describe the
+ PCIe M.2 Key M connector
+
+This platform has the PCIe M.2 Mechanical Key M connector to connect the
+SSDs over the PCIe interface. Hence, describe the connector node and link
+it with the PCIe 6 Root Port node.
+
+Signed-off-by: Manivannan Sadhasivam <manivannan.sadhasivam@oss.qualcomm.com>
+---
+ .../qcom/x1e78100-lenovo-thinkpad-t14s.dtsi   | 32 +++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi b/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi
+index b3baeba94..d310548db 100644
+--- a/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi
++++ b/arch/arm64/boot/dts/qcom/x1e78100-lenovo-thinkpad-t14s.dtsi
+@@ -509,6 +509,28 @@ platform {
+ 		};
+ 	};
+ 
++	connector {
++		compatible = "pcie-m2-m-connector";
++		vpcie3v3-supply = <&vreg_nvme>;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				reg = <0>;
++
++				m2_pcie_ep: endpoint@0 {
++					reg = <0>;
++					remote-endpoint = <&pcie6a_port0_ep>;
++				};
++			};
++		};
++	};
++
+ 	thermal-zones {
+ 		/* Sensor in the charger area. */
+ 		charger-thermal {
+@@ -1413,8 +1435,6 @@ &pcie5_port0 {
+ };
+ 
+ &pcie6a {
+-	vddpe-3v3-supply = <&vreg_nvme>;
+-
+ 	pinctrl-0 = <&pcie6a_default>;
+ 	pinctrl-names = "default";
+ 
+@@ -1429,8 +1449,16 @@ &pcie6a_phy {
+ };
+ 
+ &pcie6a_port0 {
++	compatible = "pciclass,0604";
++
+ 	reset-gpios = <&tlmm 152 GPIO_ACTIVE_LOW>;
+ 	wake-gpios = <&tlmm 154 GPIO_ACTIVE_LOW>;
++
++	port {
++		pcie6a_port0_ep: endpoint {
++			remote-endpoint = <&m2_pcie_ep>;
++		};
++	};
+ };
+ 
+ &pm8550_gpios {

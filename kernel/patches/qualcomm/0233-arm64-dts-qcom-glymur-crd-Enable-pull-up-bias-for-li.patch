@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pankaj Patil <pankaj.patil@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 23:52:40 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur-crd: Enable pull-up bias for lid
+ sensor
+
+Hall-effect sensor on Glymur CRD has a 10k ohm pull-up resistor
+Fix the hall-int-n-state node to enable the pull-up bias
+
+Fixes: 627aab9bfe03 ("arm64: dts: qcom: glymur-crd: Enable LID sensor")
+Signed-off-by: Pankaj Patil <pankaj.patil@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261118-lid_pull_up_fix-v1-1-4bb84dc70067@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-crd.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+index bcfe25364..f47afc4e8 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+@@ -1134,7 +1134,7 @@ edp_reg_en: edp-reg-en-state {
+ 	hall_int_n_default: hall-int-n-state {
+ 		pins = "gpio92";
+ 		function = "gpio";
+-		bias-disable;
++		bias-pull-up;
+ 	};
+ 
+ 	ec_int_n_default: ec-int-n-state {

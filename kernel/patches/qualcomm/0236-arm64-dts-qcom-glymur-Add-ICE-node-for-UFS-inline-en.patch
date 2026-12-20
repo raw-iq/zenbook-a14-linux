@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wenjia Zhang <wenjia.zhang@oss.qualcomm.com>
+Date: Wed, 18 Nov 2026 17:08:54 +0800
+Subject: [PATCH] arm64: dts: qcom: glymur: Add ICE node for UFS inline
+ encryption
+
+Add the Inline Crypto Engine (ICE) device node to describe the
+hardware-accelerated inline encryption for UFS storage on the
+Glymur QCB board.
+
+Signed-off-by: Wenjia Zhang <wenjia.zhang@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+Reviewed-by: Kuldeep Singh <kuldeep.singh@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261118-glymur_ufs_ice-v2-2-7ef4556eea15@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur.dtsi | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index d82a4e564..b5eeefe18 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -4554,6 +4554,8 @@ &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+ 			phys = <&ufs_mem_phy>;
+ 			phy-names = "ufsphy";
+ 
++			qcom,ice = <&ice>;
++
+ 			#reset-cells = <1>;
+ 
+ 			status = "disabled";
+@@ -4599,6 +4601,17 @@ opp-403000000 {
+ 			};
+ 		};
+ 
++		ice: crypto@1d88000 {
++			compatible = "qcom,glymur-inline-crypto-engine",
++				     "qcom,inline-crypto-engine";
++			reg = <0x0 0x01d88000 0x0 0x18000>;
++			clocks = <&gcc GCC_UFS_PHY_ICE_CORE_CLK>,
++				 <&gcc GCC_UFS_PHY_AHB_CLK>;
++			clock-names = "core",
++				      "iface";
++			power-domains = <&gcc GCC_UFS_PHY_GDSC>;
++		};
++
+ 		cryptobam: dma-controller@1dc4000 {
+ 			compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+ 			reg = <0x0 0x01dc4000 0x0 0x28000>;

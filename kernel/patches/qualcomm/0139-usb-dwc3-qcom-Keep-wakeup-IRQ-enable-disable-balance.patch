@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 16:17:18 +0530
+Subject: [PATCH] usb: dwc3: qcom: Keep wakeup IRQ enable/disable balanced on
+ failed resume
+
+dwc3_qcom_resume() disables the wakeup interrupts before enabling the
+clocks. If clk_bulk_prepare_enable() fails, it returns with them
+disabled. The next suspend returns early on is_suspended without
+re-enabling them, and the next resume disables them again, so every
+failed resume leaves the disable depth one level deeper and host-mode
+wakeup is lost for good.
+
+Re-enabling them on the error path is not safe either: the
+level-triggered ss_phy interrupt can stay asserted, and the handler
+can't make progress while the controller is not resumed, so it would
+fire continuously.
+
+Track whether the wakeup interrupts are armed and make enabling and
+disabling them idempotent. A failed resume now leaves them disarmed and
+balanced, and the next suspend arms them again.
+
+Signed-off-by: Faisal Hassan <faisal.hassan@oss.qualcomm.com>
+Reviewed-by: Krishna Kurapati <krishna.kurapati@oss.qualcomm.com>
+Reviewed-by: Peter Chen <peter.chen@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261123104727.1539149-4-faisal.hassan@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ drivers/usb/dwc3/dwc3-qcom.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index 0b52e86bf..8f5029df7 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -81,6 +81,7 @@ struct dwc3_qcom {
+ 	enum usb_dr_mode	mode;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
++	bool			wakeup_irqs_armed;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ 
+@@ -344,16 +345,26 @@ static void dwc3_qcom_disable_interrupts(struct dwc3_qcom *qcom)
+ {
+ 	int i;
+ 
++	if (!qcom->wakeup_irqs_armed)
++		return;
++
+ 	for (i = 0; i < qcom->num_ports; i++)
+ 		dwc3_qcom_disable_port_interrupts(qcom, i);
++
++	qcom->wakeup_irqs_armed = false;
+ }
+ 
+ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ {
+ 	int i;
+ 
++	if (qcom->wakeup_irqs_armed)
++		return;
++
+ 	for (i = 0; i < qcom->num_ports; i++)
+ 		dwc3_qcom_enable_port_interrupts(qcom, i);
++
++	qcom->wakeup_irqs_armed = true;
+ }
+ 
+ /*
+@@ -417,6 +428,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, pm_message_t msg)
+ 	if (!qcom->is_suspended)
+ 		return 0;
+ 
++	/*
++	 * If a later step fails, the wakeup interrupts stay disarmed, as a
++	 * level-triggered wakeup line could otherwise keep firing while the
++	 * controller can't be resumed.
++	 */
+ 	if (dwc3_qcom_is_host(qcom) && wakeup)
+ 		dwc3_qcom_disable_interrupts(qcom);
+ 

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pankaj Patil <pankaj.patil@oss.qualcomm.com>
+Date: Tue, 5 May 2026 19:07:27 +0530
+Subject: [PATCH] arm64: dts: qcom: glymur: Add psci reboot-mode edl
+
+Add PSCI SYSTEM_RESET2 reboot-modes for glymur to be invoked by the psci
+reboot-mode driver.
+
+The following modes are defined:
+- edl: reboot into emergency download mode for image loading via
+the Firehose protocol.
+
+Support for these modes is dependent on the psci firmware
+
+Signed-off-by: Pankaj Patil <pankaj.patil@oss.qualcomm.com>
+Link: https://patch.msgid.link/20260505-glymur_reboot_mode-v1-1-59fe3e9a6868@oss.qualcomm.com
+Signed-off-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+---
+ arch/arm64/boot/dts/qcom/glymur-crd.dtsi | 6 ++++++
+ arch/arm64/boot/dts/qcom/glymur.dtsi     | 2 +-
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+index 2637ad419..c603176a3 100644
+--- a/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur-crd.dtsi
+@@ -1095,6 +1095,12 @@ &remoteproc_soccp {
+ 			"qcom/glymur/soccp_dtb.mbn";
+ };
+ 
++&psci {
++	reboot-mode {
++		mode-edl = <0x80000000 0x1>;
++	};
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = <4 4>, /* EC TZ Secure I3C */
+ 			       <10 2>, /* OOB UART */
+diff --git a/arch/arm64/boot/dts/qcom/glymur.dtsi b/arch/arm64/boot/dts/qcom/glymur.dtsi
+index 22638ae29..ca5ca912e 100644
+--- a/arch/arm64/boot/dts/qcom/glymur.dtsi
++++ b/arch/arm64/boot/dts/qcom/glymur.dtsi
+@@ -460,7 +460,7 @@ pmu {
+ 		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_LOW>;
+ 	};
+ 
+-	psci {
++	psci: psci {
+ 		compatible = "arm,psci-1.0";
+ 		method = "smc";
+ 
