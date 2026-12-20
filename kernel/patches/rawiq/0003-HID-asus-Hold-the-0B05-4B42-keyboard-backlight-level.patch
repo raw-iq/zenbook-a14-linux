@@ -25,7 +25,7 @@ Local A14 patch.
  1 file changed, 12 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/hid/hid-asus.c b/drivers/hid/hid-asus.c
-index d7b044b3a..4d2ddded8 100644
+index 4f5749c9b..82f0317cd 100644
 --- a/drivers/hid/hid-asus.c
 +++ b/drivers/hid/hid-asus.c
 @@ -102,6 +102,7 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
@@ -36,7 +36,7 @@ index d7b044b3a..4d2ddded8 100644
  
  #define I2C_KEYBOARD_QUIRKS			(QUIRK_FIX_NOTEBOOK_REPORT | \
  						 QUIRK_NO_INIT_REPORTS | \
-@@ -1632,6 +1633,15 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
+@@ -1642,6 +1643,15 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
  		(asus_kbd_register_leds(hdev)))
  		hid_warn(hdev, "Failed to initialize backlight.\n");
  
@@ -52,7 +52,7 @@ index d7b044b3a..4d2ddded8 100644
  	/*
  	 * For ROG keyboards, skip rename for consistency and ->input check as
  	 * some devices do not have inputs.
-@@ -1802,7 +1812,8 @@ static const struct hid_device_id asus_devices[] = {
+@@ -1812,7 +1822,8 @@ static const struct hid_device_id asus_devices[] = {
  		USB_DEVICE_ID_ASUSTEK_I2C_KEYBOARD), I2C_KEYBOARD_QUIRKS},
  	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
  		USB_DEVICE_ID_ASUSTEK_I2C_ZENBOOK_KEYBOARD),
