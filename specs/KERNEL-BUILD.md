@@ -12,9 +12,10 @@
 
 | Path | Content |
 |---|---|
-| `kernel/base` | One line: the base tree URL and commit, `https://github.com/linux-msm/laptops-kernel bff2ab7410…` (full 40-character hash). |
+| `kernel/base` | One line: the base tree URL and commit, `https://github.com/torvalds/linux 0c2bc7e77f…` (full 40-character hash). |
 | `kernel/patches/series` | The patch files in apply order, one per line, each as its path under `kernel/patches/` (`rawiq/0001-….patch`). |
-| `kernel/patches/qualcomm/*.patch` | Patches Qualcomm has posted for mainline that the base does not have yet. |
+| `kernel/patches/qualcomm/*.patch` | The patches of Qualcomm's laptop stack (linux-msm's `qcom-laptops` branch) that the build applies, and patches Qualcomm has posted for mainline that the stack does not have yet. |
+| `kernel/patches/qualcomm-dropped/<reason>/*.patch` | The patches of the stack that the build leaves out, in one folder per reason. They are not in `series`. |
 | `kernel/patches/kernelzeroday/*.patch` | Patches from kernelzeroday's A14 kernel tree. |
 | `kernel/patches/rawiq/*.patch` | Patches written in this project. |
 | `kernel/a14.config` | The config in `make savedefconfig` form. |
@@ -25,9 +26,18 @@ itself.
 
 ## Inputs
 
-- **Base:** `qcom-laptops` at `bff2ab7410` in
-  [linux-msm/laptops-kernel](https://github.com/linux-msm/laptops-kernel): mainline v7.4-rc6 plus
-  the Qualcomm laptop patch stack (357 commits).
+- **Base:** mainline v7.4-rc7 (`0c2bc7e77f`) in
+  [torvalds/linux](https://github.com/torvalds/linux).
+- **Qualcomm's stack:** the commits of `qcom-laptops` in
+  [linux-msm/laptops-kernel](https://github.com/linux-msm/laptops-kernel) (`bff2ab7410`, 357 commits on
+  v7.4-rc6). A patch file's number is the commit's position in that stack, in both folders.
+  The kept commits are replayed onto the base and exported to `qualcomm/`. The others are
+  exported as they are in the stack to `qualcomm-dropped/<reason>/`:
+  - `in-mainline`: the base already has the change;
+  - `no-change`: changes nothing on the base with the kept patches below it;
+  - `conflict`: does not apply to the base.
+  The patches posted for mainline follow the stack as `qualcomm/0358` to
+  `qualcomm/0360`.
 - **Patches:** the 14 patches the hand-built `7.4.0-rc4.5-a14` kernel carries on that base:
   eDP link limit and bpp fix, the two INT2_GDSC patches, the WSA884x PA Volume ceiling, the HDMI
   bridge power domain, the keyboard backlight, the WCD9378 headset codec, the RGB and IR cameras,
@@ -36,7 +46,7 @@ itself.
   Their sources are in `private.md`.
 - **Patch folders:** each patch file is `git format-patch` output, one file per commit, in the
   folder that names where it comes from: `qualcomm/`, `kernelzeroday/` or `rawiq/`. The numbers in
-  a file name order the patches within `kernelzeroday/` and within `rawiq/`; `series` gives the
+  a file name order the patches within a folder; `series` gives the
   apply order across the folders. A patch that
   the base picks up is deleted from its folder and from `series`.
 - **Patch authors:** patches taken from others keep their authors. Patches written in this project
