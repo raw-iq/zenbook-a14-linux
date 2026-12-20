@@ -1,0 +1,49 @@
+# specs/CI.md: one check, `ci`, on every push. It passes when every other check
+# run on the same commit has passed, so a rule on main can require it whatever
+# paths a pull request touches.
+name: ci
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  checks: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Wait for the commit's other checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # The other workflows' check runs appear within seconds of the push.
+          sleep 60
+          settled=0
+          while :; do
+            runs=$(gh api --paginate "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.name != "ci") | [.name, .status, (.conclusion // "-")] | @tsv')
+            if printf '%s\n' "$runs" | awk -F'\t' 'NF && $2 != "completed"' | grep -q .; then
+              settled=0
+              echo "$(date -u +%T) waiting for:"
+              printf '%s\n' "$runs" | awk -F'\t' 'NF && $2 != "completed" {print "  " $1 " (" $2 ")"}'
+            else
+              settled=$((settled + 1))
+              [ "$settled" -ge 2 ] && break
+            fi
+            sleep 30
+          done
+          if [ -z "$runs" ]; then
+            echo "No other check ran on this commit."
+            exit 0
+          fi
+          printf '%s\n' "$runs" | awk -F'\t' '{print $1 ": " $3}'
+          bad=$(printf '%s\n' "$runs" | awk -F'\t' '$3 != "success" && $3 != "skipped" && $3 != "neutral" {print $1 " (" $3 ")"}')
+          if [ -n "$bad" ]; then
+            printf '%s\n' "$bad" | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
