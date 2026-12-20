@@ -35,8 +35,8 @@ itself.
   eDP link limit and bpp fix, the two INT2_GDSC patches, the WSA884x PA Volume ceiling, the HDMI
   bridge power domain, the keyboard backlight, the WCD9378 headset codec, the RGB and IR cameras,
   and the four jack-detection patches. The
-  subjects stay as they are. `rawiq/0011` gives the WCD9378's static controls their widths
-  (specs/HEADSET.md). Their sources are in `private.md`.
+  subjects stay as they are. `rawiq/0011` gives the WCD9378's static controls their widths.
+  Their sources are in `private.md`.
 - **Patch folders:** each patch file is `git format-patch` output, one file per commit, in the
   folder that names where it comes from: `qualcomm/`, `kernelzeroday/` or `rawiq/`. The numbers in
   a file name order the patches within `kernelzeroday/` and within `rawiq/`; `series` gives the
