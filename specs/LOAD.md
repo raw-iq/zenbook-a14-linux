@@ -28,7 +28,7 @@ off, and off again afterwards) and records the install in `events.log`.
 
 | Command | Action |
 |---|---|
-| `load-test.py run [--phase P] [--minutes N] [--freq F] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered); `--freq` holds the CPU clocks fixed (see Fixed frequency) |
+| `load-test.py run [--phase P] [--minutes N] [--freq F] [--cmdline ARGS] [--dtb PATH] [--note TEXT]` | Run the phases (all by default) and write the run directory; `--note` goes into `events.log` (such as how the bench is powered); `--freq` holds the CPU clocks fixed (see Fixed frequency) |
 | `load-test.py report DIR` | Print the summary of a run directory again |
 | `load-test.py sweep --phase P --minutes N --floor F1,F2,... [--cap C] [--note TEXT]` | Run one phase once per floor value (see Floor and cap) |
 | `load-test.py repeat --times N [run options]` | Repeat one run N times (see Repeats and time since boot) |
@@ -271,41 +271,63 @@ variant A with the cdsp disabled, while the clusters entered CL4 6,700 to 7,400 
 under load, as often as in the runs that reset. In tests 13 and 16 netconsole caught the same
 order before a reset: TZ force-stops soccp, then the cdsp and adsp report a fatal error from
 TZ. Test 16 also reset once before any load, at uptime 46 s. The resets therefore need both a
-cluster state and a running cdsp, and the entry rate alone does not cause them. Two questions
-follow for the load test: whether disabling the cdsp also stops the resets on the released
-device tree (CL5 and SS3), which would make it a workaround for daily use, and what TZ records
-when it stops soccp.
+cluster state and a running cdsp, and the entry rate alone does not cause them. One question
+follows for the load test: whether disabling the cdsp also stops the resets on the released
+device tree (CL5 and SS3), which would make it a workaround for daily use.
 
 - Variant E is the released device tree with the cdsp remoteproc node's `status = "disabled"`,
   built and installed as the other variants are. The summary notes that the cdsp did not start
   (no `remoteproc` for it in the kernel log).
 
-## TZ log
+## Kernel settings per test
 
-TZ keeps a diagnostic area that Qualcomm's own kernel reads through its `tz_log` driver. An
-IMEM word at `0x14680720` (inside the device tree's `qcom,glymur-imem` region at `0x14680000`)
-holds the 32-bit physical address of that area. The area starts with a `tzdbg_t` header: per-CPU
-warm-boot, power-collapse and PSCI entry and exit counters, per-CPU reset type and reset count,
-interrupt counts and a ring buffer of text. If the firmware encrypts the log, only the header
-counters are readable. It is unknown whether the area survives a PS_HOLD reset.
+A test of a kernel parameter or a device tree runs with that setting on every boot of the run,
+and the run records what each boot had.
 
-- The run reads the TZ log at the start of the run and after every reset: it reads the pointer
-  word and then the area it names (`0x4000` bytes) through a read-only `mmap` of `/dev/mem` on
-  the laptop, as root, in aligned 32-bit words, and saves the raw bytes on the Pi as
-  `tzlog-<boot id>.bin` in the run directory. The bytes stay on the Pi; they are never committed
-  or posted. A `read()` of `/dev/mem` (as `dd` does) cannot reach IMEM: on arm64 it returns
-  EFAULT for any address outside the kernel's linear map (`valid_phys_addr_range`), and IMEM is
-  not in it.
-- The Pi decodes the header with the `tzdbg_t` layout of Qualcomm's `tz_log.c` and the ring
-  buffer as text. The summary shows, under each reset, the reset type and count per CPU, the
-  counters that changed against the reading at the run start, and the last 20 ring buffer lines
-  that differ from the start reading. A log that reads as encrypted or as zeros, or a pointer
-  of 0, is reported as such.
-- The kernel may refuse the mapping (`CONFIG_STRICT_DEVMEM` refuses System RAM, and
-  `CONFIG_IO_STRICT_DEVMEM` the IMEM the `mmio-sram` driver claims), and an access to memory the
-  hypervisor or TZ owns can fault or reset the laptop. The first read on a kernel is therefore a step of its own on an
-  idle laptop, before any load; if it is refused, faults or resets the laptop, the run reports
-  that, stops reading the TZ log for the rest of the test and goes on.
+- `--cmdline "ARGS"`: before the first run the load test writes ARGS to a GRUB drop-in on the
+  laptop (`/etc/default/grub.d/a14-load.cfg`, appending to `GRUB_CMDLINE_LINUX_DEFAULT`), runs
+  `update-grub`, reboots, and checks that `/proc/cmdline` contains ARGS and that each parameter
+  reads back in `/sys/module`. When the test ends it removes the drop-in and runs `update-grub`
+  again. The summary gives the command line of every boot.
+- `--dtb PATH`: a device tree blob on the laptop. Before the first run the load test installs
+  it as `/boot/dtb-<release>` of the running kernel (the original kept as `.orig` once; the
+  laptop must already run the kernel the test boots, since GRUB boots its default), and then
+  reboots whether or not the uptime asks for it, so no run starts on the boot of the previous
+  tree. At the end it puts the original back for the release it installed for. The summary
+  names the blob and its sha256.
+- **Boot record.** At the start and after every reset or reboot the run records the sha256 of
+  the device tree the kernel booted and the `/sys/module` values of every `--cmdline` parameter
+  and of `cpuidle.governor`. The tree's hash is taken over `/sys/firmware/devicetree/base` with
+  `/chosen` left out, because the boot loader writes per-boot values (initrd address, random
+  seed) there. A run (one of a `repeat`) during which any boot's tree hash or parameters differ
+  from the first boot after the `--dtb` or `--cmdline` reboot is not counted, and the summary
+  says which boot differed and how.
+
+## Domain readings
+
+The summary gives, per power domain and phase:
+
+- **Requests and completions.** Per state, the requests (genpd's `usage` plus `rejected`), the
+  completions (`usage`, which leaves the refused ones out) and the refusals, each per second.
+- **Time share.** Per state, the share of the counted time the domain spent in it, from the
+  state's time counter.
+- **States entered.** One line saying which of `cluster-cl4`, `cluster-cl5`, `cluster-ss1` and
+  `cluster-ss3` the tree lists and whether each was entered in the run.
+- **Firmware sleep counters.** The count and accumulated duration of each counter under
+  `/sys/kernel/debug/qcom_stats`, read with the domain readings.
+
+## Resets from the USB log
+
+- **USB drop.** The load test follows the Pi's kernel log for the laptop's USB host: the first
+  `dwc2` enumeration line after 40 s without one marks the start of a laptop boot cycle, and
+  its time is the USB drop. Every reset shows the time of the last sample and of the USB drop,
+  and the delay between them.
+- **Resets from boot cycles.** Every boot cycle in the Pi's USB log during a run that is not a
+  reboot the run asked for is a reset, including ones the SSH check missed because the laptop
+  reset again before it answered; the summary lists those.
+- **Reset rate.** The summary gives the resets in the bursts against the seconds of bursts run
+  (each run's bursts up to the last sample before its reset, or the whole phase), as "one reset
+  per N s of bursts", per run and for the whole `repeat`.
 
 ## Reset capture
 
@@ -338,9 +360,7 @@ Tests run in their numbered order.
    idle state counts and the watchdog boot status, the domain state names and a reading whose
    names differ, the `--freq min` values, the domain entries per second (including a phase
    cut short by a reset), the netconsole configfs settings and the netconsole lines shown
-   before a reset, the trigger for copying remoteproc dumps, decoding a TZ log header and ring buffer
-   (including an encrypted or zero log and a pointer of 0) and the lines shown after a reset,
-   and the summary.
+   before a reset, the trigger for copying remoteproc dumps, and the summary.
 2. **Unattended.** On AC: `run` with all phases at 30 minutes. The summary gives, per phase,
    the highest clocks reached, the highest temperatures, the lowest battery voltage and the
    highest power, and any reset with its last 10 samples, last 50 kernel log lines and the PMIC
@@ -383,28 +403,25 @@ Tests run in their numbered order.
    the remoteproc disabled and whether resets stop.
 16. **Unattended.** Variant A with `--freq max` added to test 10's `repeat`. The summary says
    whether resets stop with the clocks fixed, against 3 of 3 for variant A.
-17. **Unattended.** Variant E: test 10's `repeat`, with the TZ log read. The summary gives the
-   CL5 and SS3 entries per cluster and per second, says whether resets stop against 3 of 3 for
-   the released device tree (test 6), and shows the TZ log result of the first read.
+17. **Unattended.** Variant E: test 10's `repeat`. The summary gives the CL5 and SS3 entries
+   per cluster and per second, and says whether resets stop against 3 of 3 for the released
+   device tree (test 6).
 18. **Unattended.** Only if test 17 has no reset: variant E with all phases at 30 minutes (test
-   2's run). The summary says whether the laptop runs every phase without a reset.
-19. **Unattended.** Only if no reset of tests 17 and 18 gave a TZ log after a reset: variant A,
-   `repeat --times 2 --phase bursts --minutes 30 --uptime 120`, with the TZ log read. The summary
-   says whether the area survived each reset and shows the log of the boot that reset. The
+   2's run). The summary says whether the laptop runs every phase without a reset. The
    original device tree blob is then put back.
-20. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
+19. **Owner.** On battery (charger unplugged, battery above 60 %): the run of test 2. The Pi
    cannot disconnect the charger, so the owner unplugs it before the run and plugs it back
    afterwards.
-21. **Owner.** On the released device tree, with a USB-C display connected: `run --phase idle
+20. **Owner.** On the released device tree, with a USB-C display connected: `run --phase idle
    --minutes 10 --latency 1500`, during which the owner turns the display plug over 10 times,
    about 30 s apart; then the same run without `--latency`. The Pi cannot turn a plug over, so
-   the owner does it, in the same session as test 20. The summary gives the resets in each run.
+   the owner does it, in the same session as test 19. The summary gives the resets in each run.
 
 ## Not in this test
 
-USB-C plug events (#10) keep their own issue; test 21 only checks whether cluster states are
+USB-C plug events (#10) keep their own issue; test 20 only checks whether cluster states are
 part of them, and #10 gets a note with the result.
 
 Linux runs at EL1 under Qualcomm's hypervisor, which Windows replaces with Hyper-V. If tests
-12 to 19 leave the resets unexplained, booting Linux at EL2 is the next step; it changes how the
+12 to 18 leave the resets unexplained, booting Linux at EL2 is the next step; it changes how the
 laptop boots and gets its own spec.
