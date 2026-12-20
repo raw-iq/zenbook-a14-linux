@@ -13,8 +13,10 @@
 | Path | Content |
 |---|---|
 | `kernel/base` | One line: the base tree URL and commit, `https://github.com/raw-iq/laptops-kernel bce5d007b7…` (full 40-character hash). |
-| `kernel/patches/series` | The patch file names in apply order, one per line. |
-| `kernel/patches/*.patch` | `git format-patch` output, one file per commit. |
+| `kernel/patches/series` | The patch files in apply order, one per line, each as its path under `kernel/patches/` (`rawiq/0001-….patch`). |
+| `kernel/patches/qualcomm/*.patch` | Patches Qualcomm has posted for mainline that the base does not have yet. |
+| `kernel/patches/kernelzeroday/*.patch` | Patches from kernelzeroday's A14 kernel tree. |
+| `kernel/patches/rawiq/*.patch` | Patches written in this project. |
 | `kernel/a14.config` | The config in `make savedefconfig` form. |
 | `.github/workflows/kernel.yml` | The workflow. |
 
@@ -32,9 +34,14 @@ itself.
 - **Patches:** the 14 patches the hand-built `7.4.0-rc4.5-a14` kernel carries on that base:
   eDP link limit and bpp fix, the two INT2_GDSC patches, the WSA884x PA Volume ceiling, the HDMI
   bridge power domain, the keyboard backlight, the WCD9378 headset codec, the RGB and IR cameras,
-  and the four jack-detection patches. They are numbered 0001 to 0014 in apply order; the
-  subjects stay as they are. Patch 0015 gives the WCD9378's static controls their widths
+  and the four jack-detection patches. The
+  subjects stay as they are. `rawiq/0011` gives the WCD9378's static controls their widths
   (specs/HEADSET.md). Their sources are in `private.md`.
+- **Patch folders:** each patch file is `git format-patch` output, one file per commit, in the
+  folder that names where it comes from: `qualcomm/`, `kernelzeroday/` or `rawiq/`. The numbers in
+  a file name order the patches within `kernelzeroday/` and within `rawiq/`; `series` gives the
+  apply order across the folders. A patch that
+  the base picks up is deleted from its folder and from `series`.
 - **Patch authors:** patches taken from others keep their authors. Patches written in this project
   carry the agent identity that wrote them (`Claude Opus 5.5 <claude-opus-5-5@raw-iq.com>`), and
   their messages refer to nothing outside this repository.
