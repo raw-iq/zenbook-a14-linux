@@ -349,8 +349,13 @@ def make_drive(tools, folder, out, epoch):
     with open(partition, "wb") as stream:
         stream.truncate(size)
     env = dict(os.environ, TZ="UTC", MTOOLS_SKIP_CHECK="1")
-    tools.run("mkfs.vfat", "-F", "32", "-n", "A14TEST", "-i", VOLUME_ID, "--invariant",
+    # --invariant sets a volume ID too, so -i comes after it.
+    tools.run("mkfs.vfat", "--invariant", "-F", "32", "-n", "A14TEST", "-i", VOLUME_ID,
               "/work/esp.img", env=env)
+    with open(partition, "rb") as stream:
+        stream.seek(67)
+        if stream.read(4) != int(VOLUME_ID, 16).to_bytes(4, "little"):
+            raise Failure(f"the file system does not have the volume ID {VOLUME_ID}")
     for path in paths:
         name = path.relative_to(folder)
         if path.is_dir():
