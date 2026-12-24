@@ -617,8 +617,9 @@ class TestHeartbeat(unittest.TestCase):
         sample = {"ac": 0, "bat": {"capacity": 80, "power": 5.0}, "temp": {"a": 40.0, "b": 41.5}}
         self.assertEqual(hb.sensor_data(sample),
                          {"ac": 0, "battery": 80, "power": 5.0, "temp": 41.5})
-        self.assertEqual(hb.sensor_data({"ac": 0, "bat": {}, "temp": {}}),
-                         {"ac": None, "battery": None, "power": None, "temp": None})
+        for bat in ({}, {"capacity": None, "power": None}):
+            self.assertEqual(hb.sensor_data({"ac": 0, "bat": bat, "temp": {}}),
+                             {"ac": None, "battery": None, "power": None, "temp": None})
 
     def watchdog(self, folder, nowayout):
         (folder / "dog").write_bytes(b"")

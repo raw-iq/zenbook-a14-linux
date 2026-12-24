@@ -136,8 +136,9 @@ def sensor_data(sample):
     """The readings for the datagram. Without a battery reading the charger is not known either:
     the same firmware reports both."""
     bat = sample["bat"]
-    return {"ac": sample["ac"] if bat else None, "battery": bat.get("capacity"),
-            "power": bat.get("power"), "temp": max(sample["temp"].values(), default=None)}
+    return {"ac": sample["ac"] if bat.get("capacity") is not None else None,
+            "battery": bat.get("capacity"), "power": bat.get("power"),
+            "temp": max(sample["temp"].values(), default=None)}
 
 
 def sensor_process(out):
