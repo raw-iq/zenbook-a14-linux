@@ -49,7 +49,7 @@ FIRMWARE = ("ath12k/QCC2072/", "qca/orn", "qcom/gen80100_", "qcom/glymur/", "qco
 ENABLE = ("a14-test-rearm", "a14-heartbeat", "a14-netconsole", "ssh", "systemd-networkd")
 # Nothing runs on a timer or writes to a disk or an EFI variable during a run.
 MASK = ("apt-daily.timer", "apt-daily-upgrade.timer", "dpkg-db-backup.timer", "e2scrub_all.timer",
-        "e2scrub_reap.service", "fstrim.timer", "motd-news.timer", "ssh.socket",
+        "e2scrub_reap.service", "fstrim.timer", "motd-news.timer",
         "sshd-keygen.service", "systemd-networkd-wait-online.service", "systemd-pstore.service",
         "wpa_supplicant.service")
 # Not needed in memory, or different in every build.
@@ -272,6 +272,8 @@ def set_services(root):
     (generators / "systemd-gpt-auto-generator").unlink(missing_ok=True)
     (generators / "systemd-gpt-auto-generator").symlink_to("/dev/null")
     (root / "etc/fstab").write_text("")
+    # Ubuntu's ssh.service requires ssh.socket, which would open the port with no host key too.
+    run("chroot", root, "systemctl", "disable", "ssh.socket")
     run("chroot", root, "systemctl", "enable", *(f"{name}.service" for name in ENABLE))
 
 
@@ -307,6 +309,15 @@ def folder_sizes(root):
     return sizes
 
 
+def dead_units(root):
+    """Units that require a masked unit: systemd leaves them out without a message."""
+    units = root / "etc/systemd/system"
+    return [f"{link.parent.name.removesuffix('.requires')} requires the masked {link.name}"
+            for link in sorted(units.glob("*.requires/*"))
+            if (units / link.name).is_symlink()
+            and os.readlink(units / link.name) == "/dev/null"]
+
+
 def check_root(root):
     """What must and must not be in the image."""
     problems = [f"no {name}" for name in ("usr/lib/systemd/systemd", "usr/sbin/sshd",
@@ -315,6 +326,7 @@ def check_root(root):
                                           "usr/bin/alsaucm", "usr/lib/firmware/regulatory.db",
                                           setup.TOPOLOGY_TARGET.replace("/lib/", "usr/lib/", 1))
                 if not (root / name).exists()]
+    problems += dead_units(root)
     if "\nnetdev:" not in (root / "etc/group").read_text():
         problems.append("no group netdev, which the Wi-Fi configuration names")
     asus = [p.name for p in (root / "usr/lib/firmware").rglob("*") if re.search(

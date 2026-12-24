@@ -100,6 +100,18 @@ class TestFirmware(unittest.TestCase):
                 bd.unpack_firmware(self.archive(folder, self.NAMES), Path(folder) / "out")
 
 
+class TestServices(unittest.TestCase):
+    def test_requires_a_masked_unit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            units = Path(folder) / "etc/systemd/system"
+            (units / "ssh.service.requires").mkdir(parents=True)
+            (units / "ssh.service.requires/ssh.socket").symlink_to("/usr/lib/x/ssh.socket")
+            self.assertEqual(bd.dead_units(Path(folder)), [])
+            (units / "ssh.socket").symlink_to("/dev/null")
+            self.assertEqual(bd.dead_units(Path(folder)),
+                             ["ssh.service requires the masked ssh.socket"])
+
+
 class TestDrive(unittest.TestCase):
     def test_size(self):
         with tempfile.TemporaryDirectory() as folder:
