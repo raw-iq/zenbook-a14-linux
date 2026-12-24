@@ -11,3 +11,8 @@ pmic_glink pmic-glink: Failed to create device link \(0x180\) with supplier .* f
 ^hid-multitouch .*: Returned feature report did not match the request
 # A command the A14's audio DSP does not know; sound works.
 ^qcom-apm gprsvc:service:2:1: CMD timeout for \[1001021\] opcode
+# QEMU only: its USB network adapter offers two protocols, and the drivers of the first give it up
+# to the one of the second.
+^cdc_subset .*: probe with driver cdc_subset failed with error -22
+^cdc_ether .*: Second interface unclaimable
+^cdc_ether .*: probe with driver cdc_ether failed with error -16
