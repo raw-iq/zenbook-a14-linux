@@ -106,6 +106,9 @@ the first three sit in an extended partition:
 | 6, root B (ext4, 4 GiB) | slot B's root file system |
 | 7, `/srv/bench` (ext4, rest of the card) | drive images, logs, updates |
 
+- Each slot's `overlays/` holds a file named `README`. The Raspberry Pi firmware applies
+  `os_prefix` to overlays only when that file exists; without it the slot starts without its
+  overlays, and the USB port does not become a gadget.
 - `config.txt` selects the current slot (`os_prefix=a/` and that slot's `cmdline`), and
   `tryboot.txt` the other one. Each slot's `cmdline.txt` names its own root partition by PARTUUID.
 - A new card has the image in slot A and slot B empty; `tryboot.txt` is written only by an update.
