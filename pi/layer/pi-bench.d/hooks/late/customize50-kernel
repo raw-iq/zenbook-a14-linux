@@ -36,5 +36,7 @@ cp "$root/boot/vmlinuz-$release" "$fw/kernel8.img"
 cp "$root/boot/initrd.img-$release" "$fw/initramfs8"
 cp "$lib"/broadcom/bcm27*.dtb "$fw/"
 cp "$lib"/overlays/*.dtbo "$fw/overlays/"
-[[ ! -f $lib/overlays/README ]] || cp "$lib/overlays/README" "$fw/overlays/"
+# The firmware looks for overlays under os_prefix only when overlays/README
+# exists; the kernel package does not carry that file.
+echo "Overlays of $release. The firmware needs this file to use this directory." > "$fw/overlays/README"
 echo "customize50-kernel: $release, $(ls "$fw"/*.dtb | wc -l) device trees, $(ls "$fw"/overlays/*.dtbo | wc -l) overlays"
