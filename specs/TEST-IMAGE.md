@@ -63,6 +63,9 @@ Nothing in the Pi bench image changes.
    Pi has the entry deleted and `BootNext` cleared, and the laptop boots its own install. A kernel
    that stops before this service returns to the own install at the next power cycle. In QEMU the
    service finds no entry with that label at first and says so; the QEMU test then makes one.
+   The variables can appear after the service has started, so it waits up to 60 s for them and
+   mounts efivarfs when nothing else could. On a machine with EFI firmware the service fails when
+   `BootCurrent` never appears.
 2. **Network.** The USB link gets its address from the Pi. SSH host keys come from
    `run.cpio`, made by the Pi for the run, so the Pi knows the image from the laptop's own
    install by its host key.
@@ -97,11 +100,24 @@ last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither di
 | Command | Action |
 |---|---|
 | `prepare --image FILE [--firmware DIR]` | Copy the image to `/srv/bench/image-test/`, write `run.cpio` and, with `--firmware`, `firmware.cpio` into the copy, and keep both checksums. |
-| `start [--only NAMES] [--boots N] [--light MIN] [--idle MIN]` | Load the drive, create a one-time boot entry on the laptop's own install over SSH, reboot it, and run every step. |
+| `start [--only NAMES] [--boots N] [--light MIN] [--idle MIN]` | Load the drive, write the state and start the systemd unit. The unit creates a one-time boot entry on the laptop's own install over SSH, reboots it, and runs every step. |
 | `resume` | Go on with the run in progress. A systemd unit made by `start` runs it, also when the Pi restarts. |
 | `status` | The run's steps with their results, and the step in progress. |
 | `report [RUN]` | Print the summary. |
-| `stop` | End the run: remove the boot entry and send the laptop back to its own install. |
+| `stop` | End the run: eject the drive, remove the boot entry and send the laptop back to its own install. It waits 10 minutes for that; the unit goes on with it after that. |
+
+- **Who is responsible:** at every moment either the unit on the Pi is responsible for the run, or
+  the laptop's next start goes to its own install. The unit therefore exists before the laptop is
+  rebooted, and `start` and `stop` only leave it work to do. A lost SSH session or a restarted Pi
+  changes nothing.
+- **End of a run**, for whatever reason: the steps left are recorded as `not run`, then the drive is
+  ejected, then the boot entry is removed over SSH from whichever system answers, the image or the
+  own install. The image runs from memory, so the drive can go at any time, and without it the
+  firmware passes over the entry and starts the own install. The run is in progress, and its unit
+  stays, until the entry is removed, however long the laptop does not answer. `stop` can be given
+  again in that time.
+- **The boot entry** is written to the state between its creation and `BootNext`. The program also
+  finds it by its label, so an entry is not lost when the program stops between the two.
 
 - **State** is on the Pi in `/srv/bench/image-test/<UTC time>/state.json`, written to a new file
   and renamed. A step is marked `started`, with the boot ID, before it begins and gets its result
@@ -113,8 +129,17 @@ last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither di
   no time limit, because a power cycle needs a person. The step that was running is recorded as
   `froze` or `reset`, with the end of the heartbeat and of the kernel log, and is not repeated. The
   next step follows.
+- **After a restart of the program** the end of a boot it did not see is read from the last lines of
+  `heartbeat.csv` and `kernel.log`. A CPU that was named as stuck, or a panic, makes it `froze`;
+  without either it is `reset` with the cause not known.
 - **Too many failures:** after 5 freezes or resets in one run, the remaining steps are recorded as
   `not run` and the run ends.
+- **Starts that never get ready:** a start that ends with no answer over SSH is counted from its
+  heartbeats, or from the USB link going down when none came. After 5 in a row the run ends. It also
+  ends when a start answers and is not ready after 10 minutes.
+- **A reboot the program asks for** (`clock`, `boots`) is one start. The step fails when heartbeats
+  of another start came in between, or when the new kernel has run for much less time than has
+  passed since the request (more than 100 s are missing).
 - **The own install** answers instead of the image (its host key is not the run's): the program
   records it, makes the boot entry again and reboots into the image, at most 3 times in a run.
 - `start` refuses without the drive file, with a run in progress, or when the laptop does not
@@ -133,9 +158,9 @@ Each step gives `pass`, `fail`, `skip` (with the reason: a missing file, driver 
 | `audio` | The sound card and its playback and capture devices exist. A 1 kHz tone on each speaker is recorded by the built-in microphones at least 20 dB above the level with no tone. |
 | `cameras` | One frame from the RGB camera and one from the IR camera have the expected size and a pixel variance above a floor. A frame that is dark in both is a `skip` naming the lid and the room. |
 | `gpu` | `vkmark` renders off-screen for 30 s on a device that is not a software renderer, and the kernel log has no GPU fault. |
-| `clock` | The hardware clock can be read and set, and after a reboot with no network time the system time is within 5 s of the Pi's. |
+| `clock` | The hardware clock can be read and set, and after a reboot within 180 s and with no network time the system time is within 5 s of the Pi's. |
 | `suspend` | 6 suspends with `pm_test=platform` return, then one full suspend is woken by a Wi-Fi magic packet from the Pi, and the kernel's success count rises by 7. |
-| `usb-wake` | One full suspend is woken by `bench wake`. If it is not awake after 60 s the Pi sends magic packets and the step fails. A Pi without `bench wake` gives a `skip`. |
+| `usb-wake` | One full suspend is woken by `bench wake`: the command ends well, says that it woke the host, and the laptop answers within 60 s. Otherwise the Pi sends magic packets and the step fails. A Pi without `bench wake`, or a `suspend` step that froze, gives a `skip`. |
 | `boots` | N reboots (default 10) each answer within 180 s with a new boot ID and no failed unit. |
 | `light` | The light load runs for its time (default 60 minutes) with every CPU reporting. |
 | `idle` | The laptop does nothing for its time (default 60 minutes) with every CPU reporting, and every cluster entered its idle states. |
@@ -147,8 +172,9 @@ Each step gives `pass`, `fail`, `skip` (with the reason: a missing file, driver 
   until the laptop answers or 5 minutes have passed. If it still does not answer, the step is
   recorded as `froze` and the run waits for a power cycle like after any other freeze.
 - **No way back, no full suspend:** `suspend` and `usb-wake` need the laptop to be associated to
-  Wi-Fi and `iw phy ... wowlan show` to list the magic packet. Without either, `suspend` does only
-  the `pm_test=platform` suspends, and the full suspend is a `skip` with the reason.
+  Wi-Fi, `iw phy ... wowlan show` to list the magic packet, and a ping from the Pi's Wi-Fi
+  interface to the laptop's Wi-Fi address to be answered right before the suspend. Without one of
+  them, `suspend` does only the `pm_test=platform` suspends, and the full suspend is a `skip` with the reason.
 - **Light load** (`a14-light`) imitates a desktop in light use: on random CPUs, bursts of 5 to
   50 ms of work with random pauses, about 5 % of the total, with a short GPU render every 10 s when
   the GPU step passed. Its random seed is in the result, so a run can be repeated.
@@ -186,7 +212,8 @@ again; the run goes on), results, and going back to the own install.
 All tests before 5 run in the workflow or on any Linux host.
 
 1. **Unit tests** (unattended): the state file across a stop at every point of a step; the result
-   for a new boot ID during a step, for the own install answering and for too many failures; the
+   for a new boot ID during a step, for the own install answering, for too many failures and for
+   starts that never get ready; the end of a run with a laptop that does not answer; the
    heartbeat's decision to pet for fresh, old and missing notes; its line format; the archive
    written for `run.cpio`; the known-log filter; the tone level calculation; the magic packet; the
    refusals of `start`; removal of only the boot entry the program made.
@@ -200,7 +227,9 @@ All tests before 5 run in the workflow or on any Linux host.
    has a CPU note held back by a test switch in `run.cpio`, in the run's first boot only: the
    heartbeat names that CPU and stops petting. A third part makes a boot entry in the machine the
    way `start` does: the image started from it sets `BootNext`, comes back after a power cut, and
-   the end of the run leaves the boot entries as they were.
+   `stop`, given while the machine is off, removes the entry once it is on again. A fourth part
+   refuses the program SSH and cuts the power 5 times: the run ends with its steps `not run`, and
+   the entry is gone once SSH answers.
 5. **On the laptop, short** (unattended, started over SSH): a run with `--boots 2 --light 5
    --idle 5` ends with every step passed or skipped with a reason, the laptop is back on its own
    install, its boot entries are as before, and the disk's partition table is unchanged.
