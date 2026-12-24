@@ -139,7 +139,7 @@ def check(c, img, mnt):
     print("a/: " + " ".join(sorted(os.listdir(slot))) if os.path.isdir(slot) else "a/: missing")
     c.expect(os.path.exists(os.path.join(boot, "bootcode.bin")) and glob.glob(os.path.join(boot, "start*.elf"))
              and glob.glob(os.path.join(boot, "fixup*.dat")), "firmware at the top", "firmware files missing at the top")
-    for f in ("kernel8.img", "bcm2710-rpi-zero-2-w.dtb", "overlays/dwc2.dtbo", "cmdline.txt", "bench-version"):
+    for f in ("kernel8.img", "bcm2710-rpi-zero-2-w.dtb", "overlays/dwc2.dtbo", "overlays/README", "cmdline.txt", "bench-version"):
         c.expect(os.path.exists(os.path.join(slot, f)), "a/" + f, "a/%s missing" % f)
     stray = [f for f in top if f.endswith((".dtb", ".img")) or f in ("overlays", "cmdline.txt", "tryboot.txt") or f.startswith("initramfs")]
     c.expect(not stray, "no slot files and no tryboot.txt at the top", "at the top: %s" % stray)
