@@ -1,0 +1,142 @@
+# Builds the drive image of the Zenbook A14 test image (specs/TEST-IMAGE.md): the unit tests, two
+# builds in two jobs that must give the same SHA-256, a boot of the built image in QEMU with
+# image-test.py running against it, and the compressed image as an artifact.
+name: test-image
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'test-image/**'
+      - '.github/workflows/test-image.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: test-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Run the unit tests with no network but loopback
+        run: |
+          command -v cpio || { sudo apt-get update; sudo apt-get install -y --no-install-recommends cpio; }
+          sudo unshare --net -- sh -c '
+            ip link set lo up
+            runuser -u "$SUDO_USER" -- /usr/bin/python3 -I test-image/test_image_test.py -v &&
+            runuser -u "$SUDO_USER" -- /usr/bin/python3 -I test-image/test_build.py -v
+          '
+
+  build:
+    needs: unit
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        copy: [first, second]
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Install mmdebstrap
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mmdebstrap
+
+      - name: Build the image
+        run: |
+          sudo /usr/bin/python3 -I test-image/build.py --out "$RUNNER_TEMP/out"
+          sudo chown -R "$USER" "$RUNNER_TEMP/out"
+
+      - name: SHA-256
+        run: |
+          cd "$RUNNER_TEMP/out"
+          sha256sum a14-test-image.img | tee "$RUNNER_TEMP/sha256-${{ matrix.copy }}"
+          echo "${{ matrix.copy }} build: $(cut -c 1-64 "$RUNNER_TEMP/sha256-${{ matrix.copy }}"), $(stat -c %s a14-test-image.img) bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-image-sha256-${{ matrix.copy }}
+          path: ${{ runner.temp }}/sha256-${{ matrix.copy }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Compress
+        if: matrix.copy == 'first'
+        run: |
+          cd "$RUNNER_TEMP/out"
+          xz -T0 -1 a14-test-image.img
+          sha256sum a14-test-image.img.xz > a14-test-image.img.xz.sha256
+          cat a14-test-image.img.xz.sha256
+          echo "compressed: $(stat -c %s a14-test-image.img.xz) bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the image
+        if: matrix.copy == 'first'
+        uses: actions/upload-artifact@v4
+        with:
+          name: a14-test-image
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+
+  same:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Download both SHA-256
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-image-sha256-*
+          merge-multiple: true
+
+      - name: Compare
+        run: |
+          cat sha256-first sha256-second
+          cmp sha256-first sha256-second || { echo "::error::the two builds differ"; exit 1; }
+
+  boot:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-efi-aarch64 dnsmasq-base
+          ls -l /dev/kvm || echo "no /dev/kvm"
+
+      - name: Download the image
+        uses: actions/download-artifact@v4
+        with:
+          name: a14-test-image
+          path: image
+
+      - name: Boot it and run image-test.py against it
+        run: sudo /usr/bin/python3 -I test-image/boot-test.py image/a14-test-image.img.xz --logs "$RUNNER_TEMP/logs"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-test-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 30

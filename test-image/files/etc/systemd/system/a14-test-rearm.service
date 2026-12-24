@@ -1,0 +1,15 @@
+[Unit]
+Description=Boot the test image again after a reset (BootNext)
+DefaultDependencies=no
+After=systemd-journald.socket
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/a14-test-rearm
+TimeoutStartSec=120
+
+[Install]
+WantedBy=sysinit.target

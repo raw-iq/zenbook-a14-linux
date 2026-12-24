@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Finds a stuck CPU, names it, and lets the hardware watchdog reset the laptop.
+
+One process is pinned to each CPU and writes the time to shared memory every NOTE_EVERY seconds.
+The main process sends one JSON line a second to the Pi and pets the watchdog only while every
+note is younger than OLD seconds. Once a note is older it names the CPU in the kernel log and to
+the Pi and never pets again, so the watchdog resets the laptop.
+
+    a14-heartbeat                 run (a systemd service)
+    a14-heartbeat pause|resume    close the watchdog before a suspend, open it again after it
+
+A pause ends by itself after PAUSE_MAX seconds awake, so a suspend that failed cannot leave the
+laptop without its watchdog. Stopping the service leaves the watchdog running: the shutdown it is
+part of has 30 s.
+"""
+
+import ctypes
+import fcntl
+import json
+import mmap
+import multiprocessing
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, "/usr/lib/a14")      # load_test.py, for its sensor reading
+
+SETTINGS = Path("/etc/a14-run.json")
+WATCHDOG = Path("/dev/watchdog0")
+NOWAYOUT = Path("/sys/class/watchdog/watchdog0/nowayout")
+CONTROL = Path("/run/a14-heartbeat.sock")
+PI = "10.42.0.1"
+PORT = 6671
+NOTE_EVERY = 2      # seconds between a CPU's notes
+OLD = 10            # seconds after which a note is old
+TIMEOUT = 30        # seconds until the watchdog resets the laptop
+SENSORS_EVERY = 5
+PAUSE_MAX = 600
+HOLD_AFTER = 60     # the test switch: seconds from the Pi's first datagram to the CPU's last note
+WDIOC_SETTIMEOUT = 0xC0045706
+MCL_CURRENT_FUTURE = 3
+
+
+class Notes:
+    """When each CPU last reported. A CPU that has not reported yet counts from base."""
+
+    def __init__(self, cpus, now):
+        self.cpus = list(cpus)
+        self.base = now
+        self.memory = mmap.mmap(-1, 8 * (max(self.cpus) + 1))
+
+    def write(self, cpu, now):
+        struct.pack_into("<d", self.memory, 8 * cpu, now)
+
+    def ages(self, now):
+        """{cpu: seconds since its last note}"""
+        return {cpu: max(0.0, now - max(self.base,
+                                        struct.unpack_from("<d", self.memory, 8 * cpu)[0]))
+                for cpu in self.cpus}
+
+
+class Judge:
+    """Decides whether to pet. Once a CPU's note was old the answer stays no."""
+
+    def __init__(self):
+        self.stuck = []
+
+    def pet(self, ages):
+        if not self.stuck:
+            self.stuck = sorted(cpu for cpu, age in ages.items() if age > OLD)
+        return not self.stuck
+
+
+class Watchdog:
+    """/dev/watchdog0, or nothing when there is no such device."""
+
+    def __init__(self, path=WATCHDOG, nowayout=NOWAYOUT):
+        self.path, self.fd = path, None
+        try:
+            self.nowayout = Path(nowayout).read_text().strip() == "1"
+        except OSError:
+            self.nowayout = False
+        self.open()
+
+    def open(self):
+        if self.fd is None:
+            try:
+                self.fd = os.open(self.path, os.O_WRONLY | os.O_CLOEXEC)
+            except OSError as error:
+                print(f"a14-heartbeat: no watchdog: {error}", flush=True)
+                return
+            try:
+                fcntl.ioctl(self.fd, WDIOC_SETTIMEOUT, struct.pack("i", TIMEOUT))
+            except OSError as error:
+                print(f"a14-heartbeat: the watchdog keeps its own timeout: {error}", flush=True)
+
+    def pet(self):
+        if self.fd is not None:
+            os.write(self.fd, b"\0")
+
+    def close(self):
+        """Stop the watchdog: 'V' before the close is the drivers' magic close. With nowayout a
+        close would not stop it and nothing would pet it any more, so it stays open; the driver
+        stops the hardware itself while the laptop sleeps."""
+        if self.fd is None or self.nowayout:
+            self.pet()
+            return
+        os.write(self.fd, b"V")
+        os.close(self.fd)
+        self.fd = None
+
+
+def line(seq, boot, uptime, ages, stuck, state, sensors):
+    """The datagram to the Pi."""
+    return json.dumps({"seq": seq, "boot": boot, "up": round(uptime, 2),
+                       "ages": {str(cpu): round(age, 1) for cpu, age in ages.items()},
+                       "stuck": stuck, "watchdog": state, "sensors": sensors},
+                      separators=(",", ":")).encode()
+
+
+def note_process(cpu, notes, hold):
+    """hold is set when this CPU's notes are to stop (the test switch)."""
+    os.sched_setaffinity(0, {cpu})
+    while not hold.is_set():
+        notes.write(cpu, time.monotonic())
+        time.sleep(NOTE_EVERY)
+    signal.pause()
+
+
+def sensor_process(out):
+    import load_test
+    while True:
+        try:
+            sample = load_test.laptop_sample()
+            bat = sample["bat"]
+            data = {"ac": sample["ac"], "battery": bat.get("capacity"), "power": bat.get("power"),
+                    "temp": max(sample["temp"].values(), default=None)}
+        except (OSError, ValueError) as error:
+            data = {"error": str(error)}
+        os.write(out, json.dumps(data).encode() + b"\n")
+        time.sleep(SENSORS_EVERY)
+
+
+def settings():
+    try:
+        return json.loads(SETTINGS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+class Heartbeat:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.settings = settings()
+        self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self.notes = Notes(sorted(os.sched_getaffinity(0)), clock())
+        self.judge = Judge()
+        self.hold = multiprocessing.Event()
+        self.paused = None          # when the pause began
+        self.first_answer = None    # when the Pi's first datagram came
+        self.sensors, self.partial = {}, b""
+        self.seq = 0
+
+    def children(self):
+        never = multiprocessing.Event()
+        held = self.settings.get("hold_cpu")
+        for cpu in self.notes.cpus:
+            multiprocessing.Process(target=note_process, daemon=True, args=(
+                cpu, self.notes, self.hold if cpu == held else never)).start()
+        self.sensor_in, out = os.pipe()
+        os.set_blocking(self.sensor_in, False)
+        multiprocessing.Process(target=sensor_process, daemon=True, args=(out,)).start()
+
+    def pause(self):
+        if self.judge.stuck:
+            return "refused: a CPU is stuck"
+        self.watchdog.close()
+        self.paused = self.clock()
+        return "paused"
+
+    def resume(self):
+        """The CPUs could not report during the suspend, so their notes count from now."""
+        self.paused = None
+        self.notes.base = self.clock()
+        self.watchdog.open()
+        return "running"
+
+    def control(self, server):
+        client, _ = server.accept()
+        with client:
+            client.settimeout(0.2)
+            try:
+                command = client.recv(16).decode()
+                answer = {"pause": self.pause, "resume": self.resume}.get(command, lambda: "?")()
+                client.sendall(answer.encode())
+            except OSError:
+                pass
+
+    def answer(self, data):
+        """The Pi's datagram: the number of this boot in the run arms the test switch."""
+        try:
+            first = json.loads(data).get("boot_number") == 1
+        except (ValueError, AttributeError):
+            return
+        if self.first_answer is None:
+            self.first_answer = self.clock()
+        if first and self.clock() - self.first_answer > HOLD_AFTER:
+            self.hold.set()
+
+    def read_sensors(self):
+        *lines, self.partial = (self.partial + os.read(self.sensor_in, 65536)).split(b"\n")
+        if lines:
+            self.sensors = json.loads(lines[-1])
+
+    def judge_and_pet(self, now):
+        """The ages and the watchdog's state for the line."""
+        if self.paused is not None:
+            if now - self.paused < PAUSE_MAX:
+                return self.notes.ages(now), "paused"
+            self.resume()
+        before = self.judge.stuck
+        ages = self.notes.ages(now)
+        if self.judge.pet(ages):
+            self.watchdog.pet()
+            return ages, "none" if self.watchdog.fd is None else "petted"
+        if not before:
+            names = ", ".join(f"CPU {cpu} ({ages[cpu]:.0f} s)" for cpu in self.judge.stuck)
+            text = f"a14-heartbeat: no report from {names}; the watchdog is not petted any more"
+            print(text, flush=True)
+            Path("/dev/kmsg").write_text(f"<2>{text}\n")
+        return ages, "stopped"
+
+    def run(self):
+        self.children()
+        ctypes.CDLL(None).mlockall(MCL_CURRENT_FUTURE)
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
+        self.watchdog = Watchdog()
+        link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        link.setblocking(False)
+        link.bind(("", PORT))
+        CONTROL.unlink(missing_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(CONTROL))
+        server.listen(4)
+        due = self.clock()
+        while True:
+            ready, _, _ = select.select([link, server, self.sensor_in], [], [],
+                                        max(0.0, due - self.clock()))
+            if server in ready:
+                self.control(server)
+            if self.sensor_in in ready:
+                self.read_sensors()
+            if link in ready:
+                try:
+                    self.answer(link.recv(2048))
+                except OSError:
+                    pass        # an ICMP error of an earlier send
+            now = self.clock()
+            if now < due:
+                continue
+            due = now + 1
+            ages, state = self.judge_and_pet(now)
+            self.seq += 1
+            try:
+                link.sendto(line(self.seq, self.boot, now, ages, self.judge.stuck, state,
+                                 self.sensors),
+                            (self.settings.get("pi", PI), PORT))
+            except OSError:
+                pass            # the link is down; the CPU notes and the watchdog go on
+
+
+def ask(command):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        client.connect(str(CONTROL))
+        client.sendall(command.encode())
+        return client.recv(64).decode()
+
+
+def main():
+    if len(sys.argv) > 1:
+        answer = ask(sys.argv[1])
+        print(answer)
+        return 0 if answer in ("paused", "running") else 1
+    Heartbeat().run()
+
+
+if __name__ == "__main__":
+    multiprocessing.set_start_method("fork")
+    sys.exit(main())

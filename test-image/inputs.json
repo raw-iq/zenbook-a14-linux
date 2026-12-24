@@ -1,0 +1,17 @@
+{
+  "kernel": {
+    "tag": "7.4.0-rc6-a14-main-56",
+    "deb": "linux-image-7.4.0-rc6-a14-main-56_7.4.0-rc6-56_arm64.deb",
+    "deb_sha256": "45695a8a206d0279d1ca19f94069a634e986ca90db22cfb9d0f4fc25cd16fa5b",
+    "dtb": "glymur-asus-zenbook-a14-ux3407na.dtb",
+    "dtb_sha256": "d056f88f540ee854be186a4d3516a70d3b06959726a2a0ed367ba5f8ea5d38d9"
+  },
+  "ubuntu": {
+    "suite": "stonking",
+    "snapshot": "20261220T000000Z"
+  },
+  "linux_firmware": {
+    "tag": "20260916",
+    "sha256": "f80dcb757a623deda62200c08e0e1a88c76fb6b54964f31b35fa74da1c90ccc5"
+  }
+}

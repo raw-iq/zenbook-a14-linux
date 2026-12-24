@@ -1,0 +1,10 @@
+[Unit]
+Description=Kernel log to the Pi
+ConditionPathExists=/etc/a14-run.json
+After=systemd-networkd.service
+
+[Service]
+ExecStart=/usr/local/sbin/a14-netconsole
+
+[Install]
+WantedBy=multi-user.target

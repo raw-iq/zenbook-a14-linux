@@ -1,0 +1,13 @@
+# Kernel messages of level error or worse that the A14 and QEMU always give and that name no
+# fault of the kernel under test. One regular expression a line, matched anywhere in the message.
+
+# The firmware gives the kernel no Secure Boot key lists.
+^integrity: Couldn't get size: 0x8000000000000003
+^integrity: MODSIGN: Couldn't get UEFI db list
+^KHO: Failed to reserve lowmem bootmem
+# Links between the USB-C controller and devices that register later; they are made then.
+pmic_glink pmic-glink: Failed to create device link \(0x180\) with supplier .* for /pmic-glink/connector@
+# The touchpad answers one feature request with another report.
+^hid-multitouch .*: Returned feature report did not match the request
+# A command the A14's audio DSP does not know; sound works.
+^qcom-apm gprsvc:service:2:1: CMD timeout for \[1001021\] opcode
