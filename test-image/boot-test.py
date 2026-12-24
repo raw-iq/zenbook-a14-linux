@@ -64,7 +64,12 @@ def wait(test, seconds, what):
 
 
 class Network:
-    """The Pi's end of the USB link: 10.42.0.1 and a DHCP server with one address."""
+    """The Pi's end of the USB link: 10.42.0.1 and a DHCP server with one address. Two drivers
+    fit QEMU's USB network adapter, and one of them makes up a MAC address, so the address must be
+    free again before the next start asks for it: the lease is the shortest one."""
+
+    def __init__(self, logs):
+        self.logs = logs
 
     def __enter__(self):
         run("ip", "tuntap", "add", TAP, "mode", "tap")
@@ -72,8 +77,9 @@ class Network:
         run("ip", "link", "set", TAP, "up")
         self.dhcp = subprocess.Popen(["dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null",
                                       "--port=0", f"--interface={TAP}", "--bind-interfaces",
-                                      f"--dhcp-range={it.LAPTOP},{it.LAPTOP},1h",
-                                      "--dhcp-option=3", "--dhcp-leasefile=/dev/null"])
+                                      f"--dhcp-range={it.LAPTOP},{it.LAPTOP},2m",
+                                      "--dhcp-option=3", "--dhcp-leasefile=/dev/null", "--log-dhcp",
+                                      f"--log-facility={self.logs / 'dhcp.log'}"])
         return self
 
     def __exit__(self, *_):
@@ -284,7 +290,8 @@ def main():
     args = parser.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="a14-boot-test-", dir="/var/tmp") as work, Network():
+    with tempfile.TemporaryDirectory(prefix="a14-boot-test-", dir="/var/tmp") as work, \
+            Network(args.logs):
         work = Path(work)
         machine, bench = Machine(None, work, args.logs), Bench(work / "image-test")
         try:
