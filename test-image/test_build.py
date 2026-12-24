@@ -51,6 +51,12 @@ class TestArchive(unittest.TestCase):
             self.assertIn(b"%08X" % 500, self.pack(folder))
 
 
+    def test_folder_sizes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.tree(folder, ["a", "b/two"])
+            self.assertEqual(bd.folder_sizes(Path(folder)), {Path("."): 6, Path("b"): 5})
+
+
 class TestFirmware(unittest.TestCase):
     WHENCE = "File: qcom/glymur/a.mbn\nLink: qcom/glymur/cdspr.jsn -> ../eliza/cdspr.jsn\n" \
              "Link: other/x -> y\n"

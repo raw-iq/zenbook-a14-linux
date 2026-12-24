@@ -58,7 +58,7 @@ jobs:
       - name: Build the image
         run: |
           sudo /usr/bin/python3 -I test-image/build.py --out "$RUNNER_TEMP/out"
-          sudo chown -R "$USER" "$RUNNER_TEMP/out"
+          sudo chown -R "$USER:" "$RUNNER_TEMP/out"
 
       - name: SHA-256
         run: |

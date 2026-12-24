@@ -287,6 +287,17 @@ def clean(root):
     (root / "init").symlink_to("usr/lib/systemd/systemd")
 
 
+def folder_sizes(root):
+    """{folder: bytes of the files below it}, for every folder below root."""
+    sizes = {}
+    for path in root.rglob("*"):
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            for parent in path.relative_to(root).parents:
+                sizes[parent] = sizes.get(parent, 0) + info.st_size
+    return sizes
+
+
 def check_root(root):
     """What must and must not be in the image."""
     problems = [f"no {name}" for name in ("usr/lib/systemd/systemd", "usr/sbin/sshd",
@@ -422,8 +433,10 @@ def build(args):
                   f"/work/{target.relative_to(work)}")
         clean(root)
         check_root(root)
-        used = sum(p.lstat().st_size for p in root.rglob("*") if p.is_file())
-        say(f"packing the root, {used} bytes")
+        sizes = folder_sizes(root)
+        say(f"packing the root, {sizes[Path('.')] // MIB} MiB; the largest folders:")
+        for path, size in sorted(sizes.items(), key=lambda item: -item[1])[1:25]:
+            say(f"  {size // MIB:5} MiB {path}")
         packer = subprocess.Popen(["chroot", work / "tools", "zstd", "-q", "-19", "-T4", "-o",
                                    "/work/drive/root.cpio.zst"], stdin=subprocess.PIPE)
         with packer.stdin:
