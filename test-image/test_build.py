@@ -44,6 +44,18 @@ class TestArchive(unittest.TestCase):
             subprocess.run(["cpio", "-idm", "--quiet"], input=data, cwd=second, check=True)
             self.assertEqual(os.readlink(Path(second) / "link"), "b/two")
 
+    def test_hard_links(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as out:
+            (Path(folder) / "one").write_bytes(b"x" * 5000)
+            for name in ("two", "zero"):
+                os.link(Path(folder) / "one", Path(folder) / name)
+            data = self.pack(folder)
+            self.assertLess(len(data), 6000)
+            subprocess.run(["cpio", "-id", "--quiet"], input=data, cwd=out, check=True)
+            files = [Path(out) / name for name in ("one", "two", "zero")]
+            self.assertEqual({path.read_bytes() for path in files}, {b"x" * 5000})
+            self.assertEqual(len({path.stat().st_ino for path in files}), 1)
+
     def test_old_times_stay(self):
         with tempfile.TemporaryDirectory() as folder:
             self.tree(folder, ["a"])

@@ -59,10 +59,11 @@ REMOVE = ("boot", "etc/machine-id", "etc/resolv.conf", "etc/ssh/ssh_host_*", "us
           "var/lib/dbus/machine-id", "var/lib/dpkg/*-old", "var/lib/systemd/catalog/database",
           "var/log/*", "etc/*-", "tmp/*", "run/*")
 
-GRUB_MODULES = "part_gpt fat normal configfile linux fdt smbios regexp test echo"
-# In the EFI program: take grub.cfg from the partition the program was started from.
-GRUB_EARLY = """regexp --set=1:device '^\\(([^)]+)\\)' "$cmdpath"
-set root="$device"
+GRUB_MODULES = "part_gpt fat normal configfile linux fdt smbios regexp test echo search"
+VOLUME_ID = "A14A14A1"
+# In the EFI program: take grub.cfg from the partition with the image's volume ID. GRUB's $cmdpath
+# is empty here.
+GRUB_EARLY = f"""search --no-floppy --set=root --fs-uuid {VOLUME_ID[:4]}-{VOLUME_ID[4:]}
 configfile /grub.cfg
 """
 COMMAND_LINE = ("clk_ignore_unused pd_ignore_unused regulator_ignore_unused softlockup_panic=1 "
@@ -88,7 +89,6 @@ FREE = 96 * MIB         # room on the FAT file system for the Pi's firmware.cpio
 # Fixed, so that two builds are the same; the sticks they are on never meet in one machine.
 DISK_ID = "A14A14A1-0000-4000-8000-000000000001"
 PARTITION_ID = "A14A14A1-0000-4000-8000-000000000002"
-VOLUME_ID = "A14A14A1"
 
 
 class Failure(Exception):
@@ -105,8 +105,8 @@ def run(*argv, **options):
 
 # The archive
 
-def cpio_header(number, mode, uid, gid, mtime, size, rdev, name):
-    fields = (number, mode, uid, gid, 1, mtime, size, 0, 0, os.major(rdev), os.minor(rdev),
+def cpio_header(number, mode, uid, gid, mtime, size, rdev, name, links=1):
+    fields = (number, mode, uid, gid, links, mtime, size, 0, 0, os.major(rdev), os.minor(rdev),
               len(name) + 1, 0)
     data = b"070701" + b"".join(b"%08X" % f for f in fields) + name + b"\0"
     return data + bytes(-len(data) % 4)
@@ -122,22 +122,29 @@ def sorted_paths(root):
 
 
 def write_cpio(root, out, epoch):
-    """The tree as a newc archive: sorted, numbered from 1, no time later than epoch."""
-    top, number = os.fsencode(root), 0
-    for number, path in enumerate(sorted_paths(root), 1):
+    """The tree as a newc archive: sorted, numbered from 1, no time later than epoch. The names of
+    a hard-linked file (Ubuntu's coreutils has over a hundred) share a number, and the last one
+    has the data."""
+    top, paths, linked = os.fsencode(root), list(sorted_paths(root)), {}
+    for number, path in enumerate(paths, 1):
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode):
+            linked.setdefault((info.st_dev, info.st_ino), []).append((number, path))
+    for number, path in enumerate(paths, 1):
         info = os.lstat(path)
         kind = stat.S_IFMT(info.st_mode)
-        size = info.st_size if kind == stat.S_IFREG else 0
+        names = linked.get((info.st_dev, info.st_ino), [(number, path)])
+        size = info.st_size if kind == stat.S_IFREG and path == names[-1][1] else 0
         target = os.readlink(path) if kind == stat.S_IFLNK else b""
         device = info.st_rdev if kind in (stat.S_IFCHR, stat.S_IFBLK) else 0
-        out.write(cpio_header(number, info.st_mode, info.st_uid, info.st_gid,
+        out.write(cpio_header(names[0][0], info.st_mode, info.st_uid, info.st_gid,
                               min(int(info.st_mtime), epoch), size or len(target), device,
-                              os.path.relpath(path, top)))
-        if kind == stat.S_IFREG:
+                              os.path.relpath(path, top), len(names)))
+        if size:
             with open(path, "rb") as stream:
                 shutil.copyfileobj(stream, out, MIB)
         out.write(target + bytes(-(size or len(target)) % 4))
-    out.write(empty_archive(number + 1))
+    out.write(empty_archive(len(paths) + 1))
 
 
 def empty_archive(number=1):
@@ -288,11 +295,13 @@ def clean(root):
 
 
 def folder_sizes(root):
-    """{folder: bytes of the files below it}, for every folder below root."""
-    sizes = {}
-    for path in root.rglob("*"):
+    """{folder: bytes of the files below it}, for every folder below root; the first name of a
+    hard-linked file counts."""
+    sizes, seen = {}, set()
+    for path in sorted(root.rglob("*")):
         info = path.lstat()
-        if stat.S_ISREG(info.st_mode):
+        if stat.S_ISREG(info.st_mode) and info.st_ino not in seen:
+            seen.add(info.st_ino)
             for parent in path.relative_to(root).parents:
                 sizes[parent] = sizes.get(parent, 0) + info.st_size
     return sizes
