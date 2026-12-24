@@ -1,0 +1,203 @@
+# Test image for the Zenbook A14
+
+Kernels for the Zenbook A14 (UX3407NA) change often, and a new one can break sound, cameras,
+Wi-Fi or suspend, or freeze the laptop hours after it booted. This spec defines a small Linux
+system that the Pi bench serves to the laptop over USB, and a program on the Pi that runs a list
+of hardware checks and long freeze watches in it with nobody present. Every run starts from the
+same image and kernel, so a fault seen in it does not come from what is installed on the laptop. The Pi
+keeps the results, the kernel log and the point the run had reached. After a freeze and a power
+cycle the run goes on by itself.
+
+## Parts
+
+| Part | Where | Purpose |
+|---|---|---|
+| `test-image/build.py` | run by the `test-image` workflow | builds the drive image |
+| `test-image/files/` | copied into the image | boot service, heartbeat, light load, configuration |
+| `test-image/image-test.py` | runs on the Pi as root | prepares the drive, starts a run, runs the checks, keeps the state |
+| `test-image/test_*.py` | the workflow | unit tests |
+| `test-image/boot-test.py` | the workflow | boots the built image in QEMU and runs the program against it |
+
+All programs are Python 3, standard library only. External tools are called with `subprocess`.
+Nothing in the Pi bench image changes.
+
+## Image
+
+- **One file,** `a14-test-image.img`: a GPT with one FAT32 EFI system partition. The laptop's
+  firmware and QEMU boot the same bytes.
+
+| Path | Content |
+|---|---|
+| `EFI/BOOT/BOOTAA64.EFI` | GRUB for arm64 with its modules built in (`grub-mkstandalone`) |
+| `grub.cfg` | one entry, no menu delay |
+| `vmlinuz`, `a14.dtb` | from the pinned kernel release |
+| `root.cpio.zst` | the root file system, modules included, unpacked into memory by the kernel |
+| `run.cpio` | written by the Pi: SSH key and run settings; an empty archive in the built image |
+| `firmware.cpio` | written by the Pi when it has the ASUS firmware; an empty archive in the built image |
+
+- **Pinned inputs** in `test-image/inputs.json`: the kernel release (tag, file names, SHA-256),
+  the Ubuntu 26.10 archive snapshot (timestamp) and the linux-firmware tag and SHA-256. The first
+  kernel is `7.4.0-rc6-a14-main-56`. `build.py --kernel-deb FILE --dtb FILE` takes another kernel.
+- **Reproducible:** two builds from the same commit give the same SHA-256. Timestamps come from
+  `SOURCE_DATE_EPOCH` (the commit time), file order is sorted, and machine-id, host keys, the
+  FAT volume id and the GPT ids are fixed or made at boot.
+- **Root file system:** `mmdebstrap` with systemd, `openssh-server`, Python 3, `iw`,
+  `wpasupplicant`, `efibootmgr`, `alsa-utils`, the A14 sound topology and UCM files (built as
+  `setup/a14-setup.py` does), Mesa, `vkmark`, `v4l-utils`, `stress-ng`, `ethtool`. No desktop.
+  linux-firmware files are limited to the directories the A14 uses.
+- **Device tree:** GRUB loads `a14.dtb` only when the DMI product name contains `UX3407NA`. In
+  QEMU the machine's own device tree is used.
+- **Command line:** `clk_ignore_unused pd_ignore_unused regulator_ignore_unused
+  softlockup_panic=1 hung_task_panic=1 panic=10 module_blacklist=nvme console=tty0`, plus
+  `console=ttyAMA0` in QEMU. The internal disk is therefore not visible, and no file system of
+  the laptop is mounted.
+- **No secrets and no ASUS files** are in the built image. SSH accepts keys only.
+- **Size:** the build warns when the image passes 700 MB and fails past 1 GB.
+
+## Boot behaviour
+
+1. **Return to the image.** The service `a14-test-rearm` runs as early as the EFI variables are
+   writable. It sets `BootNext` to the entry the image was started from (`BootCurrent`). A reset
+   or a power cycle in the middle of a run therefore boots the image again. When the run ends the
+   Pi has the entry deleted and `BootNext` cleared, and the laptop boots its own install. A kernel
+   that stops before this service returns to the own install at the next power cycle. In QEMU the
+   service finds no entry to set and says so.
+2. **Network.** The USB link gets its address from the Pi. SSH host keys come from
+   `run.cpio`, made by the Pi for the run, so the Pi knows the image from the laptop's own
+   install by its host key.
+3. **Kernel log.** netconsole sends every kernel message to the Pi over the USB link.
+4. **Safeguards.** `kernel.panic_on_rcu_stall=1`. systemd does not use the hardware watchdog;
+   the heartbeat does.
+
+## Heartbeat
+
+`a14-heartbeat` finds a stuck CPU, names it, and lets the hardware reset the laptop. systemd's
+own use of the watchdog cannot do this: PID 1 needs only one working CPU.
+
+- One thread is pinned to each CPU and notes the time every 2 s. A main thread sends one line a
+  second to the Pi over UDP: the sequence number, the uptime, the age of each CPU's last note, the
+  battery and charger state, and the hottest temperature.
+- The main thread pets `/dev/watchdog0` (30 s timeout) only while every CPU's note is younger
+  than 10 s. When one is older it logs the CPUs, says so to the Pi and stops petting for good.
+- The main thread runs as `SCHED_FIFO`, unpinned, and is woken by the UDP answer from the Pi as
+  well as by its own timer, so a timer lost with a stuck CPU does not stop it.
+- With no watchdog device (QEMU) it does everything else.
+
+A freeze ends in one of three ways, and the Pi records which: `watchdog` (reset within 60 s of the
+last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither did).
+
+## Run
+
+`image-test.py`, on the Pi:
+
+| Command | Action |
+|---|---|
+| `prepare --image FILE [--firmware DIR]` | Copy the image to `/srv/bench/image-test/`, write `run.cpio` and, with `--firmware`, `firmware.cpio` into the copy, and keep both checksums. |
+| `start [--only NAMES] [--boots N] [--light MIN] [--idle MIN]` | Load the drive, create a one-time boot entry on the laptop's own install over SSH, reboot it, and run every step. |
+| `resume` | Go on with the run in progress. A systemd unit made by `start` runs it when the Pi restarts. |
+| `status` | The run's steps with their results, and the step in progress. |
+| `report [RUN]` | Print the summary. |
+| `stop` | End the run: remove the boot entry and send the laptop back to its own install. |
+
+- **State** is on the Pi in `/srv/bench/image-test/<UTC time>/state.json`, written to a new file
+  and renamed. A step is marked `started`, with the boot ID, before it begins and gets its result
+  when it ends.
+- **After a freeze or reset** the program waits for the image to answer with a new boot ID, with
+  no time limit, because a power cycle needs a person. The step that was running is recorded as
+  `froze` or `reset`, with the end of the heartbeat and of the kernel log, and is not repeated. The
+  next step follows.
+- **Too many failures:** after 5 freezes or resets in one run, the remaining steps are recorded as
+  `not run` and the run ends.
+- **The own install** answers instead of the image (its host key is not the run's): the program
+  records it, makes the boot entry again and reboots into the image, at most 3 times in a run.
+- `start` refuses without the drive file, with a run in progress, or when the laptop does not
+  answer.
+
+### Steps
+
+Each step gives `pass`, `fail`, `skip` (with the reason: a missing file, driver or device), `froze`,
+`reset` or `not run`. The numbers it measured are kept with it.
+
+| Step | Passes when |
+|---|---|
+| `boot` | The kernel release is the pinned one, no systemd unit has failed, and all CPUs are online. |
+| `log` | The kernel log has no line of level error or worse outside `test-image/known-log.txt`. |
+| `wifi` | A scan finds networks. With Wi-Fi settings on the Pi, the laptop joins the same network and moves 10 s of traffic to the Pi above 20 Mbit/s. |
+| `audio` | The sound card and its playback and capture devices exist. A 1 kHz tone on each speaker is recorded by the built-in microphones at least 20 dB above the level with no tone. |
+| `cameras` | One frame from the RGB camera and one from the IR camera have the expected size and a pixel variance above a floor. A frame that is dark in both is a `skip` naming the lid and the room. |
+| `gpu` | `vkmark` renders off-screen for 30 s on a device that is not a software renderer, and the kernel log has no GPU fault. |
+| `clock` | The hardware clock can be read and set, and after a reboot with no network time the system time is within 5 s of the Pi's. |
+| `suspend` | 6 suspends with `pm_test=platform` return, then one full suspend is woken by a Wi-Fi magic packet from the Pi, and the kernel's success count rises by 7. |
+| `usb-wake` | One full suspend is woken by `bench wake`. If it is not awake after 60 s the Pi sends the magic packet and the step fails. A Pi without `bench wake` gives a `skip`. |
+| `boots` | N reboots (default 10) each answer within 180 s with a new boot ID and no failed unit. |
+| `light` | The light load runs for its time (default 60 minutes) with every CPU reporting. |
+| `idle` | The laptop does nothing for its time (default 60 minutes) with every CPU reporting, and every cluster entered its idle states. |
+
+- **Order:** as in the table. The steps that can freeze the laptop come last.
+- **Suspend and the heartbeat:** the watchdog is closed before a suspend and opened after it. An
+  RTC alarm at 5 minutes is the second way out of a full suspend.
+- **Light load** (`a14-light`) imitates a desktop in light use: on random CPUs, bursts of 5 to
+  50 ms of work with random pauses, about 5 % of the total, with a short GPU render every 10 s when
+  the GPU step passed. Its random seed is in the result, so a run can be repeated.
+- **Speaker level** in `audio` never passes the driver's ceiling.
+- **Power:** the heartbeat records whether the charger is connected. The run does not need the
+  charger, and the summary gives the state for every freeze.
+
+### Results
+
+`/srv/bench/image-test/<UTC time>/` holds `state.json`, `summary.txt`, `heartbeat.csv`,
+`kernel.log` (netconsole, with the Pi's receive time) and `versions.json`: the image's SHA-256, the
+commit, the kernel release, the BIOS version and the Pi image. `summary.txt` has one line per step.
+
+## Workflow
+
+`.github/workflows/test-image.yml`, on `ubuntu-24.04-arm`, on a push to any branch that changes
+`test-image/` or the workflow, and by manual start:
+
+1. The unit tests.
+2. Two builds in two separate jobs; a third job fails when their SHA-256 differ.
+3. `boot-test.py` on the built image.
+4. The compressed image and its SHA-256 as an artifact, kept 30 days.
+
+## Documentation
+
+`docs/test-image.md`. Opening paragraph: a new kernel for the A14 can break hardware or freeze the
+laptop hours after it booted; this guide shows how to run a fixed set of checks and freeze watches
+from the Pi bench overnight, without touching the laptop's disk, and how to read what they found.
+It is for an A14 owner with the Pi bench. Then: getting the image, the firmware files, starting a
+run, what the laptop does meanwhile, what to do when it froze (hold the power button, press it
+again; the run goes on), results, and going back to the own install.
+
+## Tests
+
+All tests before 5 run in the workflow or on any Linux host.
+
+1. **Unit tests** (unattended): the state file across a stop at every point of a step; the result
+   for a new boot ID during a step, for the own install answering and for too many failures; the
+   heartbeat's decision to pet for fresh, old and missing notes; its line format; the archive
+   written for `run.cpio`; the known-log filter; the tone level calculation; the magic packet; the
+   refusals of `start`; removal of only the boot entry the program made.
+2. **Reproducible build** (unattended): the two builds have the same SHA-256.
+3. **QEMU boot** (unattended): the built image boots in QEMU's `virt` machine with UEFI firmware
+   from a USB drive. SSH answers with the run's host key, no systemd unit has failed, the internal
+   disk driver is not loaded, and netconsole lines and heartbeats arrive.
+4. **Resume in QEMU** (unattended): `image-test.py` runs `boot`, `log`, a 1 minute `light` and a
+   1 minute `idle` against the machine. The machine is killed during `light` and started again: the
+   run records `light` as interrupted, goes on with `idle`, and ends with a summary. A second run
+   has a CPU note held back by a test switch in `run.cpio`: the heartbeat names that CPU and stops
+   petting.
+5. **On the laptop, short** (unattended, started over SSH): a run with `--boots 2 --light 5
+   --idle 5` ends with every step passed or skipped with a reason, the laptop is back on its own
+   install, its boot entries are as before, and the disk's partition table is unchanged.
+6. **A stuck CPU** (unattended): the test switch of test 4 on the laptop: the watchdog resets it,
+   it boots the image again, and the run goes on.
+7. **Overnight** (unattended): a run with the default times.
+8. **On battery** (owner; no tool on the bench can unplug the charger): test 7 with the charger
+   unplugged.
+
+## Limitations
+
+- A freeze that neither the watchdog nor the panic ends needs a person at the power button.
+- With the internal disk hidden, no step tests the disk.
+- Without ASUS's firmware files, `audio` and the battery readings are skipped.
+- The headset jack, HDMI, USB-C display and the lid need hands and are not covered.
