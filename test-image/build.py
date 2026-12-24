@@ -9,6 +9,7 @@ do not matter. Writes DIR/a14-test-image.img; the inputs and their SHA-256 are i
 """
 
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -18,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import types
 from pathlib import Path
 
@@ -94,7 +96,7 @@ class Failure(Exception):
 
 
 def say(text):
-    print(f"build: {text}", flush=True)
+    print(f"build: {time.strftime('%H:%M:%S')} {text}", flush=True)
 
 
 def run(*argv, **options):
@@ -260,6 +262,7 @@ def set_services(root):
     # No file system of the laptop's disk or of the bench drive is mounted.
     generators = root / "etc/systemd/system-generators"
     generators.mkdir(parents=True, exist_ok=True)
+    (generators / "systemd-gpt-auto-generator").unlink(missing_ok=True)
     (generators / "systemd-gpt-auto-generator").symlink_to("/dev/null")
     (root / "etc/fstab").write_text("")
     run("chroot", root, "systemctl", "enable", *(f"{name}.service" for name in ENABLE))
@@ -396,9 +399,11 @@ def build(args):
     say("fetching the inputs")
     files = fetch_inputs(args, inputs, work / "inputs")
     say("making the tools root and the image's root from the Ubuntu snapshot")
-    bootstrap(work / "tools", TOOLS, inputs["ubuntu"])
     root = work / "root"
-    bootstrap(root, PACKAGES, inputs["ubuntu"])
+    with concurrent.futures.ThreadPoolExecutor() as pool:       # the snapshot server is slow
+        for job in [pool.submit(bootstrap, target, packages, inputs["ubuntu"])
+                    for target, packages in ((work / "tools", TOOLS), (root, PACKAGES))]:
+            job.result()
     say("installing the kernel, the firmware and the A14's files")
     release, vmlinuz = install_kernel(root, files["deb"], work)
     unpack_firmware(files["firmware"], root / "usr/lib/firmware")
@@ -417,13 +422,15 @@ def build(args):
                   f"/work/{target.relative_to(work)}")
         clean(root)
         check_root(root)
-        say("packing the root")
+        used = sum(p.lstat().st_size for p in root.rglob("*") if p.is_file())
+        say(f"packing the root, {used} bytes")
         packer = subprocess.Popen(["chroot", work / "tools", "zstd", "-q", "-19", "-T4", "-o",
                                    "/work/drive/root.cpio.zst"], stdin=subprocess.PIPE)
         with packer.stdin:
             write_cpio(root, packer.stdin, epoch)
         if packer.wait() != 0:
             raise Failure("zstd failed")
+        say("making the drive")
         (work / "early.cfg").write_text(GRUB_EARLY)
         tools.run("grub-mkstandalone", "-O", "arm64-efi", "-o", "/work/drive/EFI/BOOT/BOOTAA64.EFI",
                   f"--modules={GRUB_MODULES}", f"--install-modules={GRUB_MODULES}", "--locales=",
@@ -434,8 +441,10 @@ def build(args):
         for name in ("run.cpio", "firmware.cpio"):
             (drive / name).write_bytes(empty_archive())
         image = make_drive(tools, drive, args.out.resolve(), epoch)
-    used = sum(p.stat().st_size for p in drive.rglob("*") if p.is_file())
-    say(f"{image}: {image.stat().st_size} bytes, {used} used, kernel {release}, commit {commit}, "
+    parts = ", ".join(f"{p.name} {p.stat().st_size}" for p in sorted(drive.rglob("*"))
+                      if p.is_file())
+    say(f"files: {parts}")
+    say(f"{image}: {image.stat().st_size} bytes, kernel {release}, commit {commit}, "
         f"SHA-256 {setup.sha256_file(image)}")
     if image.stat().st_size > MAX_SIZE:
         raise Failure(f"the image is larger than {MAX_SIZE} bytes")
