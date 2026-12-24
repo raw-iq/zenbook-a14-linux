@@ -34,6 +34,7 @@ hb = loaded("heartbeat", "files/usr/local/sbin/a14-heartbeat")
 ra = loaded("rearm", "files/usr/local/sbin/a14-test-rearm")
 light = loaded("light", "files/usr/local/sbin/a14-light")
 
+RUN = it.Run
 BOOTS = [f"{n}{n}{n}{n}{n}{n}{n}{n}-0000-4000-8000-000000000000" for n in range(1, 10)]
 A14 = "Zenbook A14 UX3407NA"
 
@@ -105,7 +106,7 @@ class FakeLaptop:
                                "cpus": 2})
         if "systemctl reboot" in command:
             self.power_cycle()
-        return ""
+        return "20.0 30.0" if "/proc/uptime" in command else ""
 
 
 class RunCase(unittest.TestCase):
@@ -251,7 +252,7 @@ class TestRun(RunCase):
         run = self.new("log", attached=True)
         self.laptop.on_own = times
         made = mock.patch.multiple(it.install, bench_disk=lambda user: ("/dev/sda", 1))
-        entry = mock.patch.object(it, "make_entry", lambda run, disk, part: "0007")
+        entry = mock.patch.object(it, "make_entry", lambda run, disk, part, keep: keep("0007"))
         with made, entry:
             run.go()
         return run
@@ -259,7 +260,7 @@ class TestRun(RunCase):
     def test_own_install_is_sent_back(self):
         run = self.own(1)
         self.assertEqual(self.results(), {"log": "pass"})
-        self.assertEqual((run.state["own_install"], run.state["boot_entry"]), (1, "0007"))
+        self.assertEqual((run.state["own_install"], run.state["boot_entry"]), (1, None))
 
     def test_own_install_too_often(self):
         run = self.new("log")
@@ -297,28 +298,398 @@ class TestRun(RunCase):
         self.assertEqual(self.results(), {"boot": "fail", "log": "pass"})
 
 
+class TestReboots(RunCase):
+    def test_crash_on_the_way(self):
+        """The boot after the requested one freezes before SSH answers; a third one does."""
+        run = self.new("boots", "log")
+        cycle = self.laptop.power_cycle
+
+        def twice():
+            self.laptop.power_cycle = cycle
+            cycle()
+            self.laptop.beats(stuck=[1], watchdog="stopped")
+            cycle()
+        self.laptop.power_cycle = twice
+        run.go()
+        self.assertEqual(self.results(), {"boots": "fail", "log": "pass"})
+        self.assertIn("started 2 times for one reboot", run.state["steps"][0]["reason"])
+        self.assertEqual([(b["result"], b["stuck_cpus"]) for b in run.state["between"]],
+                         [("froze", [1])])
+
+    def test_program_stopped_in_a_reboot_that_crashed(self):
+        run = self.new("boots", "log")
+        with mock.patch.object(it.Run, "new_boot", side_effect=Stopped), \
+                self.assertRaises(Stopped):
+            run.go()
+        run.state["boots"] = [BOOTS[0]]
+        run.state["steps"][0].update(status="started", boot=BOOTS[0], rebooting=True, crashed=None)
+        run.save()
+        self.laptop.power_cycle()
+        self.laptop.power_cycle()
+        run = self.program()
+        run.go()
+        self.assertEqual(self.results(), {"boots": "fail", "log": "pass"})
+
+    def test_uptime_much_shorter_than_the_reboot(self):
+        run = self.new("boots")
+        cycle = self.laptop.power_cycle
+
+        def slow():
+            self.clock.now += 120       # a start with no heartbeat
+            cycle()
+        self.laptop.power_cycle = slow
+        run.go()
+        self.assertIn("started more than once", run.state["steps"][0]["reason"])
+
+    def clock_step(self, off=0, late=0):
+        run = self.new("clock")
+        cycle = self.laptop.power_cycle
+
+        def slow():
+            self.clock.now += late
+            cycle()
+        self.laptop.power_cycle = slow
+        now = it.time.time
+
+        def read(command, *_, **__):
+            return {"rtc": now(), "system": now() + (off if command == "clock-read" else 0)}
+        run.read = read
+        uptime = self.laptop.run
+        self.laptop.run = lambda command, **more: str(20.0 + late) if "/proc/uptime" in command \
+            else uptime(command, **more)
+        with mock.patch.object(it.subprocess, "run", return_value=types.SimpleNamespace(
+                stdout="yes\n")):
+            run.go()
+        return run.state["steps"][0]
+
+    def test_clock(self):
+        self.assertEqual(self.clock_step()["result"], "pass")
+        self.assertIn("30", self.clock_step(off=30)["reason"])
+        self.assertIn("the reboot took", self.clock_step(late=it.BOOT_WAIT)["reason"])
+
+
+class TestAfterAPiRestart(RunCase):
+    def test_freeze_the_program_did_not_see(self):
+        """The Pi restarted while the laptop was frozen: the files tell what was stuck."""
+        for named in (True, False):
+            self.laptop = None
+            run = self.new("log", "boot")
+            run.state.update(boots=[BOOTS[0]])
+            run.state["steps"][0].update(status="started", boot=BOOTS[0], tries=1, rebooting=False)
+            self.laptop.beats(stuck=[1] if named else [], watchdog="stopped")
+            if not named:
+                run.state.update(stuck_boot=BOOTS[0], stuck_cpus=[1])
+            run.save()
+            self.laptop.number = 1
+            with mock.patch.object(it, "PI_BOOT", "the Pi's next boot"):
+                run = self.program()
+                run.go()
+            step = run.state["steps"][0]
+            self.assertEqual((step["result"], step["stuck_cpus"]), ("froze", [1]))
+            self.assertEqual(self.results()["boot"], "pass")
+
+
+class Machine(FakeLaptop):
+    """A laptop with its own install, EFI variables and the bench drive. The image makes the next
+    start boot it again, as a14-test-rearm does. ssh: whether the image lets the program in."""
+
+    def __init__(self, base, clock, receiver):
+        super().__init__(base, clock, receiver)
+        self.efi, self.drive, self.ssh, self.off = TestEntries.Efi(), False, True, False
+        self.on_own, self.unit, self.log = 1, None, []
+
+    def start(self):
+        entry, self.efi.next = self.efi.next, None
+        image = self.drive and self.efi.entries.get(entry) == it.LABEL
+        self.on_own, self.off = 0 if image else 1, False
+        self.receiver.link(False, self.clock())
+        self.clock.now += 40
+        self.receiver.link(True, self.clock())
+        self.log.append("image" if image else "own")
+        if image:
+            self.efi.next = entry
+            self.number += 1
+            self.beats()
+
+    def beats(self, **more):
+        if not self.off:
+            super().beats(**more)
+
+    def boot_id(self):
+        return self.boot if self.ssh and not self.off and not self.on_own else None
+
+    def own_answers(self):
+        return not self.off and self.on_own > 0
+
+    def own(self, command, check=True):
+        if not self.own_answers():
+            raise it.install.Failure("ssh: no answer")
+        if "reboot" in command:
+            self.start()
+        return types.SimpleNamespace(stdout=self.efi(command.removeprefix("sudo ")).encode())
+
+    def run(self, command, data=None, timeout=60, check=True):
+        if self.boot_id() is None:
+            raise it.Lost("no answer")
+        if "efibootmgr" in command:
+            return self.efi(command)
+        if "systemctl reboot" in command:
+            self.start()
+            return ""
+        return super().run(command, data, timeout, check)
+
+    def bench(self, *command):
+        self.log.append(" ".join(command[:2]))
+        self.drive = command[1] == "load"
+
+
+class TestWholeRun(RunCase):
+    """start, the unit and stop with a machine, its boot entries and the drive."""
+
+    def setUp(self):
+        super().setUp()
+        (self.base / it.IMAGE).write_bytes(b"")
+        idle = it.Receiver(self.base, "none", clock=self.clock)
+        self.addCleanup(idle.kernel_file.close)
+        self.addCleanup(idle.beats_file.close)
+        self.fresh(idle)
+
+        def sleep(seconds):
+            self.clock.now += seconds
+            self.slept += 1
+            self.machine.beats()
+            self.at.pop(self.slept, lambda: None)()
+            if self.slept == self.killed:
+                raise Stopped
+
+        def receiver(folder, iface):
+            made = original(folder, "none", clock=self.clock)
+            made.start = lambda: None
+            self.addCleanup(made.kernel_file.close)
+            self.addCleanup(made.beats_file.close)
+            self.machine.receiver = made
+            return made
+        original, run = it.Receiver, it.Run
+        for target, name, new in (
+                (it, "Laptop", lambda base, user=None: self.machine), (it, "Receiver", receiver),
+                (it, "Run", lambda *a: run(*a, clock=self.clock, sleep=sleep)),
+                (it, "set_unit", lambda text: setattr(self.machine, "unit", text)),
+                (it.install, "read_settings", lambda: {"user": "user"}),
+                (it.install, "bench", lambda *command: self.machine.bench(*command)),
+                (it.install, "bench_disk", lambda user: ("/dev/sda", 1)),
+                (it.time, "sleep", lambda seconds: None),
+                (it.subprocess, "run", self.systemctl),
+                (it, "SEND_FOR", 0), (it, "LEAVE_FOR", 0)):
+            patch = mock.patch.object(target, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fresh(self, receiver):
+        """A laptop on its own install, and no run in progress."""
+        self.machine = Machine(self.base, self.clock, receiver)
+        self.before = dict(self.machine.efi.entries)
+        self.run_unit = True        # False: the command stops before the unit does anything
+        self.killed = None          # the unit is killed when it has slept this often
+        self.at = {}                # {sleeps of the unit: what happens to the laptop}
+        self.slept = 0
+
+    def systemctl(self, argv, **_):
+        self.assertIn(argv[:2], (["systemctl", "start"], ["systemctl", "restart"]))
+        self.assertIsNotNone(self.machine.unit)
+        if self.run_unit:
+            self.unit()
+
+    def unit(self):
+        """One life of the unit; False when it was killed."""
+        self.slept = 0
+        try:
+            it.cmd_resume(self.args(dir=self.base))
+        except Stopped:
+            return False
+        return True
+
+    def start(self, only="boot,log"):
+        return it.cmd_start(self.args(dir=self.base, only=only, attached=False))
+
+    def stop(self):
+        return it.cmd_stop(self.args(dir=self.base))
+
+    def state(self):
+        return json.loads((it.last_run(self.base) / "state.json").read_text())
+
+    def assertHome(self):
+        """The laptop is on its own install and nothing of the run is left."""
+        self.assertTrue(self.machine.own_answers())
+        self.assertEqual((self.machine.efi.entries, self.machine.efi.next), (self.before, None))
+        self.assertEqual((self.machine.drive, self.machine.unit), (False, None))
+        self.assertIsNone(it.run_in_progress(self.base))
+
+    def test_start_to_end(self):
+        with self.assertRaisesRegex(it.Failure, "the steps are done"):
+            self.start()            # the unit's whole life passes inside systemctl start
+        self.assertEqual([s["result"] for s in self.state()["steps"]], ["pass", "pass"])
+        self.assertEqual(self.machine.log, ["drive load", "image", "drive eject", "own"])
+        self.assertHome()
+
+    def test_command_lost_before_the_unit_works(self):
+        """start does not reboot the laptop: the unit does, whenever it runs."""
+        self.run_unit = False
+        self.start()
+        self.assertEqual(self.machine.log, ["drive load"])
+        self.assertIsNotNone(self.machine.unit)
+        self.assertTrue(self.unit())
+        self.assertHome()
+
+    def test_unit_killed_anywhere(self):
+        for killed in range(1, 60):
+            with self.subTest(killed=killed):
+                self.fresh(self.machine.receiver)
+                self.killed = killed
+                self.run_unit = False
+                self.start()
+                if self.unit():
+                    break
+                self.assertTrue(self.machine.unit or self.machine.own_answers())
+                self.killed = None
+                self.assertTrue(self.unit())
+                self.assertHome()
+        self.assertGreater(killed, 2)
+
+    def test_unit_killed_at_every_write(self):
+        real = it.write_atomic
+        for stop_at in range(1, 60):
+            with self.subTest(stop_at=stop_at):
+                self.fresh(self.machine.receiver)
+                self.run_unit = False
+                self.start()
+                count = 0
+
+                def write(path, text, mode=0o644):
+                    nonlocal count
+                    count += 1
+                    if count == stop_at:
+                        raise Stopped
+                    real(path, text, mode)
+                with mock.patch.object(it, "write_atomic", write):
+                    if self.unit():
+                        break
+                self.assertTrue(self.unit())
+                self.assertHome()
+        self.assertGreater(stop_at, 8)
+
+    def test_laptop_cannot_be_sent(self):
+        with mock.patch.object(it.install, "bench_disk", side_effect=it.install.Failure("no")), \
+                self.assertRaisesRegex(it.Failure, "could not be sent to the image: no"):
+            self.start()
+        self.assertHome()
+
+    def test_error_after_the_entry_was_made(self):
+        real, failed = self.machine.efi, []
+
+        def efi(command):
+            if "--bootnext" in command and not failed:
+                failed.append(command)
+                self.machine.off = True         # and nothing answers for a while
+                raise it.install.Failure("efibootmgr failed")
+            return real(command)
+        efi.entries, efi.next = real.entries, None
+        self.machine.efi = efi
+        self.at[20] = lambda: self.assertIsNone(self.state()["ended"])
+        self.at[21] = lambda: setattr(self.machine, "off", False)
+        with self.assertRaisesRegex(it.Failure, "could not be sent"):
+            self.start()
+        self.assertEqual(real.entries, self.before)
+        self.assertGreater(self.slept, 20)
+        self.assertIsNone(it.run_in_progress(self.base))
+
+    def test_unit_cannot_be_made(self):
+        def broken(text):
+            if text:
+                raise OSError("read-only")
+        with mock.patch.object(it, "set_unit", broken), self.assertRaises(OSError):
+            self.start()
+        self.assertHome()
+
+    def frozen(self):
+        """A run whose laptop froze in the middle and whose unit was killed."""
+        self.run_unit = False
+        self.start("boot,idle")
+        self.at[8] = lambda: setattr(self.machine, "off", True)
+        self.killed = 60
+        self.assertFalse(self.unit())
+        self.assertTrue(self.machine.off)
+
+    def test_stop_with_a_laptop_that_does_not_answer(self):
+        self.frozen()
+        self.run_unit = True
+        for _ in range(2):          # stop can be given again
+            self.killed = 30        # stands for the time after which stop looks at the state
+            with self.assertRaisesRegex(it.Failure, "The drive is ejected"):
+                self.stop()
+            self.assertFalse(self.machine.drive)
+            self.assertIsNotNone(self.machine.unit)
+            self.assertIsNotNone(it.run_in_progress(self.base))
+        self.killed = None
+        self.at[5] = self.machine.start         # the power cycle
+        self.assertTrue(self.unit())
+        self.assertEqual(self.machine.log[-1], "own")
+        self.assertEqual([s["result"] for s in self.state()["steps"]][1], "not run")
+        self.assertHome()
+
+    def test_stop_while_the_image_runs(self):
+        self.run_unit = False
+        self.start("boot,idle")
+        self.killed = 10
+        self.assertFalse(self.unit())
+        self.killed, self.run_unit = None, True
+        self.assertEqual(self.stop(), 0)
+        self.assertEqual(self.state()["why_ended"], "stopped")
+        self.assertHome()
+
+    def test_image_that_never_answers(self):
+        """Every start is a crash before SSH answers. The entry goes when the own install is up."""
+        self.machine.ssh = False
+        for at in range(10, 200, 10):
+            self.at[at] = self.machine.start
+        with self.assertRaisesRegex(it.Failure, "5 starts in a row never answered"):
+            self.start()
+        self.assertEqual(self.machine.log, ["drive load"] + ["image"] * 6 +
+                         ["drive eject", "own"])
+        self.assertEqual({s["result"] for s in self.state()["steps"]}, {"not run"})
+        self.assertHome()
+
+    def test_image_that_never_gets_ready(self):
+        with mock.patch.object(RUN, "make_ready", lambda run, boot: False), \
+                self.assertRaisesRegex(it.Failure, "not ready after 600 s"):
+            self.start()
+        self.assertHome()
+
+
 class TestSuspendSteps(RunCase):
-    READY = {"mac": "02:00:00:00:00:01", "associated": True, "magic_packet": True}
+    READY = {"mac": "02:00:00:00:00:01", "associated": True, "magic_packet": True,
+             "address": "192.0.2.7"}
 
     def test_no_full_suspend(self):
         self.assertIsNone(it.no_full_suspend(self.READY))
         for change, word in (({"mac": None}, "no Wi-Fi device"),
-                             ({"associated": False}, "not associated"),
+                             ({"associated": False}, "not on a Wi-Fi network"),
+                             ({"address": None}, "not on a Wi-Fi network"),
                              ({"magic_packet": False}, "magic packet")):
             self.assertIn(word, it.no_full_suspend({**self.READY, **change}))
 
-    def run_step(self, name, ready, woke="magic packet"):
-        run = self.new(name)
+    def run_step(self, name, ready, woke="magic packet", join=None, ping=0, before=None):
+        run = self.new(name, "suspend")
+        run.state["steps"][1]["result"] = before
         slept = []
 
         def full(run, mac, usb):
             slept.append(usb)
             return woke, 12, 1
         with mock.patch.multiple(it.Run, platform_suspends=lambda run: 6, full_suspend=full,
-                                 join_wifi=lambda run: None,
+                                 join_wifi=lambda run: join,
                                  read=lambda run, command: ready), \
                 mock.patch.object(it.subprocess, "run", return_value=types.SimpleNamespace(
-                    stdout="gadget key type wake drive")):
+                    stdout="gadget key type wake drive", returncode=ping)):
             return getattr(run, "step_" + name)(run.state["steps"][0])[:2], slept
 
     def test_not_put_to_sleep_without_a_way_back(self):
@@ -327,6 +698,36 @@ class TestSuspendSteps(RunCase):
                 (result, reason), slept = self.run_step(name, {**self.READY, **change})
                 self.assertEqual((result, slept), ("skip", []))
                 self.assertIn("no full suspend", reason)
+
+    def test_no_answer_over_wifi(self):
+        for name in ("suspend", "usb_wake"):
+            (result, reason), slept = self.run_step(name, self.READY, ping=1)
+            self.assertEqual((result, slept), ("skip", []))
+            self.assertIn("does not answer the Pi's Wi-Fi", reason)
+            (result, reason), slept = self.run_step(name, {**self.READY, "associated": False},
+                                                    join="the laptop did not join")
+            self.assertEqual((result, slept), ("skip", []))
+            self.assertIn("the laptop did not join", reason)
+
+    def test_no_usb_wake_after_a_freeze_in_suspend(self):
+        (result, reason), slept = self.run_step("usb_wake", self.READY, "usb", before="froze")
+        self.assertEqual((result, slept), ("skip", []))
+        self.assertIn("suspend step", reason)
+
+    def test_what_counts_as_a_usb_wake(self):
+        for code, text, wanted in (
+                (0, "woke the host\n", "usb"), (0, "the host is awake\n", "magic packet"),
+                (1, "bench: the host did not wake within 10 s", "magic packet")):
+            run = self.new("usb-wake")
+            run.start_suspend = lambda mode, count: setattr(self.laptop, "answers", False)
+            run.suspend_result = lambda seconds: {"before": 0, "after": 1}
+
+            def wake(*argv, **more):
+                self.laptop.answers = True
+                return types.SimpleNamespace(returncode=code, stdout=text)
+            with mock.patch.object(it.subprocess, "run", wake), \
+                    mock.patch.object(it, "send_magic", lambda mac: None):
+                self.assertEqual(run.full_suspend("02:00:00:00:00:01", usb=True)[0], wanted)
 
     def test_full_suspend(self):
         self.assertEqual(self.run_step("suspend", self.READY), (("pass", ""), [False]))
@@ -357,6 +758,42 @@ class TestReceiver(RunCase):
                 ({"last_pet": None, "link_down": 900.0}, ("froze", "power cycle"))):
             self.assertEqual(it.how_it_ended({**facts, **change}), wanted)
         self.assertEqual(it.how_it_ended(None)[0], "reset")
+        for change, wanted in (({}, "reset"), ({"link_down": None}, "reset"),
+                               ({"link_down": None, "stuck": [3]}, "froze"),
+                               ({"link_down": 300.0}, "reset")):
+            outcome, cause = it.how_it_ended({**facts, "recovered": "same", **change})
+            self.assertEqual((outcome, "not known" in cause), (wanted, change != {}))
+
+    def test_facts_from_the_files(self):
+        receiver = self.new("log").receiver
+        receiver.heartbeat(beat(BOOTS[0]), 5.0)
+        receiver.heartbeat(beat(BOOTS[0], stuck=[0, 1], watchdog="stopped", ac=0), 8.0)
+        receiver.kernel_data(b"---[ end Kernel panic - not syncing: RCU Stall ]---\n")
+        receiver.heartbeat(beat(BOOTS[1]), 90.0)
+        facts = self.program().receiver.recover(BOOTS[0])
+        self.assertEqual((facts["last_pet"], facts["last_beat"], facts["stuck"], facts["panic"],
+                          facts["sensors"], facts["recovered"]),
+                         (5.0, 8.0, [0, 1], True, {"ac": 0}, "same"))
+        with mock.patch.object(it, "PI_BOOT", "another"):
+            self.assertEqual(receiver.recover(BOOTS[1])["recovered"], "restarted")
+        self.assertIsNone(receiver.recover(BOOTS[2]))
+        with open(self.folder / "heartbeat.csv", "a") as stream:
+            stream.write(f"2026-01-01T00:00:00Z,99,{BOOTS[2]},1")      # the Pi stopped here
+        self.assertIsNone(receiver.recover(BOOTS[2]))
+        self.assertEqual(receiver.boots_after(BOOTS[0]), [BOOTS[1]])
+
+    def test_starts_that_ended(self):
+        receiver = self.new("log").receiver
+        receiver.link(True, 0)
+        receiver.link(False, 5)             # the link of the firmware or a driver: too short
+        receiver.link(True, 10)
+        receiver.link(False, 30)            # no heartbeat
+        receiver.link(True, 40)
+        receiver.heartbeat(beat(BOOTS[0]), 41)
+        receiver.heartbeat(beat(BOOTS[1]), 90)      # the end of the link was not seen
+        receiver.link(False, 100)
+        self.assertEqual(receiver.take_lost(), [None, BOOTS[0], BOOTS[1]])
+        self.assertEqual(receiver.take_lost(), [])
 
     def test_files_and_panic(self):
         run = self.new("log")
@@ -443,16 +880,21 @@ class TestEntries(unittest.TestCase):
     def test_made_and_removed(self):
         efi = self.Efi()
         before = dict(efi.entries)
-        self.assertEqual(it.make_entry(efi, "/dev/sda", 1), "0005")
+        kept = []
+        it.make_entry(efi, "/dev/sda", 1, lambda number: kept.append((number, efi.next)))
+        self.assertEqual(kept, [("0005", None)], "the number is kept before BootNext is set")
         self.assertEqual(efi.next, "0005")
-        self.assertIn("removed", it.remove_entry(efi, "0005"))
+        self.assertIn("0005 removed", it.remove_entries(efi))
         self.assertEqual((efi.entries, efi.next), (before, None))
 
     def test_only_its_own_entry(self):
         efi = self.Efi()
-        self.assertIn("left alone", it.remove_entry(efi, "0004"))
-        self.assertIn("gone already", it.remove_entry(efi, "0009"))
-        self.assertEqual(efi.deleted, [])
+        efi.next = "0002"
+        self.assertIn("no boot entry", it.remove_entries(efi, "0004"))
+        self.assertEqual((efi.deleted, efi.next), ([], "0002"))
+        efi.next = "0009"       # the program's, deleted before
+        it.remove_entries(efi, "0009")
+        self.assertIsNone(efi.next)
 
 
 class TestArchives(unittest.TestCase):
@@ -690,7 +1132,7 @@ class TestRearm(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             self.variables(folder, 4, ra.LABEL)
-            self.assertEqual(ra.rearm(folder), ("BootNext set to 0004", True))
+            self.assertEqual(ra.rearm(folder, True), ("BootNext set to 0004", True))
             self.assertEqual((folder / f"BootNext-{ra.GLOBAL}").read_bytes(),
                              b"\x07\0\0\0\x04\0")
 
@@ -699,11 +1141,27 @@ class TestRearm(unittest.TestCase):
             with tempfile.TemporaryDirectory() as name:
                 folder = Path(name)
                 self.variables(folder, current, label)
-                self.assertIn("no entry to set", ra.rearm(folder)[0])
+                self.assertIn("no entry to set", ra.rearm(folder, True)[0])
                 self.assertFalse((folder / f"BootNext-{ra.GLOBAL}").exists())
 
+    def test_variables_that_appear_late(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder, asked = Path(name), []
+
+            def appear():
+                asked.append(1)
+                if len(asked) == 5:
+                    self.variables(folder, 4, ra.LABEL)
+            self.assertEqual(ra.rearm(folder, True, sleep=lambda _: None, appear=appear),
+                             ("BootNext set to 0004", True))
+            self.assertEqual(len(asked), 5)
+
     def test_no_variables(self):
-        self.assertIn("no BootCurrent", ra.rearm(Path("/nonexistent"))[0])
+        nowhere, slept = Path("/nonexistent"), []
+        line, good = ra.rearm(nowhere, True, sleep=slept.append, appear=lambda: None)
+        self.assertEqual((good, len(slept)), (False, ra.WAIT))
+        self.assertIn("BootCurrent never appeared", line)
+        self.assertTrue(ra.rearm(nowhere, False)[1], "no EFI firmware is no failure")
 
     def test_label_is_the_programs(self):
         self.assertEqual(ra.LABEL, it.LABEL)

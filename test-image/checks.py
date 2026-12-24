@@ -322,10 +322,11 @@ def wake_ready(_):
     """What a full suspend needs to be woken over Wi-Fi."""
     wlan = interface()
     if wlan is None:
-        return {"associated": False, "magic_packet": False, "mac": None}
+        return {"associated": False, "magic_packet": False, "mac": None,
+                "address": None}
     phy = read(f"/sys/class/net/{wlan}/phy80211/name")
     return {"associated": associated(wlan), "mac": read(f"/sys/class/net/{wlan}/address"),
-            "magic_packet": "magic packet" in call("iw", "phy", phy, "wowlan", "show",
+            "address": wifi_address(wlan), "magic_packet": "magic packet" in call("iw", "phy", phy, "wowlan", "show",
                                                    check=False)}
 
 

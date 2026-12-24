@@ -72,8 +72,9 @@ sudo python3 image-test.py start
 `prepare` is needed once for each image. Leave out `--firmware` if you have no firmware files. It
 writes the Pi's key and the firmware into the Pi's copy of the image, so do not pass that copy on.
 
-`start` reboots the laptop, so save your work on it first. The command returns, and the run goes on
-by itself with a systemd service on the Pi, also after the Pi was restarted.
+The laptop reboots, so save your work on it first. A systemd service on the Pi reboots it and does
+the whole run, so the run goes on when the command ends, when your SSH session is lost, and after
+the Pi was restarted.
 
 | Option of `start` | Meaning |
 |---|---|
@@ -105,8 +106,8 @@ camera check. The laptop can run on its charger or on battery.
 | `light` | an hour of light desktop load with every CPU reporting |
 | `idle` | an hour of nothing with every CPU reporting and the CPU clusters idling |
 
-The laptop is put into a real suspend only when it is on Wi-Fi with wake by magic packet on,
-because nothing else is known to wake it. Otherwise that part is skipped.
+The laptop is put into a real suspend only when it is on Wi-Fi with wake by magic packet on and
+answers the Pi over Wi-Fi, because nothing else is known to wake it. Otherwise that part is skipped.
 
 ## After a freeze
 
@@ -115,7 +116,8 @@ frozen laptop does not change for five minutes, hold the power button until the 
 press it again. The laptop boots the image, and the run goes on with the next step. There is no time
 limit, so this can wait until the morning.
 
-After 5 freezes or resets in one run the remaining steps are not run.
+After 5 freezes or resets in one run the remaining steps are not run. The same goes for 5 starts in
+a row that end before the image answers the Pi.
 
 ## Results
 
@@ -141,7 +143,11 @@ The run's folder, `/srv/bench/image-test/<UTC time>/`, holds the details:
 
 ## Going back
 
-At the end of a run the Pi removes the boot entry it made, and the laptop boots its own install.
-The boot order is as it was. `sudo python3 image-test.py stop` ends a run early in the same way. If
-the laptop is frozen then, the command gives up after 10 minutes, and the next power cycle starts
-the laptop's own install.
+At the end of a run the Pi ejects the drive, removes the boot entry it made, and the laptop boots
+its own install. The boot order is as it was. `sudo python3 image-test.py stop` ends a run early in
+the same way.
+
+If the laptop is frozen or off when you give `stop`, the command says so after 10 minutes. The
+drive is ejected by then, so the next power cycle starts the laptop's own install. The run stays in
+progress on the Pi until the laptop answers and the boot entry is removed; `status` shows this.
+You can give `stop` again at any time, and `start` works again once the run has ended.

@@ -53,6 +53,7 @@ load = module("load_test", "load/load-test.py")
 netconsole = module("netconsole", "tools/netconsole.py")
 
 BASE = Path("/srv/bench/image-test")
+PI_BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 IFACE = "usb0"
 WLAN = "wlan0"
 IMAGE = "a14-test-image.img"
@@ -62,10 +63,17 @@ PI, LAPTOP = netconsole.PI, install.LAPTOP
 HEARTBEAT_PORT = 6671
 NETCONSOLE_PORT = 6670              # not 6666, where tools/netconsole.py listens
 UNIT = "a14-image-test.service"
+STOP = "stop"                       # a file in the run's folder: the unit ends the run
 ROOT_RO = Path("/media/root-ro")    # the running slot's root under the RAM overlay
 
 BOOT_WAIT = 180         # seconds a reboot may take in the boots step
 MAX_FAILURES = 5        # freezes and resets in one run
+MAX_UNREADY = 5         # starts in a row that end before the image is ready
+READY_FOR = 600         # seconds a start that answers may take to get ready
+LINK_FOR = 10           # seconds a link lasts at least that counts as a start without heartbeats
+REBOOT_GAP = 100        # seconds of a reboot that the new kernel's uptime may lack
+SEND_FOR = 180          # seconds start waits for the unit to send the laptop to the image
+LEAVE_FOR = 600         # seconds stop waits for the laptop
 MAX_OWN = 3             # times the laptop is sent back from its own install
 MAX_TRIES = 3           # times a step begins in one boot
 SILENCE = 15            # seconds without a heartbeat before the laptop counts as gone
@@ -267,6 +275,10 @@ def cmd_prepare(args):
 
 # What the laptop sends
 
+BEATS = ("pi_time", "pi_uptime", "boot", "seq", "uptime", "oldest_note", "notes", "stuck",
+         "watchdog", "charger", "battery", "power_w", "temp_c", "pi_boot")
+
+
 class Receiver:
     """The heartbeat and the kernel log as they arrive, in a thread. Facts of each boot are kept
     with the Pi's monotonic time, because its clock can be wrong until its network is up."""
@@ -277,17 +289,17 @@ class Receiver:
         self.boots = {}                     # {boot ID: facts}
         self.numbers = lambda boot: None    # the number of a boot in the run
         self.address = None
-        self.panic = None                   # a panic line since the last heartbeat of a new boot
+        self.link_since = None              # when the USB link came up
+        self.link_boot = None               # the boot whose heartbeats came over it
+        self.lost = []                      # starts that ended: a boot ID, or None without one
         self.lock = threading.Lock()
         self.kernel_file = open(self.folder / "kernel.log", "a", encoding="utf-8")
         self.kernel = load.NetconsoleLog(self.kernel_file)
-        new = not (self.folder / "heartbeat.csv").exists()
         self.beats_file = open(self.folder / "heartbeat.csv", "a", newline="")
         self.beats = csv.writer(self.beats_file)
-        if new:
-            self.beats.writerow(["pi_time", "pi_uptime", "boot", "seq", "uptime", "oldest_note",
-                                 "notes", "stuck", "watchdog", "charger", "battery", "power_w",
-                                 "temp_c"])
+        if not self.beats_file.tell():
+            self.beats.writerow(BEATS)
+            self.beats_file.flush()
 
     def heartbeat(self, data, now):
         try:
@@ -308,11 +320,14 @@ class Receiver:
                          max_age=max(facts["max_age"], *ages.values()))
             if beat["watchdog"] == "petted":
                 facts["last_pet"] = now
+            if self.link_boot not in (None, boot):      # the link's end was not seen
+                self.lost.append(self.link_boot)
+            self.link_boot = boot
         self.beats.writerow([utc(), round(now, 1), boot, beat["seq"], beat["up"],
                              max(ages.values()), " ".join(str(a) for a in ages.values()),
                              " ".join(str(c) for c in beat["stuck"]), beat["watchdog"],
                              sensors.get("ac"), sensors.get("battery"), sensors.get("power"),
-                             sensors.get("temp")])
+                             sensors.get("temp"), PI_BOOT])
         self.beats_file.flush()
 
     def kernel_data(self, data):
@@ -325,6 +340,19 @@ class Receiver:
         facts = self.boots.get(self.boot)
         if not up and facts and facts["link_down"] is None:
             facts["link_down"] = now
+        with self.lock:
+            if up:
+                self.link_since = now if self.link_since is None else self.link_since
+            elif self.link_since is not None:
+                if self.link_boot or now - self.link_since >= LINK_FOR:
+                    self.lost.append(self.link_boot)
+                self.link_since = self.link_boot = None
+
+    def take_lost(self):
+        """The starts that ended since the last call."""
+        with self.lock:
+            lost, self.lost = self.lost, []
+        return lost
 
     def carrier(self):
         try:
@@ -386,6 +414,42 @@ class Receiver:
                     kernel.append(text.rstrip("\n"))
         return {"heartbeat": list(rows), "kernel": list(kernel)}
 
+    def rows(self):
+        """The whole lines of heartbeat.csv; the Pi can have stopped in the middle of one."""
+        with open(self.folder / "heartbeat.csv", newline="") as stream:
+            for row in csv.DictReader(stream, BEATS):
+                if row["pi_boot"] and row["pi_boot"] != "pi_boot":
+                    yield row
+
+    def recover(self, boot):
+        """The facts of a boot from the files, for a program that started after its end; None
+        when they have none. Its times count only if the Pi did not restart either."""
+        facts = None
+        for row in self.rows():
+            if row["boot"] != boot:
+                continue
+            now = float(row["pi_uptime"])
+            facts = facts or {"last_pet": None, "link_down": None, "panic": False}
+            facts.update(last_beat=now, stuck=[int(cpu) for cpu in row["stuck"].split()],
+                         sensors={"ac": int(row["charger"]) if row["charger"] else None},
+                         recovered="same" if row["pi_boot"] == PI_BOOT else "restarted")
+            if row["watchdog"] == "petted":
+                facts["last_pet"] = now
+        if facts:
+            facts["panic"] = any("Kernel panic - not syncing" in text
+                                 for text in self.tail(boot)["kernel"])
+        return facts
+
+    def boots_after(self, old):
+        """The boot IDs in heartbeat.csv after the last line of old, in order."""
+        found = []
+        for row in self.rows():
+            if row["boot"] == old:
+                found = []
+            elif row["boot"] not in found:
+                found.append(row["boot"])
+        return found
+
 
 def how_it_ended(facts):
     """(result, cause) of a boot that ended unasked, from what the Pi received of it."""
@@ -394,6 +458,9 @@ def how_it_ended(facts):
     stuck, down = facts["stuck"], facts["link_down"]
     if facts["panic"]:
         return "froze", "panic"
+    if facts.get("recovered") and (down is None or (
+            not stuck and down - facts["last_beat"] > RESET_GAP)):
+        return "froze" if stuck else "reset", "not known: the program did not see the end"
     if not stuck and (down is None or down - facts["last_beat"] <= RESET_GAP):
         return "reset", "the heartbeat went on to the reset"
     if down is not None and facts["last_pet"] is not None and \
@@ -456,30 +523,29 @@ def entries(run):
             re.findall(r"^Boot([0-9A-F]{4})\*?\s+(.*)$", run("efibootmgr"), re.M)}
 
 
-def make_entry(run, disk, partition):
-    """Create the image's entry outside BootOrder and boot it next; returns its number."""
+def make_entry(run, disk, partition, keep):
+    """Create the image's entry outside BootOrder, give its number to keep(), and boot it next."""
     before = set(entries(run))
     run(f"efibootmgr --create-only --disk {disk} --part {partition} --label '{LABEL}' "
         f"--loader '{LOADER}'")
     new = sorted(set(entries(run)) - before)
     if len(new) != 1:
         raise Failure(f"efibootmgr made {len(new)} boot entries, not one")
+    keep(new[0])
     run(f"efibootmgr --bootnext {new[0]}")
-    return new[0]
 
 
-def remove_entry(run, number):
-    """Clear BootNext and delete the entry the program made, and only that one: the number must
-    still have its label. Returns what was done."""
-    if "BootNext:" in run("efibootmgr"):
+def remove_entries(run, number=None):
+    """Delete the program's boot entries, which its label tells from all others, and a BootNext
+    that names one of them or the number in the state. Returns what was done."""
+    text = run("efibootmgr")
+    ours = [n for n, label in entries(run).items() if label == LABEL]
+    following = re.search(r"^BootNext: ([0-9A-F]{4})", text, re.M)
+    if following and following.group(1) in [*ours, number]:
         run("efibootmgr --delete-bootnext")
-    label = entries(run).get(number)
-    if label is None:
-        return f"entry {number} is gone already"
-    if label != LABEL:
-        return f"entry {number} is now {label!r}; left alone"
-    run(f"efibootmgr --delete-bootnum --bootnum {number}")
-    return f"entry {number} removed"
+    for entry in ours:
+        run(f"efibootmgr --delete-bootnum --bootnum {entry}")
+    return f"boot entry {', '.join(ours)} removed" if ours else "no boot entry to remove"
 
 
 # Decisions of the steps
@@ -503,8 +569,8 @@ def no_full_suspend(ready):
     None when it can be woken."""
     if not ready.get("mac"):
         return "no Wi-Fi device to wake it"
-    if not ready.get("associated"):
-        return "the laptop is not associated to Wi-Fi, so nothing could wake it"
+    if not ready.get("associated") or not ready.get("address"):
+        return "the laptop is not on a Wi-Fi network, so nothing could wake it"
     if not ready.get("magic_packet"):
         return "Wi-Fi wake does not list the magic packet, so nothing could wake it"
     return None
@@ -523,6 +589,11 @@ def cluster_check(before, after, a14):
     if not counts and a14:
         idle.append("the kernel lists no CPU clusters")
     return "; ".join(idle) or None, counts
+
+
+def woke_the_host(done):
+    """Whether bench wake woke the laptop: it also ends well when the laptop was awake."""
+    return done.returncode == 0 and "woke the host" in done.stdout
 
 
 def fps(output):
@@ -552,7 +623,8 @@ def new_state(steps, args, seed):
     return {"started": utc(), "ended": None, "why_ended": None, "boot_entry": None,
             "attached": args.attached, "iface": args.iface,
             "options": {"boots": args.boots, "light": args.light, "idle": args.idle, "seed": seed},
-            "boots": [], "stuck_boot": None, "own_install": 0, "between": [], "gpu": None,
+            "sent": args.attached, "unready": [], "boots": [], "stuck_boot": None,
+            "stuck_cpus": [], "own_install": 0, "between": [], "gpu": None,
             "steps": [{"name": name, "status": "waiting", "result": None, "reason": "",
                        "numbers": {}, "boot": None, "tries": 0} for name in steps]}
 
@@ -567,6 +639,7 @@ class Run:
         self.state = json.loads((self.folder / "state.json").read_text())
         self.options = self.state["options"]
         self.ready_boot = None      # the boot whose checks.py is in place
+        self.answered = {}          # {boot ID: when it answered first}
         receiver.numbers = self.boot_number
 
     def save(self):
@@ -599,9 +672,15 @@ class Run:
         return sum(s["result"] in ("froze", "reset") for s in self.state["steps"]) + \
             len(self.state["between"])
 
-    def evidence(self, boot):
+    def facts(self, boot):
+        """What the Pi received of a boot, from the files if the program was not there."""
+        facts = self.receiver.boots.get(boot) or self.receiver.recover(boot)
+        if facts and boot == self.state["stuck_boot"]:
+            facts["stuck"] = facts["stuck"] or self.state["stuck_cpus"]
+        return facts
+
+    def evidence(self, boot, facts):
         """What the Pi has about the end of a boot."""
-        facts = self.receiver.boots.get(boot)
         outcome, cause = how_it_ended(facts)
         sensors = (facts or {}).get("sensors") or {}
         return outcome, {"cause": cause, "stuck_cpus": (facts or {}).get("stuck", []),
@@ -609,34 +688,49 @@ class Run:
                                                                              "not known"),
                          "tail": self.receiver.tail(boot)}
 
+    def record_end(self, boot, facts, step):
+        """A boot ended unasked: the result of the step, or a line between the steps."""
+        outcome, found = self.evidence(boot, facts)
+        text = found["cause"] + (f", stuck CPUs {found['stuck_cpus']}" if found["stuck_cpus"]
+                                 else "")
+        if step:
+            self.finish(step, outcome, text, **found)
+        else:
+            self.state["between"].append(dict(found, result=outcome, reason=text, time=utc()))
+
     def new_boot(self, boot):
         """The image answers with a boot ID the state does not have: say what ended the last one."""
         old = self.state["boots"][-1] if self.state["boots"] else None
-        step = next((s for s in self.state["steps"] if s["status"] == "started"), None)
+        step = self.started()
         self.state["boots"].append(boot)
+        facts, first = self.facts(old), self.receiver.boots.get(boot)
         self.state["stuck_boot"] = None
-        facts, first = self.receiver.boots.get(old), self.receiver.boots.get(boot)
-        if facts and first and facts["link_down"] is None:
+        if facts and first and facts["link_down"] is None and \
+                facts.get("recovered") != "restarted":
             # The link's end was not seen; the new kernel started after it.
             facts["link_down"] = first["first_beat"] - first["first_up"]
         waiting = self.not_back()
         if old is None:
             pass
         elif waiting:
-            _, found = self.evidence(old)
+            _, found = self.evidence(old, facts)
             waiting.update(found)
         elif step and step.get("rebooting"):
             step["boot"] = boot     # the reboot the step asked for
             step["rebooting"] = False
+            crashed = [b for b in self.receiver.boots_after(old) if b != boot]
+            for other in crashed:
+                self.record_end(other, self.facts(other), None)
+            if crashed:
+                step["crashed"] = f"the laptop started {len(crashed) + 1} times for one reboot: " \
+                                  f"{self.state['between'][-1]['reason']}"
         else:
-            outcome, found = self.evidence(old)
-            text = found["cause"] + (f", stuck CPUs {found['stuck_cpus']}" if found["stuck_cpus"]
-                                     else "")
-            if step:
-                self.finish(step, outcome, text, **found)
-            else:
-                self.state["between"].append(dict(found, result=outcome, reason=text, time=utc()))
+            self.record_end(old, facts, step)
         self.save()
+
+    def started(self):
+        """The step in progress, or None."""
+        return next((s for s in self.state["steps"] if s["status"] == "started"), None)
 
     def not_back(self):
         """The step whose suspend the laptop has not come back from, or None."""
@@ -650,17 +744,49 @@ class Run:
         asked = self.clock()
         while True:
             boot = self.laptop.boot_id()
+            self.count_unready()
             if boot and boot != self.state["stuck_boot"]:
                 if boot not in self.state["boots"]:
                     self.new_boot(boot)
                 elif step := self.not_back():
                     step["cause"] = "none: the laptop answered again later"
                     self.save()
+                self.check_limits()
                 if boot == self.ready_boot or self.make_ready(boot):
                     return boot
+                if self.clock() - self.answered.setdefault(boot, self.clock()) > READY_FOR:
+                    raise Failure(f"the image answers but is not ready after {READY_FOR} s")
             elif boot is None and self.clock() - asked > 20 and self.laptop.own_answers():
                 self.own_install()
             self.sleep(3)
+
+    def count_unready(self):
+        """Count the starts that ended and never answered. A start that did answer has its end
+        in the steps or between them."""
+        for boot in self.receiver.take_lost():
+            if boot not in self.state["boots"] and (boot is None or
+                                                    boot not in self.state["unready"]):
+                self.state["unready"].append(boot)
+                self.save()
+                say(f"a start ended with no answer over SSH ({len(self.state['unready'])}; "
+                    f"heartbeats: {'yes' if boot else 'no'})")
+        self.check_limits()
+
+    def check_limits(self):
+        """End the run after too many failures, with a result for the step in progress."""
+        dark = f"{MAX_UNREADY} starts in a row never answered over SSH"
+        step = self.started()
+        if self.failures() >= MAX_FAILURES:
+            if step and step.get("crashed"):
+                self.finish(step, "fail", step["crashed"])
+            raise Failure(f"{MAX_FAILURES} freezes or resets in the run")
+        if len(self.state["unready"]) >= MAX_UNREADY:
+            if step and step["rebooting"]:
+                self.finish(step, "fail", f"after the reboot {dark}")
+            elif step:
+                old = self.state["boots"][-1]
+                self.record_end(old, self.facts(old), step)
+            raise Failure(dark)
 
     def make_ready(self, boot):
         """Wait for the image's start-up to end and put checks.py in place."""
@@ -673,6 +799,7 @@ class Run:
             say(f"the image is not ready yet: {error}")
             return False
         self.ready_boot = boot
+        self.state["unready"] = []
         if not (self.folder / "versions.json").exists():
             write_atomic(self.folder / "versions.json", json.dumps(versions(
                 self.laptop.base, facts), indent=1) + "\n")
@@ -689,6 +816,13 @@ class Run:
             boot_image(self)
         except install.Failure as error:
             say(f"not sent back: {error}")
+
+    def send(self):
+        """The first way into the image."""
+        try:
+            boot_image(self)
+        except (Failure, install.Failure) as error:
+            raise Failure(f"the laptop could not be sent to the image: {error}")
 
     def check(self, *command, data=None, timeout=60):
         """The answer of a checks.py command on the laptop."""
@@ -709,7 +843,7 @@ class Run:
     def watch(self, boot):
         """Raise Lost when the boot's heartbeat stopped or names a stuck CPU."""
         if self.receiver.stuck(boot):
-            self.state["stuck_boot"] = boot
+            self.state.update(stuck_boot=boot, stuck_cpus=self.receiver.stuck(boot))
             self.save()
             raise Lost(f"stuck CPUs {self.receiver.stuck(boot)}")
         silent = self.receiver.silent(boot)
@@ -717,8 +851,9 @@ class Run:
             raise Lost(f"no heartbeat for {silent:.0f} s")
 
     def reboot(self, step):
-        """Reboot into the image as part of a step; returns the seconds to the new boot."""
-        step["rebooting"] = True
+        """Reboot into the image as part of a step; returns the seconds to the new boot. A crash
+        on the way is a Problem."""
+        step.update(rebooting=True, crashed=None)
         self.save()
         start = self.clock()
         try:
@@ -727,8 +862,15 @@ class Run:
             pass
         while True:
             boot = self.wait_image()
+            if step["crashed"]:
+                raise Problem(step["crashed"])
             if not step["rebooting"]:
-                return self.clock() - start
+                seconds = self.clock() - start
+                up = float(self.laptop.run("cat /proc/uptime").split()[0])
+                if seconds - up > REBOOT_GAP:
+                    raise Problem(f"the kernel has run for {up:.0f} s, {seconds:.0f} s after the "
+                                  "reboot was asked for: the laptop started more than once")
+                return seconds
             if self.clock() - start > MAGIC_FOR:
                 raise Problem(f"the laptop did not reboot in {MAGIC_FOR} s (boot {boot})")
             self.sleep(3)
@@ -736,22 +878,32 @@ class Run:
     # The loop
 
     def go(self):
+        """The whole run. When why_ended is set, only the way out is left."""
         try:
-            while (step := self.current()) is not None:
-                boot = self.wait_image()
-                if step["status"] == "done":
-                    continue        # a new boot ended it
-                if self.failures() >= MAX_FAILURES:
-                    self.give_up(f"{MAX_FAILURES} freezes or resets in the run")
-                    break
-                if step["tries"] >= MAX_TRIES:
-                    self.finish(step, "fail", f"interrupted {MAX_TRIES} times without a new boot")
-                    continue
-                self.begin(step, boot)
-                self.one(step, boot)
+            if self.state["why_ended"] is None:
+                if (self.folder / STOP).exists():
+                    raise Failure("stopped")
+                if not self.state["sent"]:
+                    self.send()
+                self.steps()
+                self.give_up("the steps are done")
         except Failure as error:
             self.give_up(str(error))
-        self.end("the steps are done" if self.state["why_ended"] is None else None)
+        self.leave()
+
+    def steps(self):
+        while (step := self.current()) is not None:
+            boot = self.wait_image()
+            if step["status"] == "done":
+                continue        # a new boot ended it
+            if step.get("crashed"):     # the program stopped in the reboot
+                self.finish(step, "fail", step["crashed"])
+                continue
+            if step["tries"] >= MAX_TRIES:
+                self.finish(step, "fail", f"interrupted {MAX_TRIES} times without a new boot")
+                continue
+            self.begin(step, boot)
+            self.one(step, boot)
 
     def one(self, step, boot):
         try:
@@ -773,17 +925,14 @@ class Run:
 
     def give_up(self, why):
         self.state["why_ended"] = why
+        self.save()
+
+    def leave(self):
+        """Everything after the last step: the run is over once the boot entry is gone."""
         for step in self.state["steps"]:
             if step["status"] != "done":
-                self.finish(step, "not run", why)
-
-    def end(self, why):
-        """Leave the laptop on its own install and write the summary."""
-        if why:
-            self.state["why_ended"] = why
-        self.save()
-        if not self.state["attached"]:
-            leave_image(self)
+                self.finish(step, "not run", self.state["why_ended"])
+        leave_image(self)
         self.state["ended"] = utc()
         self.save()
         write_atomic(self.folder / "summary.txt", summary(self.folder))
@@ -885,11 +1034,13 @@ class Run:
         off = answer["rtc"] - answer["system"]
         if abs(off) > 2:
             return "fail", f"the hardware clock reads {off:.0f} s off after it was set", {}
-        self.reboot(step)
+        seconds = round(self.reboot(step))
         before = time.time()
         system = self.read("clock-read")["system"]
         off = round(system - (before + time.time()) / 2, 1)
-        numbers = {"off_s": off}
+        numbers = {"off_s": off, "reboot_s": seconds}
+        if seconds > BOOT_WAIT:
+            return "fail", f"the reboot took {seconds} s, not {BOOT_WAIT}", numbers
         if abs(off) > CLOCK_SLACK:
             return "fail", f"the clock is {off} s off after a reboot, not within {CLOCK_SLACK}", \
                 numbers
@@ -939,7 +1090,7 @@ class Run:
             done = subprocess.run(["bench", "wake"], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True)
             say(f"bench wake: {done.stdout.strip()}")
-            while woke is None and self.clock() - start < USB_WAKE_FOR:
+            while woke_the_host(done) and woke is None and self.clock() - start < USB_WAKE_FOR:
                 woke = "usb" if self.awake() else None
         magic = self.clock()
         while woke is None:
@@ -958,10 +1109,19 @@ class Run:
     def wake_blocker(self):
         """(reason against a full suspend or None, the laptop's Wi-Fi address)"""
         ready = self.read("wake-ready")
-        if ready["mac"] and not ready["associated"]:
-            self.join_wifi()
+        if ready["mac"] and not (ready["associated"] and ready["address"]):
+            try:
+                reason = self.join_wifi()
+            except (Problem, install.Failure) as problem:
+                reason = str(problem)
+            if reason:
+                return reason, ready["mac"]
             ready = self.read("wake-ready")
-        return no_full_suspend(ready), ready["mac"]
+        blocker = no_full_suspend(ready)
+        if blocker is None and not wifi_reaches(ready["address"]):
+            blocker = "the laptop's Wi-Fi address does not answer the Pi's Wi-Fi, so a magic " \
+                      "packet may not reach it"
+        return blocker, ready["mac"]
 
     def step_suspend(self, _):
         count = self.platform_suspends()
@@ -978,6 +1138,8 @@ class Run:
         return "pass", "", numbers
 
     def step_usb_wake(self, _):
+        if any(s["name"] == "suspend" and s["result"] == "froze" for s in self.state["steps"]):
+            return "skip", "the laptop did not survive the suspend step", {}
         helped = subprocess.run(["bench", "--help"], stdout=subprocess.PIPE, text=True).stdout
         if not re.search(r"\bwake\b", helped):
             return "skip", "this Pi has no bench wake", {}
@@ -1064,6 +1226,12 @@ def count_bytes(server, out):
         out["mbit_s"] = count * 8 / 1e6 / (time.monotonic() - start)
 
 
+def wifi_reaches(address):
+    """Whether the laptop's Wi-Fi answers a ping from the Pi's Wi-Fi."""
+    return subprocess.run(["ping", "-c", "3", "-W", "2", "-I", WLAN, address],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
 def send_magic(mac):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
         link.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -1115,7 +1283,10 @@ def summary(folder):
                      f"{item['charger']}")
     lines.append(f"image starts: {len(state['boots'])}; own install starts: "
                  f"{state['own_install']}")
-    lines.append(f"ended {state['ended'] or 'not yet'}: {state['why_ended'] or 'in progress'}")
+    text = state["why_ended"] or "in progress"
+    if state["why_ended"] and not state["ended"]:
+        text += "; waiting for the laptop to answer, to remove the boot entry"
+    lines.append(f"ended {state['ended'] or 'not yet'}: {text}")
     return "\n".join(lines) + "\n"
 
 
@@ -1125,10 +1296,14 @@ def boot_image(run):
     """From the laptop's own install: make the boot entry (again) and reboot into the image."""
     def own(command):
         return run.laptop.own("sudo " + command).stdout.decode()
-    if run.state["boot_entry"]:
-        say(remove_entry(own, run.state["boot_entry"]))
+
+    def keep(number):
+        run.state["boot_entry"] = number
+        run.save()
+    say(remove_entries(own, run.state["boot_entry"]))
     disk, partition = install.bench_disk(run.laptop.user)
-    run.state["boot_entry"] = make_entry(own, disk, partition)
+    make_entry(own, disk, partition, keep)
+    run.state["sent"] = True
     run.save()
     say(f"boot entry {run.state['boot_entry']} made; the laptop reboots into the image")
     run.laptop.own("sudo systemctl reboot", check=False)
@@ -1137,41 +1312,48 @@ def boot_image(run):
         if run.clock() > end:
             raise Failure("the laptop does not reboot")
         run.sleep(3)
+    run.sleep(3)
+    run.receiver.take_lost()        # the end of the own install is not a start of the image
 
 
 def leave_image(run):
-    """Remove the boot entry from whichever system answers and make sure the laptop is on its own
-    install, then take the drive out."""
-    number, end = run.state["boot_entry"], run.clock() + 600
-    while number:
-        if run.laptop.boot_id():
-            try:
-                say(remove_entry(run.laptop.run, number))
-            except (Lost, Problem) as error:
-                say(f"the boot entry is not removed yet: {error}")
-                run.sleep(5)
-                continue
-            try:
-                run.laptop.run("systemctl reboot", check=False, timeout=30)
-            except Lost:
-                pass
-            break
-        if run.laptop.own_answers():
-            say(remove_entry(lambda c: run.laptop.own("sudo " + c).stdout.decode(), number))
-            break
-        if run.clock() > end:
-            say(f"the laptop does not answer: boot entry {number} is still there")
-            return
-        run.sleep(5)
+    """Take the drive out, so no start gets into the image any more, and remove the boot entry
+    from whichever system answers, however long that takes. Then see the laptop to its own
+    install; it gets there without help too."""
+    def own(command):
+        return run.laptop.own("sudo " + command).stdout.decode()
+    attached = run.state["attached"]
+    ejected, gone, said = attached, False, None
+    while not (ejected and gone):
+        try:
+            if not ejected:
+                install.bench("drive", "eject")
+                ejected = True
+                say("the drive is ejected")
+            system = run.laptop.run if run.laptop.boot_id() else \
+                own if run.laptop.own_answers() else None
+            if system and not gone:
+                say(remove_entries(system, run.state["boot_entry"]))
+                gone = True
+        except (Lost, Problem, install.Failure) as error:
+            if str(error) != said:
+                said = str(error)
+                say(f"not left yet: {said}")
+        if not (ejected and gone):
+            run.sleep(5)
     run.state["boot_entry"] = None
     run.save()
-    end = run.clock() + 600
-    while not run.laptop.own_answers():
+    end = run.clock() + LEAVE_FOR
+    while not attached and not run.laptop.own_answers():
         if run.clock() > end:
-            say("the laptop's own install does not answer after 600 s")
+            say(f"the laptop's own install does not answer after {LEAVE_FOR} s")
             break
+        try:
+            if run.laptop.boot_id():
+                run.laptop.run("systemctl reboot", check=False, timeout=30)
+        except Lost:
+            pass
         run.sleep(5)
-    install.bench("drive", "eject")
 
 
 # The systemd unit on the Pi
@@ -1260,26 +1442,48 @@ def cmd_start(args):
     if args.attached:
         make_run(args.dir, steps, args)
         return cmd_resume(args)
-    install.bench("drive", "load", str(args.dir / IMAGE))
-    time.sleep(5)
-    folder = make_run(args.dir, steps, args)
-    run = Run(folder, laptop, Receiver(folder, args.iface))
+    folder = None
     try:
-        boot_image(run)
-    except Exception:
-        run.state.update(ended=utc(), why_ended="the laptop could not be sent to the image")
-        run.save()
+        install.bench("drive", "load", str(args.dir / IMAGE))
+        time.sleep(5)
+        folder = make_run(args.dir, steps, args)
+        set_unit(unit_text(args.dir))
+        subprocess.run(["systemctl", "start", UNIT], check=True)
+    except Exception:       # no unit runs, and no boot entry was made
+        if folder:
+            state = json.loads((folder / "state.json").read_text())
+            state.update(ended=utc(), why_ended="the run could not be started")
+            write_atomic(folder / "state.json", json.dumps(state, indent=1) + "\n")
+        install.bench("drive", "eject")
+        set_unit(None)
         raise
-    set_unit(unit_text(args.dir))
-    subprocess.run(["systemctl", "start", UNIT], check=True)
-    say(f"the run {folder.name} goes on by itself; see it with: image-test.py status")
+    say(f"the run {folder.name} goes on by itself, also without this command")
+    state = wait_state(folder, lambda state: state["sent"] or state["why_ended"], SEND_FOR)
+    if state["why_ended"]:
+        raise Failure(state["why_ended"])
+    say("the laptop reboots into the image" if state["sent"] else
+        "the laptop is not sent to the image yet")
+    say("see the run with: image-test.py status")
     return 0
+
+
+def wait_state(folder, test, seconds):
+    """The state once test() holds for it, or as it is after some time."""
+    end = time.monotonic() + seconds
+    while True:
+        state = json.loads((folder / "state.json").read_text())
+        if test(state) or time.monotonic() > end:
+            return state
+        time.sleep(2)
 
 
 def cmd_resume(args):
     folder = run_in_progress(args.dir)
     if folder is None:
         say("no run in progress")
+        folder = last_run(args.dir)
+        if folder and not json.loads((folder / "state.json").read_text())["attached"]:
+            set_unit(None)      # the program stopped between the end of the run and this
         return 0
     state = json.loads((folder / "state.json").read_text())
     receiver = Receiver(folder, state["iface"])
@@ -1292,18 +1496,20 @@ def cmd_resume(args):
 
 
 def cmd_stop(args):
+    """The unit ends the run, so it goes on when this command stops or gives up waiting."""
     folder = run_in_progress(args.dir)
     if folder is None:
         raise Failure("no run in progress")
-    state = json.loads((folder / "state.json").read_text())
-    if not state["attached"]:
-        subprocess.run(["systemctl", "stop", UNIT], check=False)
-    run = Run(folder, Laptop(args.dir, None if state["attached"] else
-                             install.read_settings()["user"]), Receiver(folder, state["iface"]))
-    run.give_up("stopped")
-    run.end(None)
-    if not state["attached"]:
-        set_unit(None)
+    write_atomic(folder / STOP, "")
+    if json.loads((folder / "state.json").read_text())["attached"]:
+        return cmd_resume(args)
+    set_unit(unit_text(args.dir))
+    subprocess.run(["systemctl", "restart", UNIT], check=True)
+    if not wait_state(folder, lambda state: state["ended"], LEAVE_FOR)["ended"]:
+        raise Failure(f"the laptop does not answer after {LEAVE_FOR} s. The drive is ejected, so "
+                      "its next start goes to its own install; the boot entry is removed once it "
+                      "answers")
+    say(summary(folder))
     return 0
 
 

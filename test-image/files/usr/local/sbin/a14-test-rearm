@@ -9,15 +9,17 @@ is written.
 
 import os
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-EFIVARS = Path("/sys/firmware/efi/efivars")
+FIRMWARE = Path("/sys/firmware/efi")        # there on every machine started by EFI firmware
+EFIVARS = FIRMWARE / "efivars"
 GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"     # the UEFI specification's global variables
 LABEL = "A14 test image"
 ATTRIBUTES = 7      # non-volatile, boot service access, runtime access
-WAIT = 60           # seconds for the variables to become writable
+WAIT = 60           # seconds for the variables to appear and to become writable
 
 
 def value(folder, name):
@@ -40,8 +42,6 @@ def entry_label(data):
 def current_entry(folder):
     """(number, None) of the Pi's entry the image was started from, or (None, reason)."""
     current = value(folder, "BootCurrent")
-    if current is None or len(current) < 2:
-        return None, "the firmware gives no BootCurrent"
     number = struct.unpack("<H", current[:2])[0]
     entry = value(folder, f"Boot{number:04X}")
     label = entry_label(entry) if entry else None
@@ -59,23 +59,36 @@ def set_next(folder, number):
         os.close(fd)
 
 
-def rearm(folder, wait=WAIT, sleep=time.sleep):
-    """The line to log, and whether it went well."""
-    number, reason = current_entry(folder)
-    if number is None:
-        return f"no entry to set: {reason}", True
+def mount():
+    """systemd mounts efivarfs when it starts, which fails until the variables' driver is there."""
+    if not os.path.ismount(EFIVARS):
+        subprocess.run(["mount", "-t", "efivarfs", "efivarfs", EFIVARS], check=False,
+                       stderr=subprocess.DEVNULL)
+
+
+def rearm(folder, efi, wait=WAIT, sleep=time.sleep, appear=mount):
+    """The line to log, and whether it went well. efi: the machine has EFI firmware."""
+    if not efi:
+        return "no entry to set: no EFI firmware", True
     for left in range(wait, -1, -1):
-        try:
-            set_next(folder, number)
-            return f"BootNext set to {number:04X}", True
-        except OSError as error:
-            failed = error
+        if value(folder, "BootCurrent") is None:
+            failed = "BootNext is not set: BootCurrent never appeared"
+            appear()
+        else:
+            number, reason = current_entry(folder)
+            if number is None:
+                return f"no entry to set: {reason}", True
+            try:
+                set_next(folder, number)
+                return f"BootNext set to {number:04X}", True
+            except OSError as error:
+                failed = f"BootNext could not be set to {number:04X}: {error}"
         if left:
             sleep(1)
-    return f"BootNext could not be set to {number:04X}: {failed}", False
+    return failed, False
 
 
 if __name__ == "__main__":
-    line, good = rearm(EFIVARS)
+    line, good = rearm(EFIVARS, FIRMWARE.is_dir())
     print(f"a14-test-rearm: {line}", flush=True)
     sys.exit(0 if good else 1)

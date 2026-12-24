@@ -15,6 +15,7 @@ import csv
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -255,32 +256,94 @@ def test_stuck(machine, bench, image):
     expect(light["result"] == "froze" and light["stuck_cpus"] == [1], "light froze with CPU 1 stuck")
 
 
-def test_entry(machine, bench):
-    """Test 4, third part: the boot entry, made and removed by the program's own functions."""
-    laptop = bench.laptop
-    boot = bench.boot()
-    listing = laptop.run("efibootmgr")
-    say("boot entries before:\n" + listing)
-    before = it.entries(laptop.run)
-    order = [line for line in listing.splitlines() if line.startswith("BootOrder")]
+def make_entry(laptop):
+    """The boot entry as image-test.py makes it on the own install; returns its number."""
     disk = laptop.run("lsblk -dno PATH,TRAN | awk '$2 == \"usb\" {print $1}'").strip()
-    number = it.make_entry(laptop.run, disk, 1)
+    kept = []
+    it.make_entry(laptop.run, disk, 1, kept.append)
+    return kept[0]
+
+
+def boot_order(laptop):
+    """The boot entries, their order, and whether BootNext is set."""
+    text = laptop.run("efibootmgr")
+    return it.entries(laptop.run), re.findall(r"^BootOrder.*", text, re.M), "BootNext" in text
+
+
+def test_entry(machine, bench):
+    """Test 4, third part: the boot entry, and stop with a machine that is off."""
+    laptop, boot = bench.laptop, bench.boot()
+    before = boot_order(laptop)
+    say(f"boot entries before: {before}")
+    number = make_entry(laptop)
     laptop.run("systemctl reboot", check=False)
-    boot = bench.boot(boot)
+    bench.boot(boot)
 
     def rearmed():
-        text = laptop.run("journalctl -b -u a14-test-rearm -o cat --no-pager; efibootmgr")
-        return f"BootCurrent: {number}" in text and f"BootNext: {number}" in text
+        return f"BootCurrent: {number}" in laptop.run("efibootmgr") and \
+            f"BootNext set to {number}" in laptop.run("journalctl -b -u a14-test-rearm -o cat")
     expect(rearmed(), f"started from entry {number}, a14-test-rearm sets BootNext")
-    machine.off()
-    machine.on()
-    boot = bench.boot(boot)
-    expect(rearmed(), "after a power cut the image starts from the entry again")
-    say(it.remove_entry(laptop.run, number))
-    listing = laptop.run("efibootmgr")
-    expect(it.entries(laptop.run) == before and "BootNext" not in listing and
-           [line for line in listing.splitlines() if line.startswith("BootOrder")] == order,
-           "the boot entries and their order are as before")
+    program = bench.spawn("start", "--attached", "--only", "idle", "--idle", "60")
+    try:
+        wait(lambda: it.last_run(bench.base) and not bench.state()["ended"] and
+             bench.step("idle")["status"] == "started", 600, "the idle step")
+        program.kill()
+        program.wait()
+        machine.off()
+        for given in ("stop", "stop again, after the first one was killed"):
+            program = bench.spawn("stop")
+            time.sleep(40)
+            state = bench.state()
+            expect(program.poll() is None and state["why_ended"] == "stopped" and
+                   not state["ended"], f"{given}: the run waits for the machine")
+            if given == "stop":
+                program.kill()
+                program.wait()
+        machine.on()
+        in_time(program, BOOT_LIMIT, "stop")
+    finally:
+        program.kill()
+    expect(bench.step("idle")["result"] == "not run" and bench.state()["ended"], "the run ended")
+    expect(rearmed(), "after the power cut the image had started from the entry again")
+    expect(boot_order(laptop) == before, "the boot entries and their order are as before")
+
+
+def test_dark(machine, bench):
+    """Test 4, fourth part: the image starts again and again and never lets the program in."""
+    laptop, before = bench.laptop, boot_order(bench.laptop)
+    make_entry(laptop)
+    known, key = bench.base / "known_hosts", (bench.base / "known_hosts").read_text()
+    program = bench.spawn("start", "--attached", "--only", "light,idle", "--light", "60")
+    try:
+        wait(lambda: not bench.state()["ended"] and bench.step("light")["status"] == "started",
+             600, "the light step")
+        known.write_text("")
+        machine.off()
+        for start in range(1, it.MAX_UNREADY + 1):
+            seen = {row["boot"] for row in bench.beats()}
+            time.sleep(5)
+            machine.on()
+            if start <= 2:
+                wait(lambda: {row["boot"] for row in bench.beats()} - seen, BOOT_LIMIT,
+                     "a heartbeat of the new start")
+            else:
+                time.sleep(20)          # cut off before the heartbeat
+            machine.off()
+            wait(lambda: len(bench.state()["unready"]) == start, 60, f"start {start} is counted")
+        state = wait(lambda: bench.state()["why_ended"] and bench.state(), 60, "the limit")
+        expect("never answered" in state["why_ended"] and not state["ended"] and
+               program.poll() is None, "the steps are over and the run waits for the machine")
+        expect([s["result"] for s in state["steps"]] == ["reset", "not run"] and
+               [bool(boot) for boot in state["unready"]] == [True, True, False, False, False],
+               "light has its reset, idle was not run")
+        known.write_text(key)
+        machine.on()
+        in_time(program, BOOT_LIMIT, "the run")
+    finally:
+        program.kill()
+        known.write_text(key)
+    print((it.last_run(bench.base) / "summary.txt").read_text())
+    expect(boot_order(laptop) == before, "the boot entries and their order are as before")
 
 
 def main():
@@ -300,6 +363,7 @@ def main():
             test_resume(machine, bench)
             test_stuck(machine, bench, args.image)
             test_entry(machine, bench)
+            test_dark(machine, bench)
         except (Failure, it.Lost, it.Problem, it.Failure, subprocess.CalledProcessError) as error:
             print(f"::error::boot-test: {error}")
             logs = sorted(args.logs.glob("console-*.log"))
