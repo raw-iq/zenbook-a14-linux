@@ -128,14 +128,20 @@ Each step gives `pass`, `fail`, `skip` (with the reason: a missing file, driver 
 | `gpu` | `vkmark` renders off-screen for 30 s on a device that is not a software renderer, and the kernel log has no GPU fault. |
 | `clock` | The hardware clock can be read and set, and after a reboot with no network time the system time is within 5 s of the Pi's. |
 | `suspend` | 6 suspends with `pm_test=platform` return, then one full suspend is woken by a Wi-Fi magic packet from the Pi, and the kernel's success count rises by 7. |
-| `usb-wake` | One full suspend is woken by `bench wake`. If it is not awake after 60 s the Pi sends the magic packet and the step fails. A Pi without `bench wake` gives a `skip`. |
+| `usb-wake` | One full suspend is woken by `bench wake`. If it is not awake after 60 s the Pi sends magic packets and the step fails. A Pi without `bench wake` gives a `skip`. |
 | `boots` | N reboots (default 10) each answer within 180 s with a new boot ID and no failed unit. |
 | `light` | The light load runs for its time (default 60 minutes) with every CPU reporting. |
 | `idle` | The laptop does nothing for its time (default 60 minutes) with every CPU reporting, and every cluster entered its idle states. |
 
 - **Order:** as in the table. The steps that can freeze the laptop come last.
-- **Suspend and the heartbeat:** the watchdog is closed before a suspend and opened after it. An
-  RTC alarm at 5 minutes is the second way out of a full suspend.
+- **Suspend and the heartbeat:** the watchdog is closed before a suspend and opened after it. The
+  clock of the laptop cannot wake it, so a full suspend has one way out: the kernel enables Wi-Fi
+  wake (disconnect and magic packet) by default, and the Pi repeats the magic packet every 10 s
+  until the laptop answers or 5 minutes have passed. If it still does not answer, the step is
+  recorded as `froze` and the run waits for a power cycle like after any other freeze.
+- **No way back, no full suspend:** `suspend` and `usb-wake` need the laptop to be associated to
+  Wi-Fi and `iw phy ... wowlan show` to list the magic packet. Without either, `suspend` does only
+  the `pm_test=platform` suspends, and the full suspend is a `skip` with the reason.
 - **Light load** (`a14-light`) imitates a desktop in light use: on random CPUs, bursts of 5 to
   50 ms of work with random pauses, about 5 % of the total, with a short GPU render every 10 s when
   the GPU step passed. Its random seed is in the result, so a run can be repeated.
