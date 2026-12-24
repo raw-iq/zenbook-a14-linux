@@ -57,11 +57,12 @@ Nothing in the Pi bench image changes.
 ## Boot behaviour
 
 1. **Return to the image.** The service `a14-test-rearm` runs as early as the EFI variables are
-   writable. It sets `BootNext` to the entry the image was started from (`BootCurrent`). A reset
+   writable. It sets `BootNext` to the entry the image was started from (`BootCurrent`), if that
+   entry has the label the Pi gives its own entry (`A14 test image`). A reset
    or a power cycle in the middle of a run therefore boots the image again. When the run ends the
    Pi has the entry deleted and `BootNext` cleared, and the laptop boots its own install. A kernel
    that stops before this service returns to the own install at the next power cycle. In QEMU the
-   service finds no entry to set and says so.
+   service finds no entry with that label at first and says so; the QEMU test then makes one.
 2. **Network.** The USB link gets its address from the Pi. SSH host keys come from
    `run.cpio`, made by the Pi for the run, so the Pi knows the image from the laptop's own
    install by its host key.
@@ -74,13 +75,16 @@ Nothing in the Pi bench image changes.
 `a14-heartbeat` finds a stuck CPU, names it, and lets the hardware reset the laptop. systemd's
 own use of the watchdog cannot do this: PID 1 needs only one working CPU.
 
-- One thread is pinned to each CPU and notes the time every 2 s. A main thread sends one line a
+- One process is pinned to each CPU and notes the time every 2 s in shared memory. They are
+  processes because the threads of one Python program share a lock, and a thread stuck with it
+  would stop the main one before it could name the CPU. The main process sends one line a
   second to the Pi over UDP: the sequence number, the uptime, the age of each CPU's last note, the
-  battery and charger state, and the hottest temperature.
-- The main thread pets `/dev/watchdog0` (30 s timeout) only while every CPU's note is younger
+  battery and charger state, and the hottest temperature. Another process reads the battery and
+  the temperatures, so a driver that does not answer cannot delay a pet.
+- The main process pets `/dev/watchdog0` (30 s timeout) only while every CPU's note is younger
   than 10 s. When one is older it logs the CPUs, says so to the Pi and stops petting for good.
-- The main thread runs as `SCHED_FIFO`, unpinned, and is woken by the UDP answer from the Pi as
-  well as by its own timer, so a timer lost with a stuck CPU does not stop it.
+- The main process runs as `SCHED_FIFO`, unpinned. The Pi sends it a datagram every second, which
+  wakes it as well as its own timer does, so a timer lost with a stuck CPU does not stop it.
 - With no watchdog device (QEMU) it does everything else.
 
 A freeze ends in one of three ways, and the Pi records which: `watchdog` (reset within 60 s of the
@@ -94,7 +98,7 @@ last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither di
 |---|---|
 | `prepare --image FILE [--firmware DIR]` | Copy the image to `/srv/bench/image-test/`, write `run.cpio` and, with `--firmware`, `firmware.cpio` into the copy, and keep both checksums. |
 | `start [--only NAMES] [--boots N] [--light MIN] [--idle MIN]` | Load the drive, create a one-time boot entry on the laptop's own install over SSH, reboot it, and run every step. |
-| `resume` | Go on with the run in progress. A systemd unit made by `start` runs it when the Pi restarts. |
+| `resume` | Go on with the run in progress. A systemd unit made by `start` runs it, also when the Pi restarts. |
 | `status` | The run's steps with their results, and the step in progress. |
 | `report [RUN]` | Print the summary. |
 | `stop` | End the run: remove the boot entry and send the laptop back to its own install. |
@@ -102,6 +106,9 @@ last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither di
 - **State** is on the Pi in `/srv/bench/image-test/<UTC time>/state.json`, written to a new file
   and renamed. A step is marked `started`, with the boot ID, before it begins and gets its result
   when it ends.
+- **The unit across a restart of the Pi:** the Pi's root is a RAM overlay, so `start` writes the
+  unit into the read-only root of the running slot as well (`/media/root-ro`, made writable for
+  that moment). The end of the run removes it.
 - **After a freeze or reset** the program waits for the image to answer with a new boot ID, with
   no time limit, because a power cycle needs a person. The step that was running is recorded as
   `froze` or `reset`, with the end of the heartbeat and of the kernel log, and is not repeated. The
@@ -190,8 +197,10 @@ All tests before 5 run in the workflow or on any Linux host.
 4. **Resume in QEMU** (unattended): `image-test.py` runs `boot`, `log`, a 1 minute `light` and a
    1 minute `idle` against the machine. The machine is killed during `light` and started again: the
    run records `light` as interrupted, goes on with `idle`, and ends with a summary. A second run
-   has a CPU note held back by a test switch in `run.cpio`: the heartbeat names that CPU and stops
-   petting.
+   has a CPU note held back by a test switch in `run.cpio`, in the run's first boot only: the
+   heartbeat names that CPU and stops petting. A third part makes a boot entry in the machine the
+   way `start` does: the image started from it sets `BootNext`, comes back after a power cut, and
+   the end of the run leaves the boot entries as they were.
 5. **On the laptop, short** (unattended, started over SSH): a run with `--boots 2 --light 5
    --idle 5` ends with every step passed or skipped with a reason, the laptop is back on its own
    install, its boot entries are as before, and the disk's partition table is unchanged.
