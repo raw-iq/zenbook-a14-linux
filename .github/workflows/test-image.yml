@@ -133,6 +133,10 @@ jobs:
       - name: Boot it and run image-test.py against it
         run: sudo /usr/bin/python3 -I test-image/boot-test.py image/a14-test-image.img.xz --logs "$RUNNER_TEMP/logs"
 
+      - name: Let the upload read the logs
+        if: always()
+        run: sudo chown -R "$USER:" "$RUNNER_TEMP/logs"
+
       - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@v4

@@ -613,6 +613,13 @@ class TestHeartbeat(unittest.TestCase):
             "seq": 7, "boot": BOOTS[0], "up": 61.23, "ages": {"0": 0.5, "11": 1.1}, "stuck": [],
             "watchdog": "petted", "sensors": {"ac": 1}})
 
+    def test_sensors(self):
+        sample = {"ac": 0, "bat": {"capacity": 80, "power": 5.0}, "temp": {"a": 40.0, "b": 41.5}}
+        self.assertEqual(hb.sensor_data(sample),
+                         {"ac": 0, "battery": 80, "power": 5.0, "temp": 41.5})
+        self.assertEqual(hb.sensor_data({"ac": 0, "bat": {}, "temp": {}}),
+                         {"ac": None, "battery": None, "power": None, "temp": None})
+
     def watchdog(self, folder, nowayout):
         (folder / "dog").write_bytes(b"")
         (folder / "nowayout").write_text(nowayout)

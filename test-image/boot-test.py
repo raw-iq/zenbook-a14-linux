@@ -224,6 +224,7 @@ def test_resume(machine, bench):
     expect(results == {"boot": "pass", "log": "pass", "light": "reset", "idle": "pass"},
            f"results {results}")
     expect(bench.step("light")["tail"]["heartbeat"], "light has the end of the heartbeat")
+    expect(bench.step("light")["charger"] == "not known", "no charger is made up")
     kernel = (folder / "kernel.log").read_text()
     expect("netconsole.py: armed" in kernel, "netconsole lines arrive")
     expect(len(bench.state()["boots"]) == 2, "the run saw two boots")

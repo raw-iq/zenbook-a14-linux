@@ -132,14 +132,19 @@ def note_process(cpu, notes, hold):
     signal.pause()
 
 
+def sensor_data(sample):
+    """The readings for the datagram. Without a battery reading the charger is not known either:
+    the same firmware reports both."""
+    bat = sample["bat"]
+    return {"ac": sample["ac"] if bat else None, "battery": bat.get("capacity"),
+            "power": bat.get("power"), "temp": max(sample["temp"].values(), default=None)}
+
+
 def sensor_process(out):
     import load_test
     while True:
         try:
-            sample = load_test.laptop_sample()
-            bat = sample["bat"]
-            data = {"ac": sample["ac"], "battery": bat.get("capacity"), "power": bat.get("power"),
-                    "temp": max(sample["temp"].values(), default=None)}
+            data = sensor_data(load_test.laptop_sample())
         except (OSError, ValueError) as error:
             data = {"error": str(error)}
         os.write(out, json.dumps(data).encode() + b"\n")
