@@ -89,7 +89,11 @@ the Pi was restarted.
 
 The laptop shows a text screen. It reboots several times, plays a tone on each speaker, sleeps a
 few times and is quiet for long stretches. Leave the lid open and some light in the room for the
-camera check. The laptop can run on its charger or on battery.
+camera check. The laptop can run on its charger or on battery. A short press of the power button
+does nothing; holding it still cuts the power.
+
+During `light` and `idle` the screen normally does not change for hours. To see if the laptop runs,
+press a letter key: if the letter shows on the screen, it runs.
 
 | Step | What it checks |
 |---|---|
@@ -111,10 +115,16 @@ answers the Pi over Wi-Fi, because nothing else is known to wake it. Otherwise t
 
 ## After a freeze
 
-The image resets the laptop itself about 40 s after a CPU stops reporting. If the screen of a
-frozen laptop does not change for five minutes, hold the power button until the laptop is off, then
-press it again. The laptop boots the image, and the run goes on with the next step. There is no time
-limit, so this can wait until the morning.
+A screen that does not change is not a sign of a freeze. Press a letter key: if the letter shows on
+the screen, the laptop runs and needs nothing.
+
+If nothing shows, wait two minutes. The image resets the laptop itself about 40 s after a CPU stops
+reporting. In the `suspend` and `usb-wake` steps wait six minutes, because the laptop can sleep for
+up to five with the screen off.
+
+If the laptop is still stuck, hold the power button until it is off, then press it again. It boots
+the image, and the run goes on with the next step. There is no time limit, so this can wait until
+the morning.
 
 After 5 freezes or resets in one run the remaining steps are not run. The same goes for 5 starts in
 a row that end before the image answers the Pi.
