@@ -53,6 +53,7 @@ Secure Boot must be off: the kernel is not signed.
 | `setup/` | `a14-setup.py`, which installs kernel, firmware, sound and Wi-Fi settings, and the test install that rebuilds the lab laptop from scratch |
 | `firmware/` | `a14-firmware.py`, which extracts the firmware from ASUS's driver package |
 | `pi/` | The Pi test bench: a Raspberry Pi Zero 2 W on the laptop's USB that boots it from a drive, types on its keyboard and gives it a network ([docs/pi-bench.md](docs/pi-bench.md)) |
+| `test-image/` | A small Linux system the laptop boots from the Pi's drive, and the program on the Pi that runs hardware checks and freeze watches in it ([docs/test-image.md](docs/test-image.md)) |
 | `specs/` | The specifications each part is built and tested against |
 
 ## FAQ

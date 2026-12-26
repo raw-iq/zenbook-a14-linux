@@ -1,0 +1,11 @@
+[Match]
+Name=wl*
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=ipv4
+
+[DHCPv4]
+ClientIdentifier=mac

@@ -1,0 +1,5 @@
+Zenbook A14 test image. The Pi bench runs the hardware checks; nothing here needs you.
+This screen can stay the same for hours. To see if the laptop runs, press a letter key:
+if the letter shows here, it runs. If not, wait two minutes; the laptop resets by itself.
+If it is still stuck, hold the power button until it is off, then press it again.
+

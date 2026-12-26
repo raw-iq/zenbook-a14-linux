@@ -1,0 +1,12 @@
+[Unit]
+Description=Heartbeat to the Pi and the hardware watchdog
+
+[Service]
+# Ubuntu deny-lists the watchdog drivers, so the device only appears after this.
+ExecStartPre=-/usr/sbin/modprobe qcom_wdt
+ExecStart=/usr/local/sbin/a14-heartbeat
+# A stop is part of a shutdown: the watchdog stays on and resets a shutdown that hangs.
+TimeoutStopSec=2
+
+[Install]
+WantedBy=multi-user.target
