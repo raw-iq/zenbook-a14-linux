@@ -47,21 +47,22 @@ MCL_CURRENT_FUTURE = 3
 
 
 class Notes:
-    """When each CPU last reported. A CPU that has not reported yet counts from base."""
+    """When each CPU last reported. A CPU that has not reported yet counts from base.
+
+    The memory is a view of doubles: an item of it is stored and loaded as one aligned 8-byte value.
+    struct.pack_into clears the bytes first, and a reader on another CPU can see the zero."""
 
     def __init__(self, cpus, now):
         self.cpus = list(cpus)
         self.base = now
-        self.memory = mmap.mmap(-1, 8 * (max(self.cpus) + 1))
+        self.times = memoryview(mmap.mmap(-1, 8 * (max(self.cpus) + 1))).cast("d")
 
     def write(self, cpu, now):
-        struct.pack_into("<d", self.memory, 8 * cpu, now)
+        self.times[cpu] = now
 
     def ages(self, now):
         """{cpu: seconds since its last note}"""
-        return {cpu: max(0.0, now - max(self.base,
-                                        struct.unpack_from("<d", self.memory, 8 * cpu)[0]))
-                for cpu in self.cpus}
+        return {cpu: max(0.0, now - max(self.base, self.times[cpu])) for cpu in self.cpus}
 
 
 class Judge:

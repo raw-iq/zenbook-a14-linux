@@ -8,10 +8,13 @@ import importlib.util
 import io
 import json
 import math
+import multiprocessing
+import os
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -1028,6 +1031,12 @@ class TestChecks(unittest.TestCase):
                 self.assertEqual(ck.missing("camera", None)["result"], "fail")
 
 
+def write_notes(notes, cpu):
+    os.sched_setaffinity(0, {cpu})
+    while True:
+        notes.write(cpu, time.monotonic())
+
+
 class TestHeartbeat(unittest.TestCase):
     def test_pets_only_with_every_note_fresh(self):
         notes, judge = hb.Notes([0, 1, 5], 100.0), hb.Judge()
@@ -1048,6 +1057,29 @@ class TestHeartbeat(unittest.TestCase):
         notes.write(0, 110.0)
         self.assertFalse(judge.pet(notes.ages(110.5)))
         self.assertEqual(judge.stuck, [1])
+
+    def test_no_half_written_note(self):
+        """A reader on another CPU sees the old note or the new one. A zero would give the
+        time since the machine started."""
+        cpus = os.sched_getaffinity(0)
+        if len(cpus) < 2:
+            self.skipTest("one CPU")
+        writer_cpu, reader_cpu = min(cpus), max(cpus)
+        start = time.monotonic()
+        notes = hb.Notes([writer_cpu], 0.0)
+        notes.write(writer_cpu, start)
+        writer = multiprocessing.get_context("fork").Process(
+            target=write_notes, args=(notes, writer_cpu), daemon=True)
+        writer.start()
+        self.addCleanup(writer.join)
+        self.addCleanup(writer.kill)
+        self.addCleanup(os.sched_setaffinity, 0, cpus)
+        os.sched_setaffinity(0, {reader_cpu})
+        reads = 0
+        while (now := time.monotonic()) < start + 1.5:
+            age = notes.ages(now)[writer_cpu]
+            reads += 1
+            self.assertLess(age, hb.OLD, f"read {reads}, {now - start:.3f} s after the start")
 
     def test_line(self):
         data = hb.line(7, BOOTS[0], 61.234, {0: 0.51, 11: 1.06}, [], "petted", {"ac": 1})
