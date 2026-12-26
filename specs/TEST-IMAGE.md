@@ -72,6 +72,13 @@ Nothing in the Pi bench image changes.
 3. **Kernel log.** netconsole sends every kernel message to the Pi over the USB link.
 4. **Safeguards.** `kernel.panic_on_rcu_stall=1`. systemd does not use the hardware watchdog;
    the heartbeat does.
+5. **Power key.** A short press of the power button does nothing, because logind ignores the key.
+   Holding the button still cuts the power in hardware.
+6. **Screen.** The first console shows a login prompt below a short text. The screen can stay the
+   same for hours in a healthy run, so the text gives the test for a running laptop: press a letter
+   key, and if the letter shows on the screen the laptop runs. If nothing shows, wait two minutes
+   for the image to reset the laptop by itself. If it is still stuck, hold the power button until
+   it is off and press it again. The text has a few lines of at most 90 characters.
 
 ## Heartbeat
 
@@ -84,6 +91,8 @@ own use of the watchdog cannot do this: PID 1 needs only one working CPU.
   second to the Pi over UDP: the sequence number, the uptime, the age of each CPU's last note, the
   battery and charger state, and the hottest temperature. Another process reads the battery and
   the temperatures, so a driver that does not answer cannot delay a pet.
+- A CPU's note is one aligned 8-byte value. It is stored and read in one piece, so the main process
+  sees either the old time or the new one and never a part of a note.
 - The main process pets `/dev/watchdog0` (30 s timeout) only while every CPU's note is younger
   than 10 s. When one is older it logs the CPUs, says so to the Pi and stops petting for good.
 - The main process runs as `SCHED_FIFO`, unpinned. The Pi sends it a datagram every second, which
@@ -204,8 +213,10 @@ commit, the kernel release, the BIOS version and the Pi image. `summary.txt` has
 laptop hours after it booted; this guide shows how to run a fixed set of checks and freeze watches
 from the Pi bench overnight, without touching the laptop's disk, and how to read what they found.
 It is for an A14 owner with the Pi bench. Then: getting the image, the firmware files, starting a
-run, what the laptop does meanwhile, what to do when it froze (hold the power button, press it
-again; the run goes on), results, and going back to the own install.
+run, what the laptop does meanwhile (the screen can stay the same for hours, and a short press of
+the power button does nothing), the key test for a running laptop and what to do when it froze (wait
+two minutes, then hold the power button and press it again; the run goes on), results, and going
+back to the own install.
 
 ## Tests
 
@@ -214,7 +225,8 @@ All tests before 5 run in the workflow or on any Linux host.
 1. **Unit tests** (unattended): the state file across a stop at every point of a step; the result
    for a new boot ID during a step, for the own install answering, for too many failures and for
    starts that never get ready; the end of a run with a laptop that does not answer; the
-   heartbeat's decision to pet for fresh, old and missing notes; its line format; the archive
+   heartbeat's decision to pet for fresh, old and missing notes; notes read on one CPU while
+   another CPU writes them; its line format; the archive
    written for `run.cpio`; the known-log filter; the tone level calculation; the magic packet; the
    refusals of `start`; removal of only the boot entry the program made.
 2. **Reproducible build** (unattended): the two builds have the same SHA-256.
