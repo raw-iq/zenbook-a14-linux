@@ -89,6 +89,7 @@ PLATFORM_SUSPENDS = 6
 ENDED = re.compile(r"a14-heartbeat: the program ended: (.*)")
 CHARGE = "/sys/class/power_supply/qcom-battmgr-bat/charge_control_{}_threshold"
 SCREEN = "timeout 5 sh -c 'cat > /dev/tty1'"
+NO_WIFI = "the Pi has no Wi-Fi settings for the network it is on"
 GPU_SCENES = ("vertex", "texture", "shading")   # 10 s each
 GPU_FAULT = re.compile(r"gpu fault|hangcheck|gmu.*(error|timeout|fault)|\*ERROR\*.*(gpu|gmu|ring)|"
                        r"recover_worker|offending task", re.I)
@@ -590,6 +591,10 @@ def no_full_suspend(ready):
     return None
 
 
+def on_wifi(ready):
+    return bool(ready["associated"] and ready["address"])
+
+
 def cluster_check(before, after, a14):
     """(reason or None, {cluster: {state: entries}}) from two readings of load-test.py _genpd."""
     counts, idle = {}, []
@@ -1028,14 +1033,15 @@ class Run:
         return ("fail" if lines else "pass", f"{len(lines)} unknown lines, first: {lines[0]}"
                 if lines else "", {"unknown": lines[:50]})
 
-    def join_wifi(self):
-        """None once the laptop is on the Pi's Wi-Fi network, else why it is not."""
+    def join_wifi(self, reset=False):
+        """None once the laptop is on the Pi's Wi-Fi network, else why it is not. reset sets the
+        interface down and up first."""
         settings = install.read_settings()
         name = bench.wifi_in_use()
         network = [n for n in settings["networks"] if n["ssid"] == name]
         if not network:
-            return "the Pi has no Wi-Fi settings for the network it is on"
-        answer = self.read("wifi-join", timeout=120,
+            return NO_WIFI
+        answer = self.read("wifi-join", *(["reset"] if reset else []), timeout=180,
                            data=bench.wpa_conf(settings["country"], network).encode())
         if not answer["joined"]:
             return "the laptop did not join the Pi's Wi-Fi network in 60 s"
@@ -1173,14 +1179,38 @@ class Run:
             raise Problem(f"the full suspend failed: {done['error']}")
         return woke, seconds, done["after"] - done["before"]
 
-    def wake_blocker(self):
-        """(reason against a full suspend or None, the laptop's Wi-Fi address)"""
+    def try_wifi(self, reset=False):
+        """As join_wifi(), with an error as the reason."""
+        try:
+            return self.join_wifi(reset)
+        except (Problem, install.Failure) as problem:
+            return str(problem)
+
+    def join_before_suspend(self):
+        """Whether the laptop is on Wi-Fi before the platform suspends; it joins if it can."""
+        try:
+            ready = self.read("wake-ready")
+        except Problem as problem:
+            say(f"Wi-Fi before the suspends: {problem}")
+            return False
+        if not ready["mac"] or on_wifi(ready):
+            return on_wifi(ready)
+        reason = self.try_wifi()
+        if reason:
+            say(f"Wi-Fi before the suspends: {reason}")
+        return reason is None
+
+    def wake_blocker(self, numbers):
+        """(reason against a full suspend or None, the laptop's Wi-Fi hardware address). Joins again
+        when the association did not last through the suspends; numbers gets how that went."""
         ready = self.read("wake-ready")
-        if ready["mac"] and not (ready["associated"] and ready["address"]):
-            try:
-                reason = self.join_wifi()
-            except (Problem, install.Failure) as problem:
-                reason = str(problem)
+        numbers["joined_after"] = on_wifi(ready)
+        if ready["mac"] and not on_wifi(ready):
+            reason, how = self.try_wifi(), "yes"
+            if reason and reason != NO_WIFI:
+                say(f"Wi-Fi after the suspend: {reason}; again with the interface set down and up")
+                reason, how = self.try_wifi(reset=True), "after the interface was set down and up"
+            numbers["joined_again"] = "no" if reason else how
             if reason:
                 return reason, ready["mac"]
             ready = self.read("wake-ready")
@@ -1190,10 +1220,13 @@ class Run:
                       "packet may not reach it"
         return blocker, ready["mac"]
 
-    def step_suspend(self, _):
+    def step_suspend(self, step):
+        numbers = step["numbers"]       # kept also when the laptop does not come back
+        numbers["joined_before"] = self.join_before_suspend()
+        self.save()
         count = self.platform_suspends()
-        numbers = {"platform_suspends": PLATFORM_SUSPENDS, "successes": count}
-        blocker, mac = self.wake_blocker()
+        numbers.update(platform_suspends=PLATFORM_SUSPENDS, successes=count)
+        blocker, mac = self.wake_blocker(numbers)
         if blocker:
             return "skip", f"{PLATFORM_SUSPENDS} platform suspends returned; no full suspend: " \
                            f"{blocker}", numbers
@@ -1210,7 +1243,7 @@ class Run:
         helped = subprocess.run(["bench", "--help"], stdout=subprocess.PIPE, text=True).stdout
         if not re.search(r"\bwake\b", helped):
             return "skip", "this Pi has no bench wake", {}
-        blocker, mac = self.wake_blocker()
+        blocker, mac = self.wake_blocker({})
         if blocker:
             return "skip", f"no full suspend: {blocker}", {}
         woke, seconds, _ = self.full_suspend(mac, usb=True)

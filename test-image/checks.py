@@ -286,14 +286,19 @@ def wifi_address(wlan):
     return found.group(1) if found else None
 
 
-def wifi_join(_):
-    """Join the network of the wpa_supplicant configuration on standard input."""
+def wifi_join(args):
+    """Join the network of the wpa_supplicant configuration on standard input. With the argument
+    reset the interface is set down and up first."""
     wlan = interface()
     config = RUN / "wpa.conf"
     fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as out:
         out.write(sys.stdin.read())
     call("systemctl", "stop", "a14-wpa.service", check=False)
+    if args == ["reset"]:
+        call("ip", "link", "set", wlan, "down")
+        time.sleep(2)
+        call("ip", "link", "set", wlan, "up")
     call("systemd-run", "--unit=a14-wpa", "--collect", "wpa_supplicant", "-i", wlan, "-c", config)
     end = time.monotonic() + 60
     while time.monotonic() < end:

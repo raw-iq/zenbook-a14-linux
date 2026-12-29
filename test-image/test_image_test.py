@@ -818,7 +818,7 @@ class TestSuspendSteps(RunCase):
             slept.append(usb)
             return woke, 12, 1
         with mock.patch.multiple(it.Run, platform_suspends=lambda run: 6, full_suspend=full,
-                                 join_wifi=lambda run: join,
+                                 join_wifi=lambda run, reset=False: join,
                                  read=lambda run, command: ready), \
                 mock.patch.object(it.subprocess, "run", return_value=types.SimpleNamespace(
                     stdout="gadget key type wake drive", returncode=ping)):
@@ -840,6 +840,82 @@ class TestSuspendSteps(RunCase):
                                                     join="the laptop did not join")
             self.assertEqual((result, slept), ("skip", []))
             self.assertIn("the laptop did not join", reason)
+
+    def wifi(self, joins, associated=(False, False), platform=lambda run: 6):
+        """The suspend step with the association before and after the platform suspends and the
+        answers of the joins in turn: (step, what happened in order)."""
+        run, log, seen = self.new("suspend"), [], list(associated)
+        joins = list(joins)
+
+        def join(run, reset=False):
+            log.append("join, reset" if reset else "join")
+            answer = joins.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            if answer is None:
+                seen.insert(0, True)
+            return answer
+
+        def read(run, command):
+            log.append(command)
+            return {**self.READY, "associated": seen.pop(0)}
+
+        def suspends(run):
+            log.append("platform")
+            seen[:] = associated[-1:]
+            return platform(run)
+        with mock.patch.multiple(it.Run, join_wifi=join, read=read, platform_suspends=suspends,
+                                 full_suspend=lambda run, mac, usb: ("magic packet", 12, 1)), \
+                mock.patch.object(it, "wifi_reaches", lambda address: True):
+            run.go()
+        return run.state["steps"][0], log
+
+    def test_joins_before_the_platform_suspends(self):
+        step, log = self.wifi([None], (False, True))
+        self.assertEqual(log, ["wake-ready", "join", "platform", "wake-ready"])
+        self.assertEqual(step["result"], "pass")
+        self.assertEqual((step["numbers"]["joined_before"], step["numbers"]["joined_after"]),
+                         (True, True))
+        self.assertNotIn("joined_again", step["numbers"])
+
+    def test_joins_again_after_the_suspends(self):
+        step, log = self.wifi([None], (True, False))
+        self.assertEqual(log, ["wake-ready", "platform", "wake-ready", "join", "wake-ready"])
+        self.assertEqual((step["result"], step["numbers"]["joined_before"],
+                          step["numbers"]["joined_after"], step["numbers"]["joined_again"]),
+                         ("pass", True, False, "yes"))
+
+    def test_failed_joins(self):
+        """They stop no platform suspend; after them there is one more try with a reset."""
+        for error in ("no", it.Problem("no"), it.install.Failure("no")):
+            step, log = self.wifi([error, error, error])
+            self.assertEqual(log[1:], ["join", "platform", "wake-ready", "join", "join, reset"])
+            self.assertEqual((step["result"], step["numbers"]["joined_before"],
+                              step["numbers"]["joined_again"]), ("skip", False, "no"))
+        step, log = self.wifi(["no", "no", None])
+        self.assertEqual((step["result"], step["numbers"]["joined_again"]),
+                         ("pass", "after the interface was set down and up"))
+        self.assertEqual(self.wifi([it.NO_WIFI] * 2)[1][-1], "join", "nothing to try again with")
+
+    def test_interface_down_and_up_before_a_join(self):
+        for args, wanted in (([], []), (["reset"], ["down", "up"])):
+            calls = []
+            with tempfile.TemporaryDirectory() as folder, mock.patch.multiple(
+                    ck, RUN=Path(folder), interface=lambda: "wlan0", associated=lambda wlan: True,
+                    wifi_address=lambda wlan: "192.0.2.7",
+                    call=lambda *argv, **_: calls.append(argv)), \
+                    mock.patch.object(ck.time, "sleep", lambda seconds: None), \
+                    mock.patch.object(ck.sys, "stdin", io.StringIO("")):
+                self.assertTrue(ck.wifi_join(args)["joined"])
+            self.assertEqual([argv[-1] for argv in calls if argv[0] == "ip"], wanted)
+            self.assertIn("a14-wpa.service", calls[0])
+            self.assertEqual(calls[-1][0], "systemd-run")
+
+    def test_joined_before_is_kept_when_the_suspends_fail(self):
+        def broken(run):
+            raise it.Problem("3 of 6")
+        step, _ = self.wifi([None], platform=broken)
+        self.assertEqual((step["result"], step["numbers"]), ("fail", {"joined_before": True}))
 
     def test_no_usb_wake_after_a_freeze_in_suspend(self):
         (result, reason), slept = self.run_step("usb_wake", self.READY, "usb", before="froze")
