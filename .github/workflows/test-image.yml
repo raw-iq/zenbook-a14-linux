@@ -6,8 +6,18 @@ name: test-image
 on:
   push:
     branches: ['**']
+    # The files outside test-image/ are those that build.py, image-test.py, boot-test.py and the unit
+    # tests read.
     paths:
       - 'test-image/**'
+      - 'load/load-test.py'
+      - 'pi/bench.py'
+      - 'setup/a14-setup.py'
+      - 'setup/test-install.py'
+      - 'setup/topology/GLYMUR-ASUS-Zenbook-A14-UX3407NA.m4'
+      - 'setup/ucm/A14-UX3407NA-HiFi.conf'
+      - 'setup/ucm/GLYMUR-ASUS-Zenbook-A14-UX3407NA.conf'
+      - 'tools/netconsole.py'
       - '.github/workflows/test-image.yml'
   workflow_dispatch:
 
