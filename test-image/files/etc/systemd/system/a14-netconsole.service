@@ -5,6 +5,8 @@ After=systemd-networkd.service
 
 [Service]
 ExecStart=/usr/local/sbin/a14-netconsole
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
