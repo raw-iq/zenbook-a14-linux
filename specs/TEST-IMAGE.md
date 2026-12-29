@@ -69,7 +69,8 @@ Nothing in the Pi bench image changes.
 2. **Network.** The USB link gets its address from the Pi. SSH host keys come from
    `run.cpio`, made by the Pi for the run, so the Pi knows the image from the laptop's own
    install by its host key.
-3. **Kernel log.** netconsole sends every kernel message to the Pi over the USB link.
+3. **Kernel log.** netconsole sends every kernel message to the Pi over the USB link. The service
+   that sets it up is started again 5 s after a failure.
 4. **Safeguards.** `kernel.panic_on_rcu_stall=1`. systemd does not use the hardware watchdog;
    the heartbeat does.
 5. **Power key.** A short press of the power button does nothing, because logind ignores the key.
@@ -78,7 +79,8 @@ Nothing in the Pi bench image changes.
    same for hours in a healthy run, so the text gives the test for a running laptop: press a letter
    key, and if the letter shows on the screen the laptop runs. If nothing shows, wait two minutes
    for the image to reset the laptop by itself. If it is still stuck, hold the power button until
-   it is off and press it again. The text has a few lines of at most 90 characters.
+   it is off and press it again. The text has a few lines of at most 90 characters. Below it the
+   Pi writes one line when a step starts and one with its result when it ends (see Run).
 
 ## Heartbeat
 
@@ -98,6 +100,13 @@ own use of the watchdog cannot do this: PID 1 needs only one working CPU.
 - The main process runs as `SCHED_FIFO`, unpinned. The Pi sends it a datagram every second, which
   wakes it as well as its own timer does, so a timer lost with a stuck CPU does not stop it.
 - With no watchdog device (QEMU) it does everything else.
+- **The program ends by itself:** a crash of the heartbeat is not a freeze. When the service ends
+  other than by a stop, a line in the kernel log says that the program ended and why, and netconsole
+  carries it to the Pi. The service is not started again, because a program that has stopped
+  petting must not begin again.
+- **A child process ends:** the note process of a CPU that has ended does not mean that the CPU is
+  stuck. The main process sees within about a second that it is gone, says so in the kernel log and
+  ends. When the process that reads the sensors ends, the readings stop and everything else goes on.
 
 A freeze ends in one of three ways, and the Pi records which: `watchdog` (reset within 60 s of the
 last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither did).
@@ -141,6 +150,9 @@ last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither di
 - **After a restart of the program** the end of a boot it did not see is read from the last lines of
   `heartbeat.csv` and `kernel.log`. A CPU that was named as stuck, or a panic, makes it `froze`;
   without either it is `reset` with the cause not known.
+- **When the heartbeat program ended,** with no CPU named as stuck and no panic, the step in progress
+  gets `fail` with the reason that the heartbeat program ended. This is not a freeze. The Pi reboots
+  the laptop, also when the watchdog would do it, and the run goes on with the next step.
 - **Too many failures:** after 5 freezes or resets in one run, the remaining steps are recorded as
   `not run` and the run ends.
 - **Starts that never get ready:** a start that ends with no answer over SSH is counted from its
@@ -151,6 +163,16 @@ last pet), `panic` (the RCU stall panic came first) or `power cycle` (neither di
   passed since the request (more than 100 s are missing).
 - **The own install** answers instead of the image (its host key is not the run's): the program
   records it, makes the boot entry again and reboots into the image, at most 3 times in a run.
+- **Screen:** when a step starts and when it ends, the program writes one line to `/dev/tty1` over
+  SSH: the time of the Pi's clock, the step, and for `light` and `idle` the length and the expected
+  end; then the result. Nothing is written in between, because a change of the screen would
+  disturb the `idle` step. After a reboot the line of the step in progress, or the last result, is
+  written again. A write that fails changes nothing in the run.
+- **Charge limit:** `start` reads `charge_control_start_threshold` and
+  `charge_control_end_threshold` of `qcom-battmgr-bat` from the laptop's own install and keeps them
+  in the state. The image gets them at every start in the run once it is ready. When the own
+  install has none, or the image has no battery device (it needs ASUS's firmware), nothing is set
+  and the run goes on.
 - `start` refuses without the drive file, with a run in progress, or when the laptop does not
   answer.
 
@@ -165,10 +187,10 @@ Each step gives `pass`, `fail`, `skip` (with the reason: a missing file, driver 
 | `log` | The kernel log has no line of level error or worse outside `test-image/known-log.txt`. |
 | `wifi` | A scan finds networks. With Wi-Fi settings on the Pi, the laptop joins the same network and moves 10 s of traffic to the Pi above 20 Mbit/s. |
 | `audio` | The sound card and its playback and capture devices exist. A 1 kHz tone on each speaker is recorded by the built-in microphones at least 20 dB above the level with no tone. |
-| `cameras` | One frame from the RGB camera and one from the IR camera have the expected size and a pixel variance above a floor. A frame that is dark in both is a `skip` naming the lid and the room. |
+| `cameras` | Frames from both cameras have the expected size. The RGB frame has a pixel variance above a floor. The IR frame's mean or variance rises by at least 8 (in 8-bit steps) when exposure and analogue gain go from their lowest to their highest values. When the RGB frame and the IR frame at the default values are both dark, the RGB camera is a `skip` naming the lid and the room. |
 | `gpu` | `vkmark` renders off-screen for 30 s on a device that is not a software renderer, and the kernel log has no GPU fault. |
 | `clock` | The hardware clock can be read and set, and after a reboot within 180 s and with no network time the system time is within 5 s of the Pi's. |
-| `suspend` | 6 suspends with `pm_test=platform` return, then one full suspend is woken by a Wi-Fi magic packet from the Pi, and the kernel's success count rises by 7. |
+| `suspend` | The laptop joins the Pi's Wi-Fi network, if it can. 6 suspends with `pm_test=platform` return, then one full suspend is woken by a Wi-Fi magic packet from the Pi, and the kernel's success count rises by 7. |
 | `usb-wake` | One full suspend is woken by `bench wake`: the command ends well, says that it woke the host, and the laptop answers within 60 s. Otherwise the Pi sends magic packets and the step fails. A Pi without `bench wake`, or a `suspend` step that froze, gives a `skip`. |
 | `boots` | N reboots (default 10) each answer within 180 s with a new boot ID and no failed unit. |
 | `light` | The light load runs for its time (default 60 minutes) with every CPU reporting. |
@@ -184,6 +206,15 @@ Each step gives `pass`, `fail`, `skip` (with the reason: a missing file, driver 
   Wi-Fi, `iw phy ... wowlan show` to list the magic packet, and a ping from the Pi's Wi-Fi
   interface to the laptop's Wi-Fi address to be answered right before the suspend. Without one of
   them, `suspend` does only the `pm_test=platform` suspends, and the full suspend is a `skip` with the reason.
+- **Wi-Fi around the suspends:** with Wi-Fi settings on the Pi, `suspend` joins the network before
+  the platform suspends. A join that fails does not stop them. After them the program checks the
+  association and joins again if it was lost. If that fails, it sets the interface down and up and
+  tries once more. `usb-wake` does the same check. The numbers of `suspend` say whether the laptop
+  was joined before (`joined_before`) and after (`joined_after`) the platform suspends and, if it
+  was lost, how it was joined again (`joined_again`).
+- **IR camera:** Linux does not drive the infrared emitter, so an almost uniform dark frame is normal
+  indoors. Highest exposure and gain show light or at least the sensor's noise, so the check
+  needs no scene. The controls are set back afterwards.
 - **Light load** (`a14-light`) imitates a desktop in light use: on random CPUs, bursts of 5 to
   50 ms of work with random pauses, about 5 % of the total, with a short GPU render every 10 s when
   the GPU step passed. Its random seed is in the result, so a run can be repeated.
@@ -200,7 +231,8 @@ commit, the kernel release, the BIOS version and the Pi image. `summary.txt` has
 ## Workflow
 
 `.github/workflows/test-image.yml`, on `ubuntu-24.04-arm`, on a push to any branch that changes
-`test-image/` or the workflow, and by manual start:
+`test-image/`, the workflow or a file of another folder that the image, the programs or the unit
+tests read, and by manual start:
 
 1. The unit tests.
 2. Two builds in two separate jobs; a third job fails when their SHA-256 differ.
@@ -212,10 +244,12 @@ commit, the kernel release, the BIOS version and the Pi image. `summary.txt` has
 `docs/test-image.md`. Opening paragraph: a new kernel for the A14 can break hardware or freeze the
 laptop hours after it booted; this guide shows how to run a fixed set of checks and freeze watches
 from the Pi bench overnight, without touching the laptop's disk, and how to read what they found.
-It is for an A14 owner with the Pi bench. Then: getting the image, the firmware files, starting a
+It is for an A14 owner with the Pi bench. Then: getting the image (GitHub deletes it after 30 days;
+how to start a build by hand and wait for it), the firmware files, starting a
 run, what the laptop does meanwhile (the screen can stay the same for hours, and a short press of
-the power button does nothing), the key test for a running laptop and what to do when it froze (wait
-two minutes, then hold the power button and press it again; the run goes on), results, and going
+the power button does nothing; a run that has not ended goes on when the laptop is connected to the
+Pi again, also days later, and `stop` ends it), the key test for a running laptop and what to do
+when it froze (wait two minutes, then hold the power button and press it again; the run goes on), results, and going
 back to the own install.
 
 ## Tests
@@ -226,8 +260,10 @@ All tests before 5 run in the workflow or on any Linux host.
    for a new boot ID during a step, for the own install answering, for too many failures and for
    starts that never get ready; the end of a run with a laptop that does not answer; the
    heartbeat's decision to pet for fresh, old and missing notes; notes read on one CPU while
-   another CPU writes them; its line format; the archive
-   written for `run.cpio`; the known-log filter; the tone level calculation; the magic packet; the
+   another CPU writes them; a heartbeat whose note process or main process was killed; its line
+   format; the lines on the screen and a screen that cannot be written; joining Wi-Fi around the
+   suspends; the judgement of the camera frames; the charge limit with and without thresholds;
+   the archive written for `run.cpio`; the known-log filter; the tone level calculation; the magic packet; the
    refusals of `start`; removal of only the boot entry the program made.
 2. **Reproducible build** (unattended): the two builds have the same SHA-256.
 3. **QEMU boot** (unattended): the built image boots in QEMU's `virt` machine with UEFI firmware
@@ -237,7 +273,9 @@ All tests before 5 run in the workflow or on any Linux host.
    1 minute `idle` against the machine. The machine is killed during `light` and started again: the
    run records `light` as interrupted, goes on with `idle`, and ends with a summary. A second run
    has a CPU note held back by a test switch in `run.cpio`, in the run's first boot only: the
-   heartbeat names that CPU and stops petting. A third part makes a boot entry in the machine the
+   heartbeat names that CPU and stops petting. In a run between these two the heartbeat program is
+   killed during `light`: the run records a `fail` that names the program, reboots the machine and
+   goes on. A third part makes a boot entry in the machine the
    way `start` does: the image started from it sets `BootNext`, comes back after a power cut, and
    `stop`, given while the machine is off, removes the entry once it is on again. A fourth part
    refuses the program SSH and cuts the power 5 times: the run ends with its steps `not run`, and
