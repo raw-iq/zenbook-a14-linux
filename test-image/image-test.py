@@ -87,6 +87,7 @@ WIFI_SECONDS, WIFI_MBIT = 10, 20
 CLOCK_SLACK = 5
 PLATFORM_SUSPENDS = 6
 ENDED = re.compile(r"a14-heartbeat: the program ended: (.*)")
+SCREEN = "timeout 5 sh -c 'cat > /dev/tty1'"
 GPU_SCENES = ("vertex", "texture", "shading")   # 10 s each
 GPU_FAULT = re.compile(r"gpu fault|hangcheck|gmu.*(error|timeout|fault)|\*ERROR\*.*(gpu|gmu|ring)|"
                        r"recover_worker|offending task", re.I)
@@ -612,6 +613,23 @@ def fps(output):
     return [int(n) for n in re.findall(r"FPS: (\d+)", output)]
 
 
+def clock_text(seconds):
+    return time.strftime("%H:%M %Z", time.localtime(seconds))
+
+
+def screen_line(step, options, now):
+    """The line on the laptop's screen for a step that starts or has ended. The time is the Pi's."""
+    text = f"{clock_text(now)}  {step['name']}: "
+    if step["status"] == "done":
+        text += step["result"] + (f": {step['reason']}" if step["reason"] else "")
+    elif step["name"] in ("light", "idle"):
+        minutes = options[step["name"]]
+        text += f"started, {minutes:g} min, ends at about {clock_text(now + minutes * 60)}"
+    else:
+        text += "started"
+    return "".join(c if c.isprintable() else " " for c in text)[:160]
+
+
 # The run
 
 def run_in_progress(base):
@@ -812,10 +830,24 @@ class Run:
             return False
         self.ready_boot = boot
         self.state["unready"] = []
+        if step := self.started() or self.last_done():
+            self.screen(step)
         if not (self.folder / "versions.json").exists():
             write_atomic(self.folder / "versions.json", json.dumps(versions(
                 self.laptop.base, facts), indent=1) + "\n")
         return True
+
+    def last_done(self):
+        return next((s for s in reversed(self.state["steps"]) if s["status"] == "done"), None)
+
+    def screen(self, step):
+        """One line about a step on the laptop's screen, over the login prompt. The run does not
+        depend on it."""
+        text = screen_line(step, self.options, time.time())
+        try:
+            self.laptop.run(SCREEN, data=f"\r\033[K{text}\r\n".encode(), timeout=20)
+        except (Lost, Problem) as error:
+            say(f"nothing written to the laptop's screen: {error}")
 
     def own_install(self):
         """The laptop is on its own install: send it to the image again."""
@@ -924,7 +956,10 @@ class Run:
                 self.finish(step, "fail", f"interrupted {MAX_TRIES} times without a new boot")
                 continue
             self.begin(step, boot)
+            self.screen(step)
             self.one(step, boot)
+            if step["status"] == "done" and step.get("cause") != "not back":
+                self.screen(step)
 
     def one(self, step, boot):
         try:

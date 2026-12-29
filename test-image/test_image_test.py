@@ -341,6 +341,58 @@ class TestHeartbeatEnds(RunCase):
         self.assertEqual(it.how_it_ended({**facts, "panic": True})[0], "froze")
 
 
+class TestScreen(RunCase):
+    def lines(self):
+        """The lines written to the screen, without the time."""
+        return [data.decode().split("  ", 1)[1].strip() for command, data in self.written
+                if "/dev/tty1" in command]
+
+    def shown(self, *steps, fails=None):
+        run, self.written = self.new(*steps), []
+        original = self.laptop.run
+
+        def record(command, data=None, **more):
+            self.written.append((command, data))
+            if fails and "/dev/tty1" in command:
+                raise fails
+            return original(command, data=data, **more)
+        self.laptop.run = record
+        run.go()
+        return run
+
+    def test_start_and_result(self):
+        self.shown("boot", "log")
+        self.assertEqual(self.lines(), ["boot: started", "boot: pass", "log: started", "log: pass"])
+
+    def test_nothing_during_idle(self):
+        self.shown("idle")
+        commands = [command for command, _ in self.written]
+        first, last = (n for n, c in enumerate(commands) if "/dev/tty1" in c)
+        self.assertTrue(self.lines()[0].startswith("idle: started, 1 min, ends at about "))
+        self.assertFalse([c for c in commands[first + 1:last] if "/dev/tty" in c])
+
+    def test_again_after_a_reboot(self):
+        self.shown("boots")
+        self.assertEqual(self.lines(), ["boots: started"] * 3 + ["boots: pass"])
+
+    def test_failed_write(self):
+        for error in (it.Lost("gone"), it.Problem("no tty1")):
+            self.laptop = None
+            self.shown("boot", "boots", fails=error)
+            self.assertEqual(self.results(), {"boot": "pass", "boots": "pass"})
+
+    def test_line(self):
+        step = {"name": "light", "status": "started", "result": None, "reason": ""}
+        with mock.patch.dict(os.environ, TZ="UTC"):
+            time.tzset()
+            line = it.screen_line(step, {"light": 90}, 3600 * 23)
+            done = it.screen_line({**step, "status": "done", "result": "fail",
+                                   "reason": "a\x1b[2Jb" + "x" * 300}, {}, 0)
+        time.tzset()
+        self.assertEqual(line, "23:00 UTC  light: started, 90 min, ends at about 00:30 UTC")
+        self.assertEqual((done[:28], len(done)), ("00:00 UTC  light: fail: a [2", 160))
+
+
 class TestReboots(RunCase):
     def test_crash_on_the_way(self):
         """The boot after the requested one freezes before SSH answers; a third one does."""
