@@ -87,6 +87,7 @@ WIFI_SECONDS, WIFI_MBIT = 10, 20
 CLOCK_SLACK = 5
 PLATFORM_SUSPENDS = 6
 ENDED = re.compile(r"a14-heartbeat: the program ended: (.*)")
+CHARGE = "/sys/class/power_supply/qcom-battmgr-bat/charge_control_{}_threshold"
 SCREEN = "timeout 5 sh -c 'cat > /dev/tty1'"
 GPU_SCENES = ("vertex", "texture", "shading")   # 10 s each
 GPU_FAULT = re.compile(r"gpu fault|hangcheck|gmu.*(error|timeout|fault)|\*ERROR\*.*(gpu|gmu|ring)|"
@@ -649,9 +650,9 @@ def last_run(base):
     return folder if (folder / "state.json").is_file() else None
 
 
-def new_state(steps, args, seed):
+def new_state(steps, args, seed, charge=None):
     return {"started": utc(), "ended": None, "why_ended": None, "boot_entry": None,
-            "attached": args.attached, "iface": args.iface,
+            "charge": charge, "attached": args.attached, "iface": args.iface,
             "options": {"boots": args.boots, "light": args.light, "idle": args.idle, "seed": seed},
             "sent": args.attached, "unready": [], "boots": [], "stuck_boot": None,
             "stuck_cpus": [], "own_install": 0, "between": [], "gpu": None,
@@ -830,6 +831,7 @@ class Run:
             return False
         self.ready_boot = boot
         self.state["unready"] = []
+        self.set_charge()
         if step := self.started() or self.last_done():
             self.screen(step)
         if not (self.folder / "versions.json").exists():
@@ -848,6 +850,15 @@ class Run:
             self.laptop.run(SCREEN, data=f"\r\033[K{text}\r\n".encode(), timeout=20)
         except (Lost, Problem) as error:
             say(f"nothing written to the laptop's screen: {error}")
+
+    def set_charge(self):
+        """The charge limit of the laptop's own install. The run goes on without it."""
+        if not self.state.get("charge"):
+            return
+        try:
+            say(f"charge limit: {json.dumps(self.read('charge-set', *self.state['charge']))}")
+        except (Lost, Problem) as error:
+            say(f"charge limit not set: {error}")
 
     def own_install(self):
         """The laptop is on its own install: send it to the image again."""
@@ -1476,16 +1487,27 @@ def refusal(base, answers):
     return None
 
 
-def make_run(base, steps, args):
+def make_run(base, steps, args, charge=None):
     """The folder of a new run, with its state on the card."""
     name = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     while (base / name).exists():       # the Pi's clock can go back
         name += "a"
     (base / name).mkdir()
-    write_atomic(base / name / "state.json",
-                 json.dumps(new_state(steps, args, int.from_bytes(os.urandom(4), "big"))) + "\n")
+    state = new_state(steps, args, int.from_bytes(os.urandom(4), "big"), charge)
+    write_atomic(base / name / "state.json", json.dumps(state) + "\n")
     write_atomic(base / "last-run", name + "\n")
     return base / name
+
+
+def charge_limit(laptop):
+    """[start, end] in percent of the laptop's own install, or None when it has none."""
+    try:
+        text = laptop.own(f"cat {CHARGE.format('start')} {CHARGE.format('end')}",
+                          check=False).stdout.decode()
+    except install.Failure:
+        return None
+    found = re.fullmatch(r"(\d+)\n(\d+)\n", text)
+    return [int(value) for value in found.groups()] if found else None
 
 
 def cmd_start(args):
@@ -1498,11 +1520,11 @@ def cmd_start(args):
     if args.attached:
         make_run(args.dir, steps, args)
         return cmd_resume(args)
-    folder = None
+    folder, charge = None, charge_limit(laptop)
     try:
         install.bench("drive", "load", str(args.dir / IMAGE))
         time.sleep(5)
-        folder = make_run(args.dir, steps, args)
+        folder = make_run(args.dir, steps, args, charge)
         set_unit(unit_text(args.dir))
         subprocess.run(["systemctl", "start", UNIT], check=True)
     except Exception:       # no unit runs, and no boot entry was made

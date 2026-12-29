@@ -26,6 +26,9 @@ IMAGE = Path("/usr/lib/a14/image.json")
 UPDATES = Path("/lib/firmware/updates")
 RUN = Path("/run/a14")
 MODEL = "UX3407NA"
+DSP_FIRMWARE = "qcom/glymur/ASUSTeK/UX3407NA/qcadsp8480.mbn"    # for the sound and the battery
+BATTERY = Path("/sys/class/power_supply/qcom-battmgr-bat")
+CHARGE_WAIT = 10
 
 RATE = 48000
 TONE_HZ = 1000
@@ -145,7 +148,7 @@ def judge_audio(quiet, loud):
 def audio(_):
     card = card_number(read("/proc/asound/cards"))
     if card is None:
-        return missing("sound card", "qcom/glymur/ASUSTeK/UX3407NA/qcadsp8480.mbn")
+        return missing("sound card", DSP_FIRMWARE)
     for device, letter in ((PLAYBACK, "p"), (CAPTURE, "c")):
         if not Path(f"/dev/snd/pcmC{card}D{device}{letter}").exists():
             return result("fail", f"no PCM device pcmC{card}D{device}{letter}")
@@ -343,6 +346,22 @@ def clock_read(_):
     return {"system": time.time()}
 
 
+# charge limit
+
+def charge_set(args):
+    """Set the charge limit to START and END percent. The battery device needs ASUS's firmware
+    and can appear some seconds after the start."""
+    end = time.monotonic() + (CHARGE_WAIT if (UPDATES / DSP_FIRMWARE).exists() else 0)
+    while not (BATTERY / "charge_control_end_threshold").exists():
+        if time.monotonic() >= end:
+            return {"set": False, "why": "no battery device with a charge limit"}
+        time.sleep(1)
+    files = [BATTERY / f"charge_control_{name}_threshold" for name in ("start", "end")]
+    for path, value in zip(files, args):
+        path.write_text(value)
+    return {"set": True, "start": int(read(files[0])), "end": int(read(files[1]))}
+
+
 # suspend
 
 def successes():
@@ -379,7 +398,8 @@ def suspend(args):
 
 COMMANDS = {"facts": facts, "audio": audio, "cameras": cameras, "wifi-scan": wifi_scan,
             "wifi-join": wifi_join, "wifi-send": wifi_send, "wake-ready": wake_ready,
-            "clock-set": clock_set, "clock-read": clock_read, "suspend": suspend}
+            "charge-set": charge_set, "clock-set": clock_set, "clock-read": clock_read,
+            "suspend": suspend}
 
 
 def main(argv):

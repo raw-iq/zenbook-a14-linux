@@ -393,6 +393,43 @@ class TestScreen(RunCase):
         self.assertEqual((done[:28], len(done)), ("00:00 UTC  light: fail: a [2", 160))
 
 
+class TestCharge(RunCase):
+    def test_read_from_the_own_install(self):
+        for text, wanted in ((b"75\n80\n", [75, 80]), (b"", None), (b"80\n", None)):
+            laptop = types.SimpleNamespace(
+                own=lambda command, check: types.SimpleNamespace(stdout=text))
+            self.assertEqual(it.charge_limit(laptop), wanted)
+        laptop.own = mock.Mock(side_effect=it.install.Failure("no answer"))
+        self.assertIsNone(it.charge_limit(laptop))
+
+    def charged(self, charge, answer='{"set": true}'):
+        self.laptop = None
+        self.new("boots")
+        state = json.loads((self.folder / "state.json").read_text())
+        (self.folder / "state.json").write_text(json.dumps({**state, "charge": charge}))
+        run, original = self.program(), self.laptop.run
+        self.laptop.run = lambda command, **more: original(command, **more) or (
+            answer if "charge-set" in command else "")
+        run.go()
+        self.assertEqual(self.results(), {"boots": "pass"})
+        return [c.split("checks.py ")[1] for c in self.laptop.commands if "charge-set" in c]
+
+    def test_set_at_every_boot(self):
+        self.assertEqual(self.charged([75, 80]), ["charge-set 75 80"] * 3)
+        self.assertEqual(self.charged(None), [])
+
+    def test_failure_changes_nothing(self):
+        self.assertEqual(len(self.charged([75, 80], '{"result": "fail", "reason": "I/O"}')), 3)
+
+    def test_on_the_laptop(self):
+        with tempfile.TemporaryDirectory() as name, \
+                mock.patch.multiple(ck, BATTERY=Path(name), UPDATES=Path(name)):
+            self.assertFalse(ck.charge_set(["75", "80"])["set"])
+            for part in ("start", "end"):
+                (Path(name) / f"charge_control_{part}_threshold").write_text("0")
+            self.assertEqual(ck.charge_set(["75", "80"]), {"set": True, "start": 75, "end": 80})
+
+
 class TestReboots(RunCase):
     def test_crash_on_the_way(self):
         """The boot after the requested one freezes before SSH answers; a third one does."""
