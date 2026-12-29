@@ -9,6 +9,9 @@ the Pi and never pets again, so the watchdog resets the laptop.
     a14-heartbeat                 run (a systemd service)
     a14-heartbeat pause|resume    close the watchdog before a suspend, open it again after it
 
+A program that ends by itself is not a stuck CPU: it says why in the kernel log, and so does the
+service (ExecStopPost) when the program could not. The same goes for a note process that ended.
+
 A pause ends by itself after PAUSE_MAX seconds awake, so a suspend that failed cannot leave the
 laptop without its watchdog. Stopping the service leaves the watchdog running: the shutdown it is
 part of has 30 s.
@@ -26,6 +29,7 @@ import socket
 import struct
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, "/usr/lib/a14")      # load_test.py, for its sensor reading
@@ -44,6 +48,12 @@ PAUSE_MAX = 600
 HOLD_AFTER = 60     # the test switch: seconds from the Pi's first datagram to the CPU's last note
 WDIOC_SETTIMEOUT = 0xC0045706
 MCL_CURRENT_FUTURE = 3
+
+
+def kernel_log(text):
+    """To the kernel log, which netconsole sends to the Pi."""
+    print(text, flush=True)
+    Path("/dev/kmsg").write_text(f"<2>{text}\n")
 
 
 class Notes:
@@ -172,16 +182,30 @@ class Heartbeat:
         self.first_answer = None    # when the Pi's first datagram came
         self.sensors, self.partial = {}, b""
         self.seq = 0
+        self.note_processes, self.sensor_process = {}, None
 
     def children(self):
         never = multiprocessing.Event()
         held = self.settings.get("hold_cpu")
         for cpu in self.notes.cpus:
-            multiprocessing.Process(target=note_process, daemon=True, args=(
-                cpu, self.notes, self.hold if cpu == held else never)).start()
+            self.note_processes[cpu] = multiprocessing.Process(
+                target=note_process, daemon=True,
+                args=(cpu, self.notes, self.hold if cpu == held else never))
+            self.note_processes[cpu].start()
         self.sensor_in, out = os.pipe()
         os.set_blocking(self.sensor_in, False)
-        multiprocessing.Process(target=sensor_process, daemon=True, args=(out,)).start()
+        self.sensor_process = multiprocessing.Process(target=sensor_process, daemon=True,
+                                                      args=(out,))
+        self.sensor_process.start()
+
+    def check_children(self):
+        """A CPU whose note process is gone would soon look stuck, so the program ends instead."""
+        if self.sensor_process and self.sensor_process.exitcode is not None:
+            self.sensors = {"error": "the sensor process ended"}
+        for cpu, process in self.note_processes.items():
+            if process.exitcode is not None and not self.judge.stuck:
+                raise RuntimeError(f"the note process of CPU {cpu} ended with exit code "
+                                   f"{process.exitcode}")
 
     def pause(self):
         if self.judge.stuck:
@@ -226,6 +250,7 @@ class Heartbeat:
 
     def judge_and_pet(self, now):
         """The ages and the watchdog's state for the line."""
+        self.check_children()
         if self.paused is not None:
             if now - self.paused < PAUSE_MAX:
                 return self.notes.ages(now), "paused"
@@ -237,9 +262,8 @@ class Heartbeat:
             return ages, "none" if self.watchdog.fd is None else "petted"
         if not before:
             names = ", ".join(f"CPU {cpu} ({ages[cpu]:.0f} s)" for cpu in self.judge.stuck)
-            text = f"a14-heartbeat: no report from {names}; the watchdog is not petted any more"
-            print(text, flush=True)
-            Path("/dev/kmsg").write_text(f"<2>{text}\n")
+            kernel_log(f"a14-heartbeat: no report from {names}; the watchdog is not petted any "
+                       "more")
         return ages, "stopped"
 
     def run(self):
@@ -294,7 +318,13 @@ def main():
         answer = ask(sys.argv[1])
         print(answer)
         return 0 if answer in ("paused", "running") else 1
-    Heartbeat().run()
+    try:
+        Heartbeat().run()
+    except Exception as error:
+        traceback.print_exc()
+        kernel_log(f"a14-heartbeat: the program ended: {error}")
+    finally:
+        os._exit(1)     # a normal exit waits for the children, and one can be on a stuck CPU
 
 
 if __name__ == "__main__":

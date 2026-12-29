@@ -10,6 +10,7 @@ import json
 import math
 import multiprocessing
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -147,6 +148,20 @@ class RunCase(unittest.TestCase):
             self.laptop.beats()
         return it.Run(self.folder, self.laptop, receiver, clock=self.clock, sleep=sleep)
 
+    def freeze_in(self, step, freeze):
+        """Run freeze() on the laptop when a step begins, once."""
+        original, done = getattr(it.Run, "step_" + step), []
+
+        def stepped(run, state):
+            if not done:
+                done.append(1)
+                freeze()
+                raise it.Lost("gone")
+            return original(run, state)
+        patch = mock.patch.object(it.Run, "step_" + step, stepped)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def results(self):
         state = json.loads((self.folder / "state.json").read_text())
         return {s["name"]: s["result"] for s in state["steps"]}
@@ -192,20 +207,6 @@ class TestRun(RunCase):
                     self.assertEqual(self.results(), {"boot": "pass", "log": "pass",
                                                       "boots": "pass"})
             self.assertGreater(stop_at, 10)
-
-    def freeze_in(self, step, freeze):
-        """Run freeze() on the laptop when a step begins, once."""
-        original, done = getattr(it.Run, "step_" + step), []
-
-        def stepped(run, state):
-            if not done:
-                done.append(1)
-                freeze()
-                raise it.Lost("gone")
-            return original(run, state)
-        patch = mock.patch.object(it.Run, "step_" + step, stepped)
-        patch.start()
-        self.addCleanup(patch.stop)
 
     def test_reset_during_a_step(self):
         run = self.new("boot", "log", "boots")
@@ -299,6 +300,45 @@ class TestRun(RunCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.new("boot", "log").go()
         self.assertEqual(self.results(), {"boot": "fail", "log": "pass"})
+
+
+class TestHeartbeatEnds(RunCase):
+    LINE = b"<2>a14-heartbeat: the program ended: signal, killed KILL\n"
+
+    def test_step_fails_and_the_run_goes_on(self):
+        for between in (0, 28):     # the reset comes from the program's reboot, or later
+            self.laptop = None
+            run = self.new("log", "boots")
+
+            def ends():
+                self.laptop.beats()
+                self.laptop.receiver.kernel_data(self.LINE)
+                self.clock.now += between
+                run.watch(self.laptop.boot)
+            self.freeze_in("log", ends)
+            run.go()
+            step = run.state["steps"][0]
+            self.assertEqual(step["result"], "fail")
+            self.assertEqual(step["reason"],
+                             "the heartbeat program ended: signal, killed KILL")
+            self.assertEqual((step["tries"], step["stuck_cpus"], run.failures()), (1, [], 0))
+            self.assertEqual(self.results()["boots"], "pass")
+
+    def test_line_of_the_next_start(self):
+        receiver = self.new("log").receiver
+        receiver.heartbeat(beat(BOOTS[0]), 5.0)
+        receiver.link(False, 6.0)
+        receiver.kernel_data(self.LINE)
+        self.assertIsNone(receiver.ended(BOOTS[0]))
+
+    def test_from_the_files(self):
+        receiver = self.new("log").receiver
+        receiver.heartbeat(beat(BOOTS[0]), 5.0)
+        receiver.kernel_data(self.LINE + b"another line\n")
+        facts = self.program().receiver.recover(BOOTS[0])
+        self.assertEqual(it.how_it_ended(facts)[0], "fail")
+        self.assertEqual(it.how_it_ended({**facts, "stuck": [1]})[0], "froze")
+        self.assertEqual(it.how_it_ended({**facts, "panic": True})[0], "froze")
 
 
 class TestReboots(RunCase):
@@ -1140,6 +1180,53 @@ class TestHeartbeat(unittest.TestCase):
         heart.judge.stuck = [2]
         self.assertIn("refused", heart.pause())
         heart.watchdog.close.assert_not_called()
+
+    def test_a_killed_note_process(self):
+        """It is named as a program that ended, not as a stuck CPU."""
+        clock = Clock()
+        heart = self.heart(clock)
+        heart.settings, cpu = {}, heart.notes.cpus[0]
+        heart.notes.cpus = [cpu]
+        with mock.patch.object(hb, "sensor_process", lambda out: None), \
+                mock.patch.object(hb, "multiprocessing", multiprocessing.get_context("fork")):
+            heart.children()
+        process = heart.note_processes[cpu]
+        self.addCleanup(process.kill)
+        heart.sensor_process.join()
+        self.assertEqual(heart.judge_and_pet(clock.now)[1], "petted")
+        self.assertIn("error", heart.sensors, "without its sensors the heartbeat goes on")
+        process.kill()
+        process.join()
+        with self.assertRaisesRegex(RuntimeError, f"note process of CPU {cpu} ended"):
+            heart.judge_and_pet(clock.now + hb.OLD + 5)
+        self.assertEqual(heart.judge.stuck, [])
+        heart.judge.stuck = [cpu]
+        self.assertEqual(heart.judge_and_pet(clock.now)[1], "stopped")
+
+    def test_the_program_says_why_it_ended(self):
+        said = []
+        with mock.patch.object(hb.Heartbeat, "run", side_effect=RuntimeError("x broke")), \
+                mock.patch.object(hb, "kernel_log", said.append), \
+                mock.patch.object(hb.sys, "argv", ["a14-heartbeat"]), \
+                mock.patch.object(hb.os, "_exit", side_effect=Stopped) as left, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(Stopped):
+            hb.main()
+        left.assert_called_once_with(1)
+        self.assertEqual(it.ENDED.search(said[0]).group(1), "x broke")
+
+    def test_the_service_says_that_the_program_ended(self):
+        text = (HERE / "files/etc/systemd/system/a14-heartbeat.service").read_text()
+        self.assertNotIn("\nRestart=", text)
+        line = next(x for x in text.splitlines() if x.startswith("ExecStopPost="))
+        script = shlex.split(line.split("=", 1)[1].replace("$$", "$"))
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "log"
+            script[-1] = script[-1].replace("/dev/kmsg", str(log))
+            for outcome, wanted in (("success", None), ("signal", "signal, killed KILL")):
+                subprocess.run(script, check=True, env={
+                    "SERVICE_RESULT": outcome, "EXIT_CODE": "killed", "EXIT_STATUS": "KILL"})
+                found = it.ENDED.search(log.read_text()) if log.exists() else None
+                self.assertEqual(found and found.group(1), wanted)
 
     def test_switch_only_in_the_first_boot(self):
         for number, held in ((1, True), (2, False)):

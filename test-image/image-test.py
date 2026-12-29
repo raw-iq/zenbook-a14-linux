@@ -86,6 +86,7 @@ SLEEP_FOR = 20          # seconds the laptop sleeps before it is woken
 WIFI_SECONDS, WIFI_MBIT = 10, 20
 CLOCK_SLACK = 5
 PLATFORM_SUSPENDS = 6
+ENDED = re.compile(r"a14-heartbeat: the program ended: (.*)")
 GPU_SCENES = ("vertex", "texture", "shading")   # 10 s each
 GPU_FAULT = re.compile(r"gpu fault|hangcheck|gmu.*(error|timeout|fault)|\*ERROR\*.*(gpu|gmu|ring)|"
                        r"recover_worker|offending task", re.I)
@@ -334,6 +335,9 @@ class Receiver:
         for text in self.kernel.feed(data, utc()):
             if "Kernel panic - not syncing" in text and self.boot:
                 self.boots[self.boot]["panic"] = True
+            facts, found = self.boots.get(self.boot), ENDED.search(text)
+            if found and facts and facts["link_down"] is None:      # else it is of the next start
+                facts.setdefault("ended", found.group(1).strip())
 
     def link(self, up, now):
         """The carrier of the USB link goes away when the laptop resets its USB ports."""
@@ -399,6 +403,10 @@ class Receiver:
     def stuck(self, boot):
         return self.boots.get(boot, {}).get("stuck") or []
 
+    def ended(self, boot):
+        """Why the heartbeat program of a boot ended by itself, or None."""
+        return self.boots.get(boot, {}).get("ended")
+
     def tail(self, boot, beats=5, lines=20):
         """The end of a boot's heartbeat and kernel log, from the files."""
         rows, kernel, inside = collections.deque(maxlen=beats), collections.deque(maxlen=lines), False
@@ -436,8 +444,10 @@ class Receiver:
             if row["watchdog"] == "petted":
                 facts["last_pet"] = now
         if facts:
-            facts["panic"] = any("Kernel panic - not syncing" in text
-                                 for text in self.tail(boot)["kernel"])
+            kernel = self.tail(boot)["kernel"]
+            facts["panic"] = any("Kernel panic - not syncing" in text for text in kernel)
+            facts["ended"] = next((found.group(1).strip() for text in kernel
+                                   if (found := ENDED.search(text))), None)
         return facts
 
     def boots_after(self, old):
@@ -458,6 +468,8 @@ def how_it_ended(facts):
     stuck, down = facts["stuck"], facts["link_down"]
     if facts["panic"]:
         return "froze", "panic"
+    if facts.get("ended") and not stuck:
+        return "fail", f"the heartbeat program ended: {facts['ended']}"
     if facts.get("recovered") and (down is None or (
             not stuck and down - facts["last_beat"] > RESET_GAP)):
         return "froze" if stuck else "reset", "not known: the program did not see the end"
@@ -846,6 +858,15 @@ class Run:
             self.state.update(stuck_boot=boot, stuck_cpus=self.receiver.stuck(boot))
             self.save()
             raise Lost(f"stuck CPUs {self.receiver.stuck(boot)}")
+        if why := self.receiver.ended(boot):
+            # Nothing watches this boot any more. The watchdog, if it is on, resets it too.
+            self.state.update(stuck_boot=boot, stuck_cpus=[])
+            self.save()
+            try:
+                self.laptop.run("systemctl reboot", timeout=30, check=False)
+            except Lost:
+                pass
+            raise Lost(f"the heartbeat program ended: {why}")
         silent = self.receiver.silent(boot)
         if silent is not None and silent > SILENCE:
             raise Lost(f"no heartbeat for {silent:.0f} s")

@@ -5,6 +5,9 @@ Description=Heartbeat to the Pi and the hardware watchdog
 # Ubuntu deny-lists the watchdog drivers, so the device only appears after this.
 ExecStartPre=-/usr/sbin/modprobe qcom_wdt
 ExecStart=/usr/local/sbin/a14-heartbeat
+# When the program ended by itself (a stop gives success), the Pi reads this line from netconsole.
+# No Restart=: a program that stopped petting must not begin again.
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || echo "<2>a14-heartbeat: the program ended: $$SERVICE_RESULT, $$EXIT_CODE $$EXIT_STATUS" > /dev/kmsg'
 # A stop is part of a shutdown: the watchdog stays on and resets a shutdown that hangs.
 TimeoutStopSec=2
 

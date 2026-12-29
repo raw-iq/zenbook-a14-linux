@@ -231,6 +231,25 @@ def test_resume(machine, bench):
     expect(len(bench.state()["boots"]) == 2, "the run saw two boots")
 
 
+def test_heartbeat(machine, bench):
+    """Test 4: the heartbeat program is killed. The run says so, reboots the machine and goes on."""
+    bench.boot()
+    program = bench.spawn("start", "--attached", "--only", "light,idle", "--light", "60",
+                          "--idle", "0.5")
+    try:
+        wait(lambda: not bench.state()["ended"] and bench.step("light")["status"] == "started" and
+             len(bench.beats()) > 5, 600, "heartbeats in the light step")
+        bench.laptop.run("systemctl kill --kill-whom=main --signal=KILL a14-heartbeat.service")
+        in_time(program, BOOT_LIMIT + 300, "the run")
+    finally:
+        program.kill()
+    print((it.last_run(bench.base) / "summary.txt").read_text())
+    light = bench.step("light")
+    expect(light["result"] == "fail" and "heartbeat program ended" in light["reason"] and
+           not light["stuck_cpus"], f"light fails with the heartbeat's end: {light['reason']}")
+    expect(bench.step("idle")["result"] == "pass", "idle passes after the reboot")
+
+
 def test_stuck(machine, bench, image):
     """Test 4, second part: one CPU stops reporting; the power cut stands for the watchdog."""
     machine.off()
@@ -361,6 +380,7 @@ def main():
         try:
             test_boot(machine, bench, args.image)
             test_resume(machine, bench)
+            test_heartbeat(machine, bench)
             test_stuck(machine, bench, args.image)
             test_entry(machine, bench)
             test_dark(machine, bench)
