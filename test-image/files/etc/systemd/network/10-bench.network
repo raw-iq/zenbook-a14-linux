@@ -1,0 +1,15 @@
+# The Pi's USB link. The client ID is the MAC address, as the laptop's own install sends it: the
+# Pi has one address to give and keeps it for the client it knows.
+[Match]
+Name=en* eth* usb*
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[DHCPv4]
+ClientIdentifier=mac

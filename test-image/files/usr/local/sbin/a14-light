@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""The light load of the test image: a desktop in light use.
+
+    a14-light --seconds S [--seed N] [--gpu UUID] [--result FILE]
+
+A few workers each run bursts of 5 to 50 ms of work on random CPUs with random pauses, together
+about SHARE of all CPUs. With --gpu, vkmark renders for one second every GPU_EVERY seconds. The
+same seed gives the same CPUs, bursts and pauses. The result (JSON) is written when it ends.
+"""
+
+import argparse
+import json
+import math
+import multiprocessing
+import os
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SHARE = 0.05                # of the time of all CPUs
+BURST = (0.005, 0.050)      # seconds
+WORKER_SHARE = 0.25         # the most one worker works, so bursts overlap as on a desktop
+GPU_EVERY = 10
+
+
+def workers(cpus):
+    return max(1, math.ceil(SHARE * cpus / WORKER_SHARE))
+
+
+def bursts(seed, worker, cpus):
+    """The endless (CPU, burst, pause) sequence of one worker, in seconds."""
+    rng = random.Random(f"{seed}/{worker}")
+    duty = SHARE * len(cpus) / workers(len(cpus))
+    mean_pause = sum(BURST) / 2 * (1 - duty) / duty
+    while True:
+        yield rng.choice(cpus), rng.uniform(*BURST), rng.expovariate(1 / mean_pause)
+
+
+def work(seed, worker, cpus, end, out):
+    count = busy = 0
+    for cpu, burst, pause in bursts(seed, worker, cpus):
+        if time.monotonic() >= end:
+            break
+        os.sched_setaffinity(0, {cpu})
+        start = time.process_time()
+        while time.process_time() - start < burst:
+            sum(range(500))
+        count, busy = count + 1, busy + burst
+        time.sleep(pause)
+    out.put((count, busy))
+
+
+def render(device):
+    return subprocess.run(["vkmark", "--winsys", "headless", "-D", device, "-b",
+                           "vertex:duration=1"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="The light load of the A14 test image.")
+    parser.add_argument("--seconds", type=float, required=True)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--gpu", metavar="UUID")
+    parser.add_argument("--result", metavar="FILE")
+    args = parser.parse_args()
+    seed = random.randrange(1 << 32) if args.seed is None else args.seed
+    cpus = sorted(os.sched_getaffinity(0))
+    start = time.monotonic()
+    end, out = start + args.seconds, multiprocessing.Queue()
+    running = [multiprocessing.Process(target=work, args=(seed, n, cpus, end, out))
+               for n in range(workers(len(cpus)))]
+    for process in running:
+        process.start()
+    renders = failed = 0
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(GPU_EVERY, left))
+        if args.gpu and left > GPU_EVERY:
+            renders += 1
+            failed += not render(args.gpu)
+    done = [out.get(timeout=60) for _ in running]
+    for process in running:
+        process.join()
+    seconds = time.monotonic() - start
+    result = {"seed": seed, "seconds": round(seconds), "bursts": sum(n for n, _ in done),
+              "share": round(sum(b for _, b in done) / seconds / len(cpus), 4),
+              "renders": renders, "failed_renders": failed}
+    text = json.dumps(result)
+    print(text)
+    if args.result:
+        new = Path(args.result + ".new")
+        new.write_text(text + "\n")
+        new.rename(args.result)
+    return 0
+
+
+if __name__ == "__main__":
+    multiprocessing.set_start_method("fork")
+    sys.exit(main())

@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Makes the next start of the laptop boot the test image again.
+
+Reads the entry the firmware started from BootCurrent and, when the Pi made that entry (its label
+is LABEL), writes its number to BootNext. The firmware clears BootNext at every start, so a reset
+in the middle of a run boots the image again, and BootOrder stays as it was. No other EFI variable
+is written.
+"""
+
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+FIRMWARE = Path("/sys/firmware/efi")        # there on every machine started by EFI firmware
+EFIVARS = FIRMWARE / "efivars"
+GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"     # the UEFI specification's global variables
+LABEL = "A14 test image"
+ATTRIBUTES = 7      # non-volatile, boot service access, runtime access
+WAIT = 60           # seconds for the variables to appear and to become writable
+
+
+def value(folder, name):
+    """A variable's data without the four attribute bytes, or None."""
+    try:
+        return (Path(folder) / f"{name}-{GLOBAL}").read_bytes()[4:]
+    except OSError:
+        return None
+
+
+def entry_label(data):
+    """The label of a Boot#### variable (EFI_LOAD_OPTION: attributes, path length, label)."""
+    text = data[6:]
+    for at in range(0, len(text) - 1, 2):
+        if text[at:at + 2] == b"\0\0":
+            return text[:at].decode("utf-16-le", errors="replace")
+    return ""
+
+
+def current_entry(folder):
+    """(number, None) of the Pi's entry the image was started from, or (None, reason)."""
+    current = value(folder, "BootCurrent")
+    number = struct.unpack("<H", current[:2])[0]
+    entry = value(folder, f"Boot{number:04X}")
+    label = entry_label(entry) if entry else None
+    if label != LABEL:
+        return None, f"entry {number:04X} ({label or 'no label'}) is not the Pi's"
+    return number, None
+
+
+def set_next(folder, number):
+    """One write() call: efivarfs takes a variable's attributes and data together."""
+    fd = os.open(Path(folder) / f"BootNext-{GLOBAL}", os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, struct.pack("<IH", ATTRIBUTES, number))
+    finally:
+        os.close(fd)
+
+
+def mount():
+    """systemd mounts efivarfs when it starts, which fails until the variables' driver is there."""
+    if not os.path.ismount(EFIVARS):
+        subprocess.run(["mount", "-t", "efivarfs", "efivarfs", EFIVARS], check=False,
+                       stderr=subprocess.DEVNULL)
+
+
+def rearm(folder, efi, wait=WAIT, sleep=time.sleep, appear=mount):
+    """The line to log, and whether it went well. efi: the machine has EFI firmware."""
+    if not efi:
+        return "no entry to set: no EFI firmware", True
+    for left in range(wait, -1, -1):
+        if value(folder, "BootCurrent") is None:
+            failed = "BootNext is not set: BootCurrent never appeared"
+            appear()
+        else:
+            number, reason = current_entry(folder)
+            if number is None:
+                return f"no entry to set: {reason}", True
+            try:
+                set_next(folder, number)
+                return f"BootNext set to {number:04X}", True
+            except OSError as error:
+                failed = f"BootNext could not be set to {number:04X}: {error}"
+        if left:
+            sleep(1)
+    return failed, False
+
+
+if __name__ == "__main__":
+    line, good = rearm(EFIVARS, FIRMWARE.is_dir())
+    print(f"a14-test-rearm: {line}", flush=True)
+    sys.exit(0 if good else 1)
