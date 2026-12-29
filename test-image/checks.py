@@ -52,6 +52,11 @@ SKIP_FRAMES = 15            # until the exposure has settled
 # In 8-bit steps: frames taken with the lid closed have a variance of 0.2 to 2 and a mean of 8 to 18.
 VARIANCE_FLOOR = 8
 DARK_MEAN = 25
+# The IR sensor sees little indoors, because its emitter is off. From the lowest to the highest
+# exposure and gain the mean or the variance of its frame rises by at least this much. Measured
+# in a lit room: mean 8 to 244. With the gain alone, as in the dark: variance 0.2 to 30.
+IR_RISE = 8
+IR_CONTROLS = ("exposure", "analogue_gain")
 
 
 class Problem(Exception):
@@ -206,16 +211,31 @@ def frame_numbers(data, stride, size):
     return mean, sum((p - mean) ** 2 for p in picked) / len(picked)
 
 
+def control_limits(listing, names):
+    """{control: {"min", "max", "value"}} from `v4l2-ctl --list-ctrls`."""
+    limits = {}
+    for name in names:
+        found = re.search(rf"^\s*{name} 0x.*$", listing, re.M)
+        values = dict(re.findall(r"\b(min|max|value)=(-?\d+)", found.group(0) if found else ""))
+        if len(values) != 3:
+            raise Problem(f"the sensor has no control {name}")
+        limits[name] = {key: int(value) for key, value in values.items()}
+    return limits
+
+
 def judge_cameras(frames):
-    """frames: {camera: (mean, variance)}"""
+    """frames: {name: (mean, variance)} of RGB, IR (as the sensor starts), IR_low and IR_high."""
     numbers = {f"{name}_{key}": round(value, 1) for name, frame in frames.items()
                for key, value in zip(("mean", "variance"), frame)}
-    flat = [name for name, (_, variance) in frames.items() if variance < VARIANCE_FLOOR]
-    if len(flat) == len(frames) and all(mean < DARK_MEAN for mean, _ in frames.values()):
-        return result("skip", "both frames are dark: is the lid closed or the room dark?",
-                      **numbers)
-    if flat:
-        return result("fail", f"the frame of the {' and the '.join(flat)} camera is flat", **numbers)
+    if all(high - low < IR_RISE for low, high in zip(frames["IR_low"], frames["IR_high"])):
+        return result("fail", "the frame of the IR camera does not change from the lowest to the "
+                      "highest exposure and gain", **numbers)
+    rgb, ir = frames["RGB"], frames["IR"]
+    if rgb[1] < VARIANCE_FLOOR:
+        if all(mean < DARK_MEAN and variance < VARIANCE_FLOOR for mean, variance in (rgb, ir)):
+            return result("skip", "both frames are dark: is the lid closed or the room dark?",
+                          **numbers)
+        return result("fail", "the frame of the RGB camera is flat", **numbers)
     return result("pass", **numbers)
 
 
@@ -239,6 +259,25 @@ def capture(media, camera, entity):
         return frame_numbers(frame.read_bytes(), int(stride.group(1)), camera["size"])
 
 
+def set_controls(device, limits, key):
+    call("v4l2-ctl", "-d", device, "--set-ctrl",
+         ",".join(f"{name}={limit[key]}" for name, limit in limits.items()))
+
+
+def ir_range(media, camera, entity):
+    """The IR frame at the lowest and the highest exposure and gain, which are then set back."""
+    device = call("media-ctl", "-d", media, "--entity", entity).strip()
+    limits = control_limits(call("v4l2-ctl", "-d", device, "--list-ctrls"), IR_CONTROLS)
+    frames = {}
+    try:
+        for name, key in (("IR_low", "min"), ("IR_high", "max")):
+            set_controls(device, limits, key)
+            frames[name] = capture(media, camera, entity)
+    finally:
+        set_controls(device, limits, "value")
+    return frames
+
+
 def cameras(_):
     for media in sorted(Path("/dev").glob("media*")):
         topology = call("media-ctl", "-d", media, "-p")
@@ -253,6 +292,8 @@ def cameras(_):
             return missing(f"{name} camera ({camera['sensor']})", None)
         try:
             frames[name] = capture(media, camera, entity)
+            if name == "IR":
+                frames.update(ir_range(media, camera, entity))
         except Problem as problem:
             return result("fail", f"{name} camera: {problem}")
     return judge_cameras(frames)

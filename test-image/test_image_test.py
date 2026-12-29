@@ -1209,9 +1209,46 @@ class TestChecks(unittest.TestCase):
 
     def test_cameras(self):
         dark, seen, bright_flat = (8.0, 0.2), (60.0, 400.0), (90.0, 0.1)
-        for rgb, ir, wanted in ((seen, seen, "pass"), (dark, dark, "skip"), (seen, dark, "fail"),
-                                (dark, seen, "fail"), (bright_flat, bright_flat, "fail")):
-            self.assertEqual(ck.judge_cameras({"RGB": rgb, "IR": ir})["result"], wanted)
+        low, lit, noise = (7.7, 0.2), (243.7, 1139.3), (8.4, 31.4)
+        for rgb, ir, high, wanted, word in (
+                (seen, seen, lit, "pass", ""), (seen, (10.8, 3.8), lit, "pass", ""),
+                (seen, dark, noise, "pass", ""), (seen, dark, low, "fail", "IR"),
+                (dark, dark, noise, "skip", "both"), (dark, dark, low, "fail", "IR"),
+                (dark, seen, lit, "fail", "RGB"), (bright_flat, dark, lit, "fail", "RGB")):
+            judged = ck.judge_cameras({"RGB": rgb, "IR": ir, "IR_low": low, "IR_high": high})
+            self.assertEqual(judged["result"], wanted)
+            self.assertIn(word, judged["reason"])
+
+    CONTROLS = "\nUser Controls\n\n" \
+               "                       exposure 0x00980911 (int)    : min=2 max=729 step=1 " \
+               "default=500 value=500 flags=has-min-max\n" \
+               "                  analogue_gain 0x009e0903 (int)    : min=0 max=255 step=1 " \
+               "default=0 value=3 flags=has-min-max\n"
+
+    def test_ir_controls_are_set_back(self):
+        for fails in (False, True):
+            sets = []
+
+            def call(*argv, **_):
+                if "--set-ctrl" in argv:
+                    sets.append(argv[-1])
+                return self.CONTROLS if "--list-ctrls" in argv else "/dev/v4l-subdev1\n"
+
+            def capture(*_):
+                if fails:
+                    raise ck.Problem("no frame")
+                return sets[-1]
+            with mock.patch.multiple(ck, call=call, capture=capture):
+                try:
+                    frames = ck.ir_range("/dev/media0", {}, "hm1092 20-0024")
+                except ck.Problem:
+                    self.assertTrue(fails)
+                else:
+                    self.assertEqual(frames, {"IR_low": "exposure=2,analogue_gain=0",
+                                              "IR_high": "exposure=729,analogue_gain=255"})
+            self.assertEqual(sets[-1], "exposure=500,analogue_gain=3")
+        with self.assertRaises(ck.Problem):
+            ck.control_limits("", ck.IR_CONTROLS)
 
     def test_camera_pipeline(self):
         topology = "- entity 1: msm_csiphy0 (2 pads, 5 links)\n- entity 95: ov02c10 23-0036 (1 pad)"
